@@ -10,7 +10,7 @@ require (
 	github.com/gofiber/fiber/v3 v3.7.0
 	github.com/hyp3rd/ewrap v1.5.3
 	github.com/hyp3rd/sectools v1.3.0
-	github.com/redis/go-redis/v9 v9.23.0
+	github.com/redis/go-redis/v9 v9.24.1
 	github.com/stretchr/testify v1.12.1
 	github.com/ugorji/go/codec v1.3.2
 	go.opentelemetry.io/otel v1.47.0
