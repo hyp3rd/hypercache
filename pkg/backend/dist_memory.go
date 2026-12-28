@@ -9,6 +9,7 @@ import (
 	"hash"
 	"hash/fnv"
 	"log/slog"
+	"math"
 	"math/big"
 	"slices"
 	"strconv"
@@ -19,6 +20,7 @@ import (
 
 	"github.com/goccy/go-json"
 	"github.com/hyp3rd/ewrap"
+	"github.com/hyp3rd/sectools/pkg/converters"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/metric"
@@ -4336,8 +4338,23 @@ var distMetricSpecs = []distMetricSpec{
 	{
 		name: "dist.membership.version", unit: unitVersion, counter: false,
 		desc: "Membership version (monotonic, increments on changes)",
-		get:  func(m DistMetrics) int64 { return int64(m.MembershipVersion) },
+		get:  func(m DistMetrics) int64 { return saturatingInt64(m.MembershipVersion) },
 	},
+}
+
+// saturatingInt64 narrows a uint64 to the int64 that OTel's Int64
+// observable instruments carry, clamping at math.MaxInt64 instead of
+// wrapping. A wrapped value would surface as a negative gauge — for
+// dist.membership.version that reads as the cluster epoch running
+// backwards. Unreachable in practice (the version advances by one per
+// membership change), but the narrowing must not rely on that.
+func saturatingInt64(value uint64) int64 {
+	narrowed, err := converters.ToInt64(value)
+	if err != nil {
+		return math.MaxInt64
+	}
+
+	return narrowed
 }
 
 // installTelemetryDefaults wires the no-op fallbacks for logger,

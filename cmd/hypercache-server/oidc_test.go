@@ -92,7 +92,9 @@ func newIdPStub(t *testing.T) *idpStub {
 	mux.HandleFunc("/.well-known/openid-configuration", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 
-		_ = json.NewEncoder(w).Encode(map[string]any{
+		// Handler-local on purpose: each request runs on its own
+		// goroutine, so reusing newIdPStub's err here would be a data race.
+		encodeErr := json.NewEncoder(w).Encode(map[string]any{
 			"issuer":                                stub.issuer,
 			"jwks_uri":                              stub.issuer + "/jwks",
 			"authorization_endpoint":                stub.issuer + "/authorize",
@@ -101,12 +103,18 @@ func newIdPStub(t *testing.T) *idpStub {
 			"response_types_supported":              []string{"code"},
 			"subject_types_supported":               []string{"public"},
 		})
+		if encodeErr != nil {
+			t.Fatalf("encode discovery doc: %v", encodeErr)
+		}
 	})
 
 	mux.HandleFunc("/jwks", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 
-		_ = json.NewEncoder(w).Encode(jwks)
+		encodeErr := json.NewEncoder(w).Encode(jwks)
+		if encodeErr != nil {
+			t.Fatalf("encode jwks: %v", encodeErr)
+		}
 	})
 
 	stub.server = httptest.NewServer(mux)

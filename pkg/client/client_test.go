@@ -66,6 +66,7 @@ type cacheStub struct {
 	hits   atomic.Int64
 }
 
+//nolint:revive
 func newCacheStub(t *testing.T) *cacheStub {
 	t.Helper()
 
@@ -77,11 +78,14 @@ func newCacheStub(t *testing.T) *cacheStub {
 		cs.hits.Add(1)
 		w.Header().Set("Content-Type", "application/json")
 
-		_ = json.NewEncoder(w).Encode(map[string]any{
+		err := json.NewEncoder(w).Encode(map[string]any{
 			"id":           "test-identity",
 			"scopes":       []string{"read", "write"},
 			"capabilities": []string{"cache.read", "cache.write"},
 		})
+		if err != nil {
+			t.Fatalf("encode me response: %v", err)
+		}
 	})
 
 	mux.HandleFunc("/v1/cache/", func(w http.ResponseWriter, r *http.Request) {
@@ -95,13 +99,16 @@ func newCacheStub(t *testing.T) *cacheStub {
 
 			cs.store[key] = body
 
-			_ = json.NewEncoder(w).Encode(map[string]any{
+			err := json.NewEncoder(w).Encode(map[string]any{
 				jsonKey:    key,
 				jsonStored: true,
 				"bytes":    len(body),
 				jsonNode:   stubNode,
 				jsonOwners: []string{stubNode},
 			})
+			if err != nil {
+				t.Fatalf("encode set response: %v", err)
+			}
 
 		case http.MethodGet:
 			val, ok := cs.store[key]
@@ -114,7 +121,7 @@ func newCacheStub(t *testing.T) *cacheStub {
 			if strings.Contains(r.Header.Get("Accept"), "application/json") {
 				w.Header().Set("Content-Type", "application/json")
 
-				_ = json.NewEncoder(w).Encode(map[string]any{
+				err := json.NewEncoder(w).Encode(map[string]any{
 					jsonKey:          key,
 					"value":          base64.StdEncoding.EncodeToString(val),
 					"value_encoding": "base64",
@@ -122,6 +129,9 @@ func newCacheStub(t *testing.T) *cacheStub {
 					jsonNode:         stubNode,
 					jsonOwners:       []string{stubNode},
 				})
+				if err != nil {
+					t.Fatalf("encode get response: %v", err)
+				}
 
 				return
 			}
@@ -264,11 +274,14 @@ func TestClient_BearerAuth(t *testing.T) {
 
 		w.Header().Set("Content-Type", "application/json")
 
-		_ = json.NewEncoder(w).Encode(map[string]any{
+		err := json.NewEncoder(w).Encode(map[string]any{
 			"id":           "bearer-id",
 			"scopes":       []string{"read"},
 			"capabilities": []string{"cache.read"},
 		})
+		if err != nil {
+			t.Fatalf("encode bearer auth response: %v", err)
+		}
 	}))
 	t.Cleanup(srv.Close)
 
@@ -309,11 +322,14 @@ func TestClient_BasicAuth(t *testing.T) {
 
 		w.Header().Set("Content-Type", "application/json")
 
-		_ = json.NewEncoder(w).Encode(map[string]any{
+		err := json.NewEncoder(w).Encode(map[string]any{
 			"id":           "alice",
 			"scopes":       []string{"read"},
 			"capabilities": []string{"cache.read"},
 		})
+		if err != nil {
+			t.Fatalf("encode basic auth response: %v", err)
+		}
 	}))
 	t.Cleanup(srv.Close)
 
@@ -393,11 +409,14 @@ func TestClient_NoFailoverOn4xx(t *testing.T) {
 		good200Hits.Add(1)
 		w.WriteHeader(http.StatusOK)
 
-		_ = json.NewEncoder(w).Encode(map[string]any{
+		err := json.NewEncoder(w).Encode(map[string]any{
 			"id":           "noop",
 			"scopes":       []string{"read"},
 			"capabilities": []string{"cache.read"},
 		})
+		if err != nil {
+			t.Fatalf("encode identity response: %v", err)
+		}
 	}))
 	t.Cleanup(good.Close)
 
@@ -513,12 +532,15 @@ func TestClient_TopologyRefresh(t *testing.T) {
 
 		w.Header().Set("Content-Type", "application/json")
 
-		_ = json.NewEncoder(w).Encode(map[string]any{
+		err := json.NewEncoder(w).Encode(map[string]any{
 			"members": []map[string]any{
 				{"id": "A", "address": hostA, "state": "alive"},
 				{"id": "B", "address": hostB, "state": "alive"},
 			},
 		})
+		if err != nil {
+			t.Fatalf("encode cluster members response: %v", err)
+		}
 	}))
 	t.Cleanup(stubA.Close)
 
@@ -566,7 +588,10 @@ func TestClient_TopologyRefreshKeepsSeedFallback(t *testing.T) {
 		if r.URL.Path == "/cluster/members" {
 			w.Header().Set("Content-Type", "application/json")
 
-			_ = json.NewEncoder(w).Encode(map[string]any{"members": []map[string]any{}})
+			err := json.NewEncoder(w).Encode(map[string]any{"members": []map[string]any{}})
+			if err != nil {
+				t.Fatalf("encode empty members response: %v", err)
+			}
 
 			return
 		}
@@ -649,10 +674,13 @@ func TestClient_Can_Allowed(t *testing.T) {
 
 		w.Header().Set("Content-Type", "application/json")
 
-		_ = json.NewEncoder(w).Encode(map[string]any{
+		err := json.NewEncoder(w).Encode(map[string]any{
 			"capability": r.URL.Query().Get("capability"),
 			"allowed":    true,
 		})
+		if err != nil {
+			t.Fatalf("encode can response: %v", err)
+		}
 	}))
 
 	t.Cleanup(srv.Close)
@@ -680,10 +708,13 @@ func TestClient_Can_Denied(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 
-		_ = json.NewEncoder(w).Encode(map[string]any{
+		err := json.NewEncoder(w).Encode(map[string]any{
 			"capability": r.URL.Query().Get("capability"),
 			"allowed":    false,
 		})
+		if err != nil {
+			t.Fatalf("encode can response: %v", err)
+		}
 	}))
 
 	t.Cleanup(srv.Close)

@@ -72,13 +72,16 @@ func TestClient_BatchSet_PerItemFailure(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 
-		_ = json.NewEncoder(w).Encode(map[string]any{
+		err := json.NewEncoder(w).Encode(map[string]any{
 			jsonResults: []map[string]any{
 				{jsonKey: "ok", jsonStored: true, "bytes": 4, jsonOwners: []string{batchStubNode}},
 				{jsonKey: "drain", jsonStored: false, "code": "DRAINING", "error": "node draining"},
 			},
 			jsonNode: batchStubNode,
 		})
+		if err != nil {
+			t.Fatalf("encode batch response: %v", err)
+		}
 	}))
 
 	t.Cleanup(srv.Close)
@@ -238,10 +241,13 @@ func TestClient_BatchDelete_Success(t *testing.T) {
 
 		w.Header().Set("Content-Type", "application/json")
 
-		_ = json.NewEncoder(w).Encode(map[string]any{
+		err := json.NewEncoder(w).Encode(map[string]any{
 			jsonResults: results,
 			jsonNode:    batchStubNode,
 		})
+		if err != nil {
+			t.Fatalf("encode batch delete response: %v", err)
+		}
 	}))
 
 	t.Cleanup(srv.Close)
@@ -270,13 +276,16 @@ func TestClient_BatchDelete_PerItemFailure(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 
-		_ = json.NewEncoder(w).Encode(map[string]any{
+		err := json.NewEncoder(w).Encode(map[string]any{
 			jsonResults: []map[string]any{
 				{jsonKey: "ok", "deleted": true, jsonOwners: []string{batchStubNode}},
 				{jsonKey: "drain", "deleted": false, "code": "DRAINING", "error": "node draining"},
 			},
 			jsonNode: batchStubNode,
 		})
+		if err != nil {
+			t.Fatalf("encode batch delete response: %v", err)
+		}
 	}))
 
 	t.Cleanup(srv.Close)
@@ -305,9 +314,12 @@ func TestClient_Batch_HTTPLevelFailureSurfacesError(t *testing.T) {
 	t.Parallel()
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		body, _ := json.Marshal(map[string]string{
+		body, err := json.Marshal(map[string]string{
 			"code": "INTERNAL", "error": "the world is on fire",
 		})
+		if err != nil {
+			t.Fatalf("marshal HTTP-level failure response: %v", err)
+		}
 
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusInternalServerError)
