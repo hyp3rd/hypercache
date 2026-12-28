@@ -2,12 +2,11 @@
 ---
 # PodDisruptionBudget keeps quorum reachable during voluntary
 # disruptions (node drains, rolling node upgrades, kubectl
-# evict). With replicaCount=5 and replicationFactor=3, the
-# default `minAvailable: 4` keeps every key reachable: at most
-# one pod can be voluntarily down at a time, and any single
-# pod down still leaves a quorum of 2-of-3 owners for every
-# key. Operators on smaller clusters should override
-# minAvailable accordingly.
+# evict). By default at most one pod may be voluntarily down at a
+# time, which leaves a quorum of every key's owners up for any
+# replication factor of 3 or more, whatever the cluster size.
+# Setting podDisruptionBudget.minAvailable pins an absolute number
+# instead.
 apiVersion: policy/v1
 kind: PodDisruptionBudget
 metadata:
@@ -15,7 +14,11 @@ metadata:
   labels:
     {{- include "hypercache.labels" . | nindent 4 }}
 spec:
+  {{- if not (kindIs "invalid" .Values.podDisruptionBudget.minAvailable) }}
   minAvailable: {{ .Values.podDisruptionBudget.minAvailable }}
+  {{- else }}
+  maxUnavailable: {{ .Values.podDisruptionBudget.maxUnavailable }}
+  {{- end }}
   selector:
     matchLabels:
       {{- include "hypercache.selectorLabels" . | nindent 6 }}

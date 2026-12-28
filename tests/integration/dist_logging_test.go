@@ -143,15 +143,45 @@ func TestDistLogging_AddPeerEmitsMembershipLogRecord(t *testing.T) {
 	// scoped to AddPeer's emission only.
 	buf.Reset()
 
-	dm.AddPeer("peer-B:7946")
+	// A peer that is up answers the introduction and is added under the
+	// identity it reports.
+	peerAddr := allocatePort(t)
+
+	peer := mustDistNode(ctx, t, "logging-B", peerAddr, nil, backend.WithDistReplication(1))
+
+	t.Cleanup(func() { _ = peer.Stop(ctx) })
+
+	dm.AddPeer(peerAddr)
 
 	rec := findRecord(parseLogRecords(t, buf.String()), "peer added to membership")
 	if rec == nil {
 		t.Fatalf("expected `peer added to membership` record; got:\n%s", buf.String())
 	}
 
-	if rec["peer_addr"] != "peer-B:7946" {
-		t.Errorf("peer_addr: want peer-B:7946, got %v", rec["peer_addr"])
+	if rec["peer_addr"] != peerAddr {
+		t.Errorf("peer_addr: want %s, got %v", peerAddr, rec["peer_addr"])
+	}
+
+	if !memberExists(dm, "logging-B") {
+		t.Errorf("the peer was not added under its own ID; members: %v", listMemberIDs(dm))
+	}
+
+	// A peer that does not answer is not invented: nothing is added, and
+	// the log says the address is kept for another attempt.
+	buf.Reset()
+
+	silent := allocatePort(t) // nothing listens here
+	before := len(dm.Membership().List())
+
+	dm.AddPeer(silent)
+
+	rec = findRecord(parseLogRecords(t, buf.String()), "peer did not answer; it is kept as a seed and asked again")
+	if rec == nil {
+		t.Fatalf("expected a record for the unreachable peer; got:\n%s", buf.String())
+	}
+
+	if got := len(dm.Membership().List()); got != before {
+		t.Errorf("an unreachable peer changed the membership: %d -> %d members", before, got)
 	}
 }
 

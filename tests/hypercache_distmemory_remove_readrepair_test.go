@@ -4,6 +4,7 @@ import (
 	"context"
 	"testing"
 
+	"github.com/hyp3rd/hypercache/pkg/backend"
 	cache "github.com/hyp3rd/hypercache/pkg/cache/v2"
 )
 
@@ -57,10 +58,15 @@ func TestDistMemoryRemoveReplication(t *testing.T) {
 }
 
 // TestDistMemoryReadRepair ensures a stale replica is healed on read.
+//
+// The read is a quorum read: it is the consistency level that compares
+// what the owners hold, which is what finds the replica behind. A read
+// at ONE asks one owner and takes its answer, so an owner that lost a
+// key reports a miss and nothing is compared.
 func TestDistMemoryReadRepair(t *testing.T) {
 	t.Parallel()
 
-	dc := SetupInProcessClusterRF(t, 2, 2)
+	dc := SetupInProcessClusterRF(t, 2, 2, backend.WithDistReadConsistency(backend.ConsistencyQuorum))
 
 	const key = "rr-key"
 
@@ -107,6 +113,11 @@ func TestDistMemoryReadRepair(t *testing.T) {
 
 	if !replicaNode.LocalContains(key) {
 		t.Fatalf("replica missing after read repair")
+	}
+
+	// The read found one owner without a key the other holds.
+	if missed := requester.Metrics().ReplicaGetMiss; missed != 1 {
+		t.Fatalf("ReplicaGetMiss: got %d, want 1", missed)
 	}
 
 	if replicaNode.Metrics().ReadRepair == 0 {

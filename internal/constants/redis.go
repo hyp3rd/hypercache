@@ -3,8 +3,6 @@ package constants
 import "time"
 
 const (
-	// RedisKeySetName is the name of the Redis key set.
-	RedisKeySetName = "hypercache"
 	// RedisDialTimeout is the timeout for the Redis dialer.
 	RedisDialTimeout = 10 * time.Second
 	// RedisClientMaxRetries is the maximum number of retries for the Redis client.

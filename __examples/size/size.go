@@ -1,20 +1,23 @@
+// Command size shows how to limit a cache by the size of the values it
+// holds and what happens to a write that does not fit.
 package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
-	"math/rand/v2"
 	"os"
 	"time"
 
 	"github.com/hyp3rd/hypercache"
-	"github.com/hyp3rd/hypercache/internal/constants"
 	"github.com/hyp3rd/hypercache/pkg/backend"
 )
 
 const (
-	numUsers      = 100
-	maxCacheSize  = 37326
+	usersPerList = 100
+	// maxCacheSize leaves room for two of the lists this example
+	// stores, not for three.
+	maxCacheSize  = 24 * 1024
 	cacheCapacity = 100000
 )
 
@@ -30,31 +33,33 @@ type user struct {
 	IsBanned   bool
 }
 
-func generateRandomUsers() []user {
-	users := make([]user, 0, numUsers)
+func generateUsers() []user {
+	users := make([]user, 0, usersPerList)
 
-	for i := range numUsers {
+	for i := range usersPerList {
 		users = append(users, user{
 			Name:       fmt.Sprintf("User%d", i),
-			Age:        rand.IntN(numUsers),
+			Age:        i,
 			LastAccess: time.Now(),
 			Pass:       fmt.Sprintf("Pass%d", i),
 			Email:      fmt.Sprintf("user%d@example.com", i),
 			Phone:      fmt.Sprintf("123456789%d", i),
-			IsAdmin:    rand.IntN(2) == 0,
-			IsGuest:    rand.IntN(2) == 0,
-			IsBanned:   rand.IntN(2) == 0,
+			IsAdmin:    i%2 == 0,
+			IsGuest:    i%3 == 0,
+			IsBanned:   i%5 == 0,
 		})
 	}
 
 	return users
 }
 
+// This example demonstrates how to limit the cache by the size of the
+// values it holds. A write that would take the cache over the limit is
+// rejected with ErrCacheFull; nothing is evicted to make room for it.
 func main() {
-	ctx, cancel := context.WithTimeout(context.Background(), constants.DefaultTimeout*2)
-	defer cancel()
+	ctx := context.Background()
 
-	config, err := hypercache.NewConfig[backend.InMemory](constants.InMemoryBackend)
+	config, err := hypercache.NewConfig[backend.InMemory](hypercache.InMemoryBackend)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 
@@ -63,7 +68,8 @@ func main() {
 
 	config.HyperCacheOptions = []hypercache.Option[backend.InMemory]{
 		hypercache.WithEvictionInterval[backend.InMemory](0),
-		hypercache.WithEvictionAlgorithm[backend.InMemory]("cawolfu"),
+		// Values are sized, and Allocation reports the total, only while
+		// a maximum cache size is set.
 		hypercache.WithMaxCacheSize[backend.InMemory](maxCacheSize),
 	}
 
@@ -71,28 +77,53 @@ func main() {
 		backend.WithCapacity[backend.InMemory](cacheCapacity),
 	}
 
-	// Create a new HyperCache with a capacity of 10
 	cache, err := hypercache.New(ctx, hypercache.GetDefaultManager(), config)
 	if err != nil {
-		panic(err)
+		fmt.Fprintln(os.Stderr, err)
+
+		return
 	}
 
+	defer func() { _ = cache.Stop(ctx) }()
+
 	for i := range 3 {
-		err = cache.Set(context.TODO(), fmt.Sprintf("key-%d", i), generateRandomUsers(), 0)
-		if err != nil {
-			fmt.Fprintln(os.Stdout, err, "set", i)
+		key := fmt.Sprintf("key-%d", i)
+
+		err = cache.Set(ctx, key, generateUsers(), 0)
+
+		switch {
+		case errors.Is(err, hypercache.ErrCacheFull):
+			fmt.Fprintln(os.Stdout, key, "does not fit:", err)
+		case err != nil:
+			fmt.Fprintln(os.Stderr, "unexpected error:", err)
+
+			return
+
+		default:
+			fmt.Fprintln(os.Stdout, key, "stored; bytes allocated:", cache.Allocation())
 		}
 	}
 
-	key, ok := cache.GetWithInfo(context.TODO(), "key-1")
-
+	item, ok := cache.GetWithInfo(ctx, "key-1")
 	if ok {
-		fmt.Fprintln(os.Stdout, "value", key.Value)
-		fmt.Fprintln(os.Stdout, "size", key.Size)
-	} else {
-		fmt.Fprintln(os.Stdout, "key not found")
+		fmt.Fprintln(os.Stdout, "size of key-1:", item.Size)
 	}
 
-	fmt.Fprintln(os.Stdout, cache.Count(context.TODO()))
-	fmt.Fprintln(os.Stdout, cache.Allocation())
+	// Replacing a value counts only the difference in size, so a value of
+	// the same size always fits, even into a cache that is nearly full.
+	err = cache.Set(ctx, "key-1", generateUsers(), 0)
+	fmt.Fprintln(os.Stdout, "replacing key-1:", err, "- bytes allocated:", cache.Allocation())
+
+	// Removing an item gives its bytes back, and the third list fits.
+	err = cache.Remove(ctx, "key-0")
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+
+		return
+	}
+
+	err = cache.Set(ctx, "key-2", generateUsers(), 0)
+	fmt.Fprintln(os.Stdout, "storing key-2 after removing key-0:", err)
+
+	fmt.Fprintln(os.Stdout, "items:", cache.Count(ctx), "bytes allocated:", cache.Allocation(), "of", cache.MaxCacheSize())
 }

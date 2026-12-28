@@ -8,83 +8,78 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/hyp3rd/hypercache"
-	"github.com/hyp3rd/hypercache/internal/sentinel"
-	"github.com/hyp3rd/hypercache/pkg/backend"
 )
 
-type hyperCacheGetCase struct {
-	name          string
-	key           string
-	value         any
-	expiry        time.Duration
-	expectedValue any
-	expectedErr   error
-	sleep         time.Duration
-	shouldSet     bool
-}
+func TestHyperCache_Get(t *testing.T) {
+	t.Parallel()
 
-func runHyperCacheGetCase(t *testing.T, cache *hypercache.HyperCache[backend.InMemory], tc hyperCacheGetCase) {
-	t.Helper()
-
-	if tc.shouldSet {
-		err := cache.Set(context.TODO(), tc.key, tc.value, tc.expiry)
-		if err != nil {
-			require.Equal(t, tc.expectedErr, err)
-		}
-
-		if tc.sleep > 0 {
-			time.Sleep(tc.sleep)
-		}
-	}
-
-	val, ok := cache.Get(context.TODO(), tc.key)
-	if tc.expectedErr != nil || !ok {
-		require.False(t, ok)
-
-		return
-	}
-
-	require.True(t, ok)
-	require.Equal(t, tc.expectedValue, val)
-}
-
-func TestHyperCache_Get(t *testing.T) { //nolint:paralleltest // subtests share cache instance
-	tests := []hyperCacheGetCase{
+	tests := []struct {
+		name string
+		key  string
+		// value is stored under key before the read, unless it is nil.
+		value  any
+		expiry time.Duration
+		// expired makes the test wait for the stored value to expire
+		// before it reads.
+		expired       bool
+		expectedValue any
+		expectedFound bool
+	}{
 		{
 			name:          "get with valid key",
 			key:           testKey1,
 			value:         testValue1,
-			expiry:        0,
 			expectedValue: testValue1,
+			expectedFound: true,
 		},
 		{
 			name:          "get with valid key and value with expiry",
 			key:           testKey2,
 			value:         testValue2,
-			expiry:        5 * time.Second,
+			expiry:        time.Hour,
 			expectedValue: testValue2,
+			expectedFound: true,
 		},
 		{
-			name:   "get with expired key",
-			key:    "key4",
-			value:  "value4",
-			expiry: 1 * time.Second,
-			sleep:  2 * time.Second,
+			name:    "get with expired key",
+			key:     "key4",
+			value:   "value4",
+			expiry:  time.Millisecond,
+			expired: true,
 		},
 		{
-			name:        "get with non-existent key",
-			key:         "key5",
-			value:       "value5",
-			expectedErr: sentinel.ErrKeyNotFound,
+			name: "get with non-existent key",
+			key:  "key5",
 		},
 	}
 
-	cache, err := hypercache.NewInMemoryWithDefaults(context.TODO(), 10)
-	require.NoError(t, err)
-
-	for _, tc := range tests { //nolint:paralleltest // subtests share cache instance
+	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			runHyperCacheGetCase(t, cache, tc)
+			t.Parallel()
+
+			cache, err := hypercache.NewInMemoryWithDefaults(context.Background(), 10)
+			require.NoError(t, err)
+
+			t.Cleanup(func() { _ = cache.Stop(context.Background()) })
+
+			if tc.value != nil {
+				require.NoError(t, cache.Set(t.Context(), tc.key, tc.value, tc.expiry))
+			}
+
+			if tc.expired {
+				require.Eventually(t, func() bool {
+					_, found := cache.Get(t.Context(), tc.key)
+
+					return !found
+				}, 5*time.Second, time.Millisecond, "the value never expired")
+
+				// The read that found the value expired removed it.
+				require.Zero(t, cache.Count(t.Context()))
+			}
+
+			val, found := cache.Get(t.Context(), tc.key)
+			require.Equal(t, tc.expectedFound, found)
+			require.Equal(t, tc.expectedValue, val)
 		})
 	}
 }

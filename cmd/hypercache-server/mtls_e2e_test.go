@@ -254,7 +254,7 @@ func startTLSServer(t *testing.T, cfg envConfig, hc *hypercache.HyperCache[backe
 		t.Fatalf("tls listen: %v", err)
 	}
 
-	app := fiber.New()
+	app := newTestApp()
 	registerClientRoutes(app, cfg.AuthPolicy, &nodeContext{hc: hc, nodeID: cfg.NodeID})
 
 	go func() {

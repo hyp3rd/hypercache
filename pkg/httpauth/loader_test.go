@@ -5,6 +5,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"golang.org/x/crypto/bcrypt"
 )
 
 // writeAuthYAML drops a YAML config in t.TempDir and returns its
@@ -238,6 +240,45 @@ cert_identities:
     scopes: [read]
 `,
 	},
+	{
+		name: "anonymous access next to credentials without stated scopes",
+		content: `
+tokens:
+  - id: x
+    token: secret-leak-canary
+    scopes: [read, write]
+allow_anonymous: true
+`,
+	},
+	{
+		name: "unknown anonymous scope",
+		content: `
+allow_anonymous: true
+anonymous_scopes: [everything]
+`,
+	},
+	{
+		name: "anonymous scopes without anonymous access",
+		content: `
+tokens:
+  - id: x
+    token: secret-leak-canary
+    scopes: [read]
+anonymous_scopes: [read]
+`,
+	},
+	{
+		name: "one token under two identities",
+		content: `
+tokens:
+  - id: x
+    token: secret-leak-canary
+    scopes: [read]
+  - id: y
+    token: secret-leak-canary
+    scopes: [admin]
+`,
+	},
 }
 
 // TestLoadFromFile_FailureModes covers the load-time errors the
@@ -406,5 +447,69 @@ users:
 
 	if !strings.Contains(err.Error(), "username") {
 		t.Errorf("error message should reference username; got %q", err.Error())
+	}
+}
+
+// TestLoadFromFile_AnonymousScopes pins the policy of a cache that is
+// public to read and needs a token to write: the file says what a
+// caller without a credential may do, and the loader carries it.
+func TestLoadFromFile_AnonymousScopes(t *testing.T) {
+	path := writeAuthYAML(t, `
+tokens:
+  - id: writer
+    token: the-write-token
+    scopes: [read, write]
+allow_anonymous: true
+anonymous_scopes: [read]
+`)
+
+	t.Setenv(EnvAuthConfig, path)
+	t.Setenv(EnvAuthToken, "")
+
+	policy, err := LoadFromEnv()
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+
+	if !policy.AllowAnonymous || len(policy.AnonymousScopes) != 1 || policy.AnonymousScopes[0] != ScopeRead {
+		t.Fatalf("anonymous access: allow=%v scopes=%v, want read only", policy.AllowAnonymous, policy.AnonymousScopes)
+	}
+
+	if anonymous := policy.anonymous(); anonymous.HasScope(ScopeWrite) || !anonymous.HasScope(ScopeRead) {
+		t.Fatalf("the anonymous identity holds %v, want read only", anonymous.Scopes)
+	}
+}
+
+// TestLoadFromFile_PreparesBasicAuth pins that a loaded policy carries
+// the memory of verified passwords, so every route built from it shares
+// one and a caller is hashed once for the whole API.
+func TestLoadFromFile_PreparesBasicAuth(t *testing.T) {
+	hash, err := bcrypt.GenerateFromPassword([]byte("pw"), bcrypt.MinCost)
+	if err != nil {
+		t.Fatalf("bcrypt: %v", err)
+	}
+
+	path := writeAuthYAML(t, `
+users:
+  - id: ops
+    username: ops
+    password_bcrypt: "`+string(hash)+`"
+    scopes: [read]
+`)
+
+	t.Setenv(EnvAuthConfig, path)
+	t.Setenv(EnvAuthToken, "")
+
+	policy, err := LoadFromEnv()
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+
+	if policy.verified == nil {
+		t.Fatalf("a loaded policy with users has no memory of verified passwords")
+	}
+
+	if copied := policy; copied.Prepared().verified != policy.verified {
+		t.Fatalf("a copy of the policy does not share the memory of verified passwords")
 	}
 }

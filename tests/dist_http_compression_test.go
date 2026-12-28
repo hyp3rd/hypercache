@@ -199,3 +199,42 @@ func TestDistHTTP_CompressionDisabledRoundTrip(t *testing.T) {
 	value := []byte(strings.Repeat("y", 1024))
 	roundTripValueOnRemote(t, a, b, "uncompressed-key", value)
 }
+
+// TestDistHTTP_CompressionNeedNotMatchAcrossNodes pins what lets the
+// threshold be changed one node at a time: it governs what a node sends,
+// and every node decompresses what it receives. A node that compresses
+// replicates to one that does not, and the other way round.
+func TestDistHTTP_CompressionNeedNotMatchAcrossNodes(t *testing.T) {
+	t.Parallel()
+
+	addrA := AllocatePort(t)
+	addrB := AllocatePort(t)
+
+	a := newCompressionNode(t, "mixed-A", addrA, []string{addrB}, 256)
+	b := newCompressionNode(t, "mixed-B", addrB, []string{addrA}, 0)
+
+	met := Eventually(settleTimeout, func() bool {
+		return SeesAlive(a, "mixed-B") && SeesAlive(b, "mixed-A") && a.Ready() && b.Ready()
+	})
+	if !met {
+		t.Fatalf("the two nodes did not form a cluster")
+	}
+
+	value := []byte(strings.Repeat("z", 2048))
+
+	roundTripValueOnRemote(t, a, b, "sent-compressed", value)
+	roundTripValueOnRemote(t, b, a, "sent-plain", value)
+
+	for _, node := range []*backend.DistMemory{a, b} {
+		for _, key := range []string{"sent-compressed", "sent-plain"} {
+			item, held := node.LocalItem(key)
+			if !held {
+				t.Fatalf("node %s does not hold %q", node.LocalNodeID(), key)
+			}
+
+			if stored, isBytes := item.Value.([]byte); !isBytes || string(stored) != string(value) {
+				t.Fatalf("node %s holds %q as %T of another content", node.LocalNodeID(), key, item.Value)
+			}
+		}
+	}
+}

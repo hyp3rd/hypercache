@@ -7,171 +7,166 @@ import (
 	"time"
 
 	"github.com/hyp3rd/ewrap"
-	"golang.org/x/oauth2"
 	"golang.org/x/oauth2/clientcredentials"
 )
 
-// Option configures the Client at construction time. Options are
-// applied in order; later options can override earlier ones (the
-// last auth option wins, for example).
+// Option configures the Client at construction time. Options only
+// record what the caller asked for; New assembles the client once all
+// of them have run, so their order does not matter. The one exception
+// is by design: of several auth options, the last one is in effect.
 type Option func(*Client) error
 
-// Static option errors. Surface here as wrapped %w values so callers
-// can errors.Is against the specific failure mode.
+// Static option errors.
 var (
 	errBearerEmpty    = ewrap.New("client: WithBearerAuth: empty token")
+	errBearerInvalid  = ewrap.New("client: WithBearerAuth: token is not a valid header value")
 	errBasicEmpty     = ewrap.New("client: WithBasicAuth: empty username or password")
 	errOIDCEmpty      = ewrap.New("client: WithOIDCClientCredentials: missing required field")
 	errHTTPClientNil  = ewrap.New("client: WithHTTPClient: nil *http.Client")
 	errRefreshTooFast = ewrap.New("client: WithTopologyRefresh: interval below 1s floor")
 )
 
-// minRefreshInterval is the floor below which topology refresh
-// becomes self-defeating: clients hitting /cluster/members faster
-// than once per second add more load than they save. Tighter intervals
-// are caught at construction; the floor doesn't apply to manually-
-// triggered refreshes via RefreshTopology (which exists for tests
-// and operator-driven refreshes).
+// minRefreshInterval is the floor below which a topology refresh costs
+// the cluster more than it saves the client: each one makes up to
+// topologyFanout nodes serialize their membership.
 const minRefreshInterval = time.Second
 
-// WithBearerAuth wires a static bearer token. Every request includes
-// `Authorization: Bearer <token>`. The token does NOT get refreshed —
-// for short-lived tokens (OIDC), use WithOIDCClientCredentials
-// instead.
+// settings is what the options record for New to assemble.
+type settings struct {
+	// httpClient is the caller's client, or nil for the SDK's own.
+	httpClient *http.Client
+	// authHeader is a fixed Authorization value (bearer or Basic).
+	authHeader string
+	// oidc is set when the access token comes from an identity
+	// provider instead.
+	oidc *clientcredentials.Config
+	// refreshInterval is the topology refresh period; zero disables it.
+	refreshInterval time.Duration
+}
+
+// WithBearerAuth sends `Authorization: Bearer <token>` on every request
+// to the cache. The token is static; for tokens that expire, use
+// WithOIDCClientCredentials.
 //
-// Mutually exclusive with WithBasicAuth and WithOIDCClientCredentials
-// — applying multiple auth options keeps the last one (the underlying
-// transport is replaced wholesale).
+// Of several auth options, the last one is in effect.
 func WithBearerAuth(token string) Option {
 	return func(c *Client) error {
 		if token == "" {
 			return errBearerEmpty
 		}
 
-		c.http = httpClientWithAuth(c.http, bearerAuthTransport(token))
+		if !validHeaderValue(token) {
+			return errBearerInvalid
+		}
+
+		c.settings.authHeader = "Bearer " + token
+		c.settings.oidc = nil
 
 		return nil
 	}
 }
 
-// WithBasicAuth wires HTTP Basic auth. Every request includes
-// `Authorization: Basic base64(username:password)`. Requires the
-// server to be configured with a matching `users:` block in
+// WithBasicAuth sends HTTP Basic credentials on every request to the
+// cache. The server must list the user in the `users:` block of
 // HYPERCACHE_AUTH_CONFIG.
 //
-// The cache rejects Basic over plaintext by default — set
-// `allow_basic_without_tls: true` server-side only for dev stacks.
-// The client does NOT enforce this client-side (the server does);
-// running this option against an http://-prefixed endpoint will
-// silently leak the password if the server lets you.
+// The server refuses Basic over plaintext unless it was told to allow
+// it; the client does not second-guess that, so with an http:// seed
+// and a permissive server the password travels in the clear.
+//
+// Of several auth options, the last one is in effect.
 func WithBasicAuth(username, password string) Option {
 	return func(c *Client) error {
 		if username == "" || password == "" {
 			return errBasicEmpty
 		}
 
-		encoded := base64.StdEncoding.EncodeToString([]byte(username + ":" + password))
-
-		c.http = httpClientWithAuth(c.http, bearerLikeAuthTransport("Basic "+encoded))
+		c.settings.authHeader = "Basic " + base64.StdEncoding.EncodeToString([]byte(username+":"+password))
+		c.settings.oidc = nil
 
 		return nil
 	}
 }
 
-// WithOIDCClientCredentials wires the OAuth2 client-credentials
-// flow. The client fetches an access token from the IdP, caches it
-// in memory, refreshes before expiry, and presents it as a bearer
-// on every cache request — all transparent to the caller.
+// WithOIDCClientCredentials authenticates with the OAuth2
+// client-credentials flow: the client obtains an access token from the
+// identity provider, keeps it in memory, renews it ahead of its expiry
+// and presents it as a bearer token to the cache.
 //
 // Required cfg fields: ClientID, ClientSecret, TokenURL. Scopes and
-// EndpointParams are optional but typically needed (many IdPs
-// require an `audience` request param via EndpointParams for the
-// resulting JWT's aud claim to match the cache's expectation).
+// EndpointParams are optional but usually needed (many providers want
+// an `audience` in EndpointParams for the token's aud claim to match
+// what the cache expects).
 //
-// See the distributed-oidc-client example for the discovery flow
-// that resolves TokenURL from the IdP's
-// /.well-known/openid-configuration document.
+// The token endpoint is reached through the same HTTP client as the
+// cache (see WithHTTPClient), and receives the client credentials of
+// cfg and nothing else. A request waits for a token no longer than its
+// own context allows; a failure to obtain one surfaces as
+// ErrTokenAcquisition.
+//
+// Of several auth options, the last one is in effect.
 func WithOIDCClientCredentials(cfg clientcredentials.Config) Option {
 	return func(c *Client) error {
 		if cfg.ClientID == "" || cfg.ClientSecret == "" || cfg.TokenURL == "" {
 			return errOIDCEmpty
 		}
 
-		// oauth2.NewClient returns an *http.Client whose Transport
-		// auto-injects Authorization: Bearer <token> and handles
-		// refresh transparently. Pass the existing Transport as
-		// the base so any prior WithHTTPClient (e.g. mTLS) is
-		// preserved.
-		base := c.http
-		if base == nil {
-			base = http.DefaultClient
-		}
-
-		baseCtx := contextWithBaseHTTP(base)
-
-		// Wrap the underlying TokenSource so rotations log via the
-		// client's slog.Logger. The wrapper holds a pointer to the
-		// Client so WithLogger applied AFTER this option still
-		// reaches the refresh log surface — c.logger is read at
-		// rotation time, not capture time.
-		source := newLoggingTokenSource(cfg.TokenSource(baseCtx), c)
-
-		c.http = oauth2.NewClient(baseCtx, source)
+		c.settings.authHeader = ""
+		c.settings.oidc = &cfg
 
 		return nil
 	}
 }
 
-// WithHTTPClient injects a pre-configured *http.Client. Use this to
-// supply a custom Transport (mTLS, custom dialer, connection-pool
-// tuning) that the rest of the client builds on. Auth options
-// applied after this one will wrap the Transport; auth options
-// applied before may be overwritten.
+// WithHTTPClient makes the client send its requests through httpClient,
+// for a custom transport: mutual TLS, a private CA, a proxy, a tuned
+// dialer. Any auth option applies on top of it, in either order, so a
+// client certificate in the transport combines with a bearer token.
 //
-// The injected client's Timeout is honored as the per-request
-// deadline ceiling; nil Timeout means no timeout (the caller's
-// context still applies).
+// The client works on a copy: httpClient itself is not modified and its
+// connections are not closed by Close. Its Timeout bounds each attempt
+// (zero means only the caller's context does), its Jar is used, and its
+// redirect policy is not: the client never follows a redirect (see
+// ErrRedirect).
 func WithHTTPClient(httpClient *http.Client) Option {
 	return func(c *Client) error {
 		if httpClient == nil {
 			return errHTTPClientNil
 		}
 
-		c.http = httpClient
+		c.settings.httpClient = httpClient
 
 		return nil
 	}
 }
 
-// WithTopologyRefresh enables periodic refresh of the client's
-// view of the cluster. On each tick the client GETs
-// /cluster/members from any reachable endpoint and replaces its
-// in-memory endpoint list with the alive-or-suspect members'
-// API addresses.
+// WithTopologyRefresh makes the client learn the cluster's members and
+// keep that view current: once right away, then every interval. From
+// the topology it takes each member's client API address and the hash
+// ring, which lets it send a request for a key straight to a node that
+// owns the key.
 //
-// Pass 0 (or any negative duration) to disable refresh — the
-// client will use only the seeds supplied to New for its lifetime.
+// The seeds stay in use as the last resort whatever a refresh reports.
+// Against servers that do not serve the topology route the client
+// simply keeps working with its seeds.
 //
-// Intervals below 1 second are rejected at construction. The
-// floor exists because /cluster/members serializes a full
-// membership snapshot; clients hammering it faster than 1s add
-// more load than they save.
+// Pass 0 (or a negative duration) to disable the refresh. Intervals
+// below one second are rejected.
 func WithTopologyRefresh(interval time.Duration) Option {
 	return func(c *Client) error {
 		if interval > 0 && interval < minRefreshInterval {
 			return errRefreshTooFast
 		}
 
-		c.refreshInterval = interval
+		c.settings.refreshInterval = max(interval, 0)
 
 		return nil
 	}
 }
 
-// WithLogger sets the structured logger the client uses for
-// background events (topology refresh outcomes, failover decisions).
-// Defaults to a discard handler so embedded use stays silent.
-// Passing nil resets to the default.
+// WithLogger sets the structured logger the client uses for background
+// events (topology refreshes, calls that fail over, token rotations). The default
+// discards everything. Passing nil restores the default.
 func WithLogger(logger *slog.Logger) Option {
 	return func(c *Client) error {
 		if logger == nil {
@@ -182,4 +177,18 @@ func WithLogger(logger *slog.Logger) Option {
 
 		return nil
 	}
+}
+
+// validHeaderValue reports whether s can be sent as an HTTP header
+// value: no control characters, which is what a line break smuggled
+// into a token would be.
+func validHeaderValue(s string) bool {
+	for i := range len(s) {
+		b := s[i]
+		if (b < ' ' && b != '\t') || b == 0x7f {
+			return false
+		}
+	}
+
+	return true
 }

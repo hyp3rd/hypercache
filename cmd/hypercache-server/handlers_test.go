@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -29,15 +30,26 @@ import (
 func newTestServer(t *testing.T) *fiber.App {
 	t.Helper()
 
+	app, _ := newTestNode(t)
+
+	return app
+}
+
+// newTestNode builds a single-node cache behind the real client route
+// table, open to anonymous callers, and returns both so a test can act
+// on the cache directly (drain it, inspect it).
+func newTestNode(t *testing.T, extra ...backend.DistMemoryOption) (*fiber.App, *hypercache.HyperCache[backend.DistMemory]) {
+	t.Helper()
+
 	cfg, err := hypercache.NewConfig[backend.DistMemory](constants.DistMemoryBackend)
 	if err != nil {
 		t.Fatalf("new config: %v", err)
 	}
 
-	cfg.DistMemoryOptions = []backend.DistMemoryOption{
-		backend.WithDistNode("test-node", "127.0.0.1:0"),
+	cfg.DistMemoryOptions = append([]backend.DistMemoryOption{
+		backend.WithDistNode(testNodeID, "127.0.0.1:0"),
 		backend.WithDistReplication(1),
-	}
+	}, extra...)
 
 	hc, err := hypercache.New(t.Context(), hypercache.GetDefaultManager(), cfg)
 	if err != nil {
@@ -46,22 +58,20 @@ func newTestServer(t *testing.T) *fiber.App {
 
 	t.Cleanup(func() { _ = hc.Stop(context.Background()) })
 
-	app := fiber.New()
-	nodeCtx := &nodeContext{hc: hc, nodeID: "test-node"}
+	app := newTestApp()
 
-	// Match production ordering: literal /v1/cache/keys before the
-	// parameterized /v1/cache/:key so the router picks handleListKeys
-	// for the literal path.
-	app.Get("/v1/cache/keys", func(c fiber.Ctx) error { return handleListKeys(c, nodeCtx) })
-	app.Get("/v1/cache/:key", func(c fiber.Ctx) error { return handleGet(c, nodeCtx) })
-	app.Head("/v1/cache/:key", func(c fiber.Ctx) error { return handleHead(c, nodeCtx) })
-	app.Put("/v1/cache/:key", func(c fiber.Ctx) error { return handlePut(c, nodeCtx) })
-	app.Delete("/v1/cache/:key", func(c fiber.Ctx) error { return handleDelete(c, nodeCtx) })
-	app.Post("/v1/cache/batch/get", func(c fiber.Ctx) error { return handleBatchGet(c, nodeCtx) })
-	app.Post("/v1/cache/batch/put", func(c fiber.Ctx) error { return handleBatchPut(c, nodeCtx) })
-	app.Post("/v1/cache/batch/delete", func(c fiber.Ctx) error { return handleBatchDelete(c, nodeCtx) })
+	registerClientRoutes(app, openPolicy(), &nodeContext{hc: hc, nodeID: testNodeID})
 
-	return app
+	return app, hc
+}
+
+// testNodeID is the ID of the single node most tests in this package run.
+const testNodeID = "test-node"
+
+// newTestApp builds the client API application the way the binary does,
+// error handler included, so a test sees the answers a client would.
+func newTestApp() *fiber.App {
+	return newClientApp(slog.New(slog.DiscardHandler))
 }
 
 // doRequest is a small wrapper around fiber's in-memory test
@@ -132,7 +142,7 @@ func TestHandleHead_PresentAndMissing(t *testing.T) {
 		t.Fatal("HEAD response missing X-Cache-Version header")
 	}
 
-	if head.headers.Get("X-Cache-Node") != "test-node" {
+	if head.headers.Get("X-Cache-Node") != testNodeID {
 		t.Fatalf("X-Cache-Node = %q, want test-node", head.headers.Get("X-Cache-Node"))
 	}
 

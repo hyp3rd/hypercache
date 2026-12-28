@@ -4,12 +4,12 @@ Cluster size: {{ .Values.replicaCount }} pods, replication factor {{ .Values.clu
 
 Endpoints (from inside the cluster):
 
-  Client API : http://{{ include "hypercache.fullname" . }}.{{ .Release.Namespace }}.svc.cluster.local:{{ .Values.service.client.port }}
-  Management : http://{{ include "hypercache.fullname" . }}-mgmt.{{ .Release.Namespace }}.svc.cluster.local:{{ .Values.service.mgmt.port }}
+  Client API : http://{{ include "hypercache.fullname" . }}.{{ .Release.Namespace }}.svc.{{ .Values.clusterDomain }}:{{ .Values.service.client.port }}
+  Management : http://{{ include "hypercache.fullname" . }}-mgmt.{{ .Release.Namespace }}.svc.{{ .Values.clusterDomain }}:{{ .Values.service.mgmt.port }}
 
 Per-pod hostnames (for direct dist-HTTP debugging):
 {{- range $i, $_ := until (.Values.replicaCount | int) }}
-  {{ include "hypercache.fullname" $ }}-{{ $i }}.{{ include "hypercache.headlessServiceName" $ }}.{{ $.Release.Namespace }}.svc.cluster.local:{{ $.Values.ports.dist }}
+  {{ include "hypercache.fullname" $ }}-{{ $i }}.{{ include "hypercache.headlessServiceName" $ }}.{{ $.Release.Namespace }}.svc.{{ $.Values.clusterDomain }}:{{ $.Values.ports.dist }}
 {{- end }}
 
 Quick verification:

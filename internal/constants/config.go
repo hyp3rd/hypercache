@@ -8,13 +8,13 @@ import "time"
 const (
 	// DefaultTimeout is the default timeout duration for cache operations.
 	DefaultTimeout = 5 * time.Second
-	// DefaultExpirationInterval is the default duration for cache item expiration.
-	// Items in the cache will be considered expired after this duration if not
-	// explicitly set otherwise.
+	// DefaultExpirationInterval is how often the cache looks for expired
+	// items and removes them. It is not a time to live: an item expires
+	// when the expiration it was stored with has passed.
 	DefaultExpirationInterval = 30 * time.Minute
-	// DefaultEvictionInterval is the default duration for cache eviction.
-	// The cache will run its eviction process at this interval to remove
-	// expired or least recently used items based on the configured algorithm.
+	// DefaultEvictionInterval is how often a cache that evicts in the
+	// background is brought back within its capacity, by removing the
+	// items the configured algorithm picks.
 	DefaultEvictionInterval = 10 * time.Minute
 	// DefaultEvictionAlgorithm is the default eviction algorithm to use.
 	// Specifies which algorithm (LRU - Least Recently Used) should be applied

@@ -2,7 +2,6 @@ package v2
 
 import (
 	"bytes"
-	"encoding"
 	"strings"
 	"sync"
 	"time"
@@ -21,8 +20,24 @@ const bytesPerKB = 1024
 var cborHandle = &codec.CborHandle{}
 
 //nolint:gochecknoglobals
-var bufPool = sync.Pool{ // *bytes.Buffer
-	New: func() any { return new(bytes.Buffer) },
+var bufPool = sync.Pool{ // *sizeScratch
+	New: func() any { return newSizeScratch() },
+}
+
+// sizeScratch is what one size computation needs: a buffer to encode
+// into and an encoder that writes to it.
+type sizeScratch struct {
+	buf     bytes.Buffer
+	encoder *codec.Encoder
+}
+
+// newSizeScratch returns a buffer with an encoder bound to it.
+func newSizeScratch() *sizeScratch {
+	scratch := &sizeScratch{}
+
+	scratch.encoder = codec.NewEncoder(&scratch.buf, cborHandle)
+
+	return scratch
 }
 
 // ItemPoolManager manages Item object pools for memory efficiency (v2).
@@ -105,75 +120,24 @@ func (it *Item) Valid() error {
 
 // Expired reports whether the item has expired.
 func (it *Item) Expired() bool {
-	return it.Expiration > 0 && time.Since(it.LastAccess) > it.Expiration
+	return it.ExpiredAt(time.Now())
 }
 
-// Sizer allows custom values to report their encoded size without serialization.
-type Sizer interface{ SizeBytes() int }
+// ExpiredAt reports whether the item has expired at the given time. It
+// lets a caller that checks many items read the clock once.
+func (it *Item) ExpiredAt(now time.Time) bool {
+	return it.Expiration > 0 && now.Sub(it.LastAccess) > it.Expiration
+}
 
-// SetSize computes and sets Size using fast paths and pooled encoder/buffer.
-// This preserves original behavior (size of serialized value) but reduces allocations.
+// SetSize computes the size of the item's value with SizeOf and stores
+// it in Size.
 func (it *Item) SetSize() error {
-	// Fast paths for common types
-	switch val := it.Value.(type) {
-	case []byte:
-		it.Size = int64(len(val))
-
-		return nil
-
-	case string:
-		it.Size = int64(len(val))
-
-		return nil
-
-	case encoding.BinaryMarshaler:
-		b, err := val.MarshalBinary()
-		if err != nil {
-			return sentinel.ErrInvalidSize
-		}
-
-		it.Size = int64(len(b))
-
-		return nil
-
-	case Sizer:
-		it.Size = int64(val.SizeBytes())
-
-		return nil
-	}
-
-	// Fallback to CBOR encoding into a pooled bytes.Buffer
-	bufAny := bufPool.Get()
-
-	buf, ok := bufAny.(*bytes.Buffer)
-	if !ok {
-		// extremely unlikely; create a new buffer
-		buf = new(bytes.Buffer)
-	}
-
-	buf.Reset()
-
-	// Avoid retaining huge buffers in the pool
-	const maxKeepCap = 1 << 20 // 1 MiB
-
-	defer func() {
-		if buf.Cap() > maxKeepCap {
-			// let GC reclaim a too-large buffer
-			return
-		}
-
-		buf.Reset()
-		bufPool.Put(buf)
-	}()
-
-	enc := codec.NewEncoder(buf, cborHandle)
-
-	err := enc.Encode(it.Value)
+	size, err := SizeOf(it.Value)
 	if err != nil {
-		return sentinel.ErrInvalidSize
+		return err
 	}
 
-	it.Size = int64(buf.Len())
+	it.Size = size
 
 	return nil
 }

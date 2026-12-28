@@ -8,6 +8,7 @@ import (
 	"maps"
 	"net/http"
 	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -50,6 +51,12 @@ type idpStub struct {
 	signer jose.Signer
 	issuer string
 	keyID  string
+	// keyFetches counts the requests for the key set.
+	keyFetches atomic.Int64
+	// stall, once closed over by a test, makes the key set endpoint
+	// hold every request until the test ends.
+	stall atomic.Bool
+	done  chan struct{}
 }
 
 // newIdPStub mints an RSA key pair, builds a JWKS document from
@@ -85,7 +92,7 @@ func newIdPStub(t *testing.T) *idpStub {
 		},
 	}
 
-	stub := &idpStub{signer: signer, keyID: keyID}
+	stub := &idpStub{signer: signer, keyID: keyID, done: make(chan struct{})}
 
 	mux := http.NewServeMux()
 
@@ -108,21 +115,42 @@ func newIdPStub(t *testing.T) *idpStub {
 		}
 	})
 
-	mux.HandleFunc("/jwks", func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-
-		encodeErr := json.NewEncoder(w).Encode(jwks)
-		if encodeErr != nil {
-			t.Fatalf("encode jwks: %v", encodeErr)
-		}
-	})
+	mux.HandleFunc("/jwks", func(w http.ResponseWriter, r *http.Request) { stub.serveKeys(t, w, r, jwks) })
 
 	stub.server = httptest.NewServer(mux)
 	stub.issuer = stub.server.URL
 
-	t.Cleanup(stub.server.Close)
+	t.Cleanup(func() {
+		close(stub.done)
+		stub.server.Close()
+	})
 
 	return stub
+}
+
+// serveKeys answers a request for the key set: it counts it, and holds
+// it until the test ends when the stub is told to stall.
+func (s *idpStub) serveKeys(t *testing.T, w http.ResponseWriter, r *http.Request, jwks jose.JSONWebKeySet) {
+	t.Helper()
+
+	s.keyFetches.Add(1)
+
+	if s.stall.Load() {
+		select {
+		case <-s.done:
+		case <-r.Context().Done():
+		}
+
+		return
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+
+	// Handler-local on purpose: each request runs on its own goroutine.
+	err := json.NewEncoder(w).Encode(jwks)
+	if err != nil {
+		t.Errorf("encode jwks: %v", err)
+	}
 }
 
 // sign builds a signed JWT with the given claim map. Always
@@ -173,7 +201,7 @@ func driveVerify(
 ) (httpauth.Identity, error) {
 	t.Helper()
 
-	app := fiber.New()
+	app := newTestApp()
 
 	var (
 		got      httpauth.Identity

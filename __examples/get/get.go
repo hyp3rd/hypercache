@@ -1,3 +1,4 @@
+// Command get reads items back with Get, GetMultiple and GetOrSet.
 package main
 
 import (
@@ -8,14 +9,14 @@ import (
 	"time"
 
 	"github.com/hyp3rd/hypercache"
-	"github.com/hyp3rd/hypercache/internal/constants"
 )
 
 const cacheCapacity = 10
 
 func main() {
-	ctx, cancel := context.WithTimeout(context.Background(), constants.DefaultTimeout)
+	ctx, cancel := context.WithTimeout(context.Background(), hypercache.DefaultTimeout)
 	defer cancel()
+
 	// Create a new HyperCache with a capacity of 10
 	cache, err := hypercache.NewInMemoryWithDefaults(ctx, cacheCapacity)
 	if err != nil {
@@ -23,40 +24,48 @@ func main() {
 
 		return
 	}
+
 	// Stop the cache when the program exits
-	defer cache.Stop(ctx)
+	defer func() {
+		stopErr := cache.Stop(ctx)
+		if stopErr != nil {
+			fmt.Fprintln(os.Stderr, stopErr)
+		}
+	}()
 
 	log.Println("adding items to the cache")
+
 	// Add 10 items to the cache
-	for i := range 10 {
+	for i := range cacheCapacity {
 		key := fmt.Sprintf("key%d", i)
 		val := fmt.Sprintf("val%d", i)
 
 		err = cache.Set(ctx, key, val, time.Minute)
 		if err != nil {
-			fmt.Fprintf(os.Stdout, "unexpected error: %v\n", err)
+			fmt.Fprintf(os.Stderr, "unexpected error: %v\n", err)
 
 			return
 		}
 	}
 
 	log.Println("fetching items from the cache using the `GetMultiple` method, key11 does not exist")
-	// Retrieve the specific of items from the cache
+
+	// Retrieve several items at once. Keys that could not be read come
+	// back in the second result, each with the reason.
 	items, errs := cache.GetMultiple(ctx, "key1", "key7", "key9", "key11")
 
-	// Print the errors if any
 	for k, e := range errs {
 		log.Printf("error fetching item %s: %s\n", k, e)
 	}
 
-	// Print the items
 	for k, v := range items {
 		fmt.Fprintln(os.Stdout, k, v)
 	}
 
 	log.Println("fetching items from the cache using the `GetOrSet` method")
-	// Retrieve a specific of item from the cache
-	// If the item is not found, set it and return the value
+
+	// Retrieve an item, storing the given value first when the key is
+	// not in the cache.
 	val, err := cache.GetOrSet(ctx, "key11", "val11", time.Minute)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)

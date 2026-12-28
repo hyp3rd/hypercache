@@ -55,7 +55,7 @@ parseSeedSpec drops the self-entry by ID match. This means the
 SAME env value applies to every replica, so a StatefulSet (which
 only supports a single pod template) can express it.
 
-Format: `<podname>@<podname>.<headless>.<ns>.svc.cluster.local:<port>`
+Format: `<podname>@<podname>.<headless>.<ns>.svc.<clusterDomain>:<port>`
 */}}
 {{- define "hypercache.seedList" -}}
 {{- $fullname := include "hypercache.fullname" . -}}
@@ -65,7 +65,7 @@ Format: `<podname>@<podname>.<headless>.<ns>.svc.cluster.local:<port>`
 {{- $count := .Values.replicaCount | int -}}
 {{- $entries := list -}}
 {{- range $i, $_ := until $count -}}
-{{- $entry := printf "%s-%d@%s-%d.%s.%s.svc.cluster.local:%d" $fullname $i $fullname $i $svc $ns $port -}}
+{{- $entry := printf "%s-%d@%s-%d.%s.%s.svc.%s:%d" $fullname $i $fullname $i $svc $ns $.Values.clusterDomain $port -}}
 {{- $entries = append $entries $entry -}}
 {{- end -}}
 {{- join "," $entries -}}

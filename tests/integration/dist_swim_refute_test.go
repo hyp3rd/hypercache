@@ -47,7 +47,7 @@ func TestDistSWIM_HTTPGossipExchange(t *testing.T) {
 
 	members := snapshotMembers(a)
 
-	err := transport.Gossip(context.Background(), "swim-B", members)
+	_, err := transport.Gossip(context.Background(), "swim-B", members)
 	if err != nil {
 		t.Fatalf("gossip A→B: %v", err)
 	}

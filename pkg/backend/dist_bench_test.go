@@ -57,7 +57,29 @@ func benchDistCluster(b *testing.B, n int, opts ...DistMemoryOption) []*DistMemo
 		nodes = append(nodes, dm)
 	}
 
+	benchWaitReady(b, nodes)
+
 	return nodes
+}
+
+// benchWaitReady blocks until every node has finished the pull it runs
+// at start. A node still catching up does not answer reads for its
+// peers, so a benchmark started earlier would time the cluster's first
+// moments instead of its steady state.
+func benchWaitReady(b *testing.B, nodes []*DistMemory) {
+	b.Helper()
+
+	deadline := time.Now().Add(10 * time.Second)
+
+	for _, node := range nodes {
+		for !node.Ready() {
+			if time.Now().After(deadline) {
+				b.Fatalf("node %s is not ready", node.LocalNodeID())
+			}
+
+			time.Sleep(time.Millisecond)
+		}
+	}
 }
 
 func benchKeys() []string {
@@ -127,7 +149,7 @@ func BenchmarkDistGet_5Nodes_One(b *testing.B)    { benchmarkDistGet(b, 5, Consi
 func BenchmarkDistGet_5Nodes_Quorum(b *testing.B) { benchmarkDistGet(b, 5, ConsistencyQuorum) }
 
 // BenchmarkDistGet_3Nodes_One_Miss reads keys nobody wrote: the cost of
-// a cache miss, which walks the key's other owners.
+// a cache miss, which an owner that has caught up answers by itself.
 func BenchmarkDistGet_3Nodes_One_Miss(b *testing.B) {
 	nodes := benchDistCluster(b, 3, WithDistReadConsistency(ConsistencyOne))
 	ctx := context.Background()
@@ -285,9 +307,7 @@ func benchHTTPCluster(b *testing.B, opts ...DistMemoryOption) []*DistMemory {
 		nodes = append(nodes, dm)
 	}
 
-	// The listeners accept as soon as they are bound; give the nodes a
-	// moment to finish wiring before the timer starts.
-	time.Sleep(50 * time.Millisecond)
+	benchWaitReady(b, nodes)
 
 	return nodes
 }
@@ -363,5 +383,195 @@ func BenchmarkDistGet_HTTP_3Nodes_Quorum(b *testing.B) {
 		}
 
 		i++
+	}
+}
+
+// BenchmarkDistSet_3Nodes_AtCapacity writes new keys into a cluster whose
+// nodes are full, so every write makes each owner evict and tell the
+// others: the cost of the capacity bound on the write path.
+func BenchmarkDistSet_3Nodes_AtCapacity(b *testing.B) {
+	const capacity = 2048
+
+	nodes := benchDistCluster(b, 3, WithDistWriteConsistency(ConsistencyQuorum), WithDistCapacity(capacity))
+	value := make([]byte, benchValueSize)
+	ctx := context.Background()
+
+	for i := range capacity {
+		err := nodes[0].Set(ctx, &cache.Item{Key: "warm-" + strconv.Itoa(i), Value: value})
+		if err != nil {
+			b.Fatalf("warm up: %v", err)
+		}
+	}
+
+	b.ReportAllocs()
+
+	i := 0
+
+	for b.Loop() {
+		err := nodes[i%len(nodes)].Set(ctx, &cache.Item{Key: "fresh-" + strconv.Itoa(i), Value: value})
+		if err != nil {
+			b.Fatalf("set: %v", err)
+		}
+
+		i++
+	}
+}
+
+// BenchmarkDistSync_InSync reconciles two nodes that already agree on
+// 100k shared keys: the steady-state cost of one anti-entropy round with
+// one peer.
+func BenchmarkDistSync_InSync(b *testing.B) {
+	const keys = 100_000
+
+	nodes := benchDistCluster(b, 3, WithDistHydration(false))
+	value := make([]byte, benchValueSize)
+	ctx := context.Background()
+
+	for i := range keys {
+		err := nodes[0].Set(ctx, &cache.Item{Key: "sync-" + strconv.Itoa(i), Value: value})
+		if err != nil {
+			b.Fatalf("seed: %v", err)
+		}
+	}
+
+	peer := string(nodes[1].LocalNodeID())
+
+	b.ReportAllocs()
+
+	for b.Loop() {
+		err := nodes[0].SyncWith(ctx, peer)
+		if err != nil {
+			b.Fatalf("sync: %v", err)
+		}
+	}
+}
+
+// BenchmarkDistSync_BuildTree summarizes 100k keys for one peer.
+func BenchmarkDistSync_BuildTree(b *testing.B) {
+	const keys = 100_000
+
+	nodes := benchDistCluster(b, 3, WithDistHydration(false))
+	value := make([]byte, benchValueSize)
+	ctx := context.Background()
+
+	for i := range keys {
+		err := nodes[0].Set(ctx, &cache.Item{Key: "tree-" + strconv.Itoa(i), Value: value})
+		if err != nil {
+			b.Fatalf("seed: %v", err)
+		}
+	}
+
+	peer := nodes[1].LocalNodeID()
+
+	b.ReportAllocs()
+
+	for b.Loop() {
+		_ = nodes[0].buildTree(peer, defaultMerkleLeaves)
+	}
+}
+
+// BenchmarkDistRebalance_IdleTick measures a rebalance tick on a node
+// holding 60k keys when nothing changed since the last pass: the cost a
+// node pays every interval, forever.
+func BenchmarkDistRebalance_IdleTick(b *testing.B) {
+	const keys = 60_000
+
+	nodes := benchDistCluster(b, 3, WithDistHydration(false))
+	value := make([]byte, benchValueSize)
+	ctx := context.Background()
+
+	for i := range keys {
+		err := nodes[0].Set(ctx, &cache.Item{Key: "idle-" + strconv.Itoa(i), Value: value})
+		if err != nil {
+			b.Fatalf("seed: %v", err)
+		}
+	}
+
+	nodes[0].runRebalanceTick(ctx) // the first pass settles the bookkeeping
+
+	b.ReportAllocs()
+
+	for b.Loop() {
+		nodes[0].runRebalanceTick(ctx)
+	}
+}
+
+// BenchmarkDistRebalance_Pass measures a full pass over 60k keys, as runs
+// after the ring changed, when no key has to move.
+func BenchmarkDistRebalance_Pass(b *testing.B) {
+	const keys = 60_000
+
+	nodes := benchDistCluster(b, 3, WithDistHydration(false))
+	value := make([]byte, benchValueSize)
+	ctx := context.Background()
+
+	for i := range keys {
+		err := nodes[0].Set(ctx, &cache.Item{Key: "pass-" + strconv.Itoa(i), Value: value})
+		if err != nil {
+			b.Fatalf("seed: %v", err)
+		}
+	}
+
+	b.ReportAllocs()
+
+	for b.Loop() {
+		nodes[0].rebalancePass(ctx)
+	}
+}
+
+// benchKeyListing seeds a three-node cluster with 100k keys that every
+// node holds.
+func benchKeyListing(b *testing.B) []*DistMemory {
+	b.Helper()
+
+	const keys = 100_000
+
+	nodes := benchDistCluster(b, 3, WithDistHydration(false))
+	value := make([]byte, benchValueSize)
+	ctx := context.Background()
+
+	for i := range keys {
+		err := nodes[0].Set(ctx, &cache.Item{Key: "list-" + strconv.Itoa(i), Value: value})
+		if err != nil {
+			b.Fatalf("seed: %v", err)
+		}
+	}
+
+	return nodes
+}
+
+// BenchmarkDistListKeys_NodePage is what one node pays for one page of a
+// listing: a scan of the 100k keys it holds, keeping a page of 100.
+func BenchmarkDistListKeys_NodePage(b *testing.B) {
+	nodes := benchKeyListing(b)
+
+	matcher, err := buildKeyMatcher("list-")
+	if err != nil {
+		b.Fatalf("matcher: %v", err)
+	}
+
+	b.ReportAllocs()
+
+	for b.Loop() {
+		page := nodes[1].localKeyPage(matcher, "list-5", 100)
+		if len(page.Keys) != 100 {
+			b.Fatalf("page of %d keys", len(page.Keys))
+		}
+	}
+}
+
+// BenchmarkDistListKeys_ClusterPage is one page of a listing over three
+// nodes that each hold all 100k keys: three node pages, merged.
+func BenchmarkDistListKeys_ClusterPage(b *testing.B) {
+	nodes := benchKeyListing(b)
+	ctx := context.Background()
+
+	b.ReportAllocs()
+
+	for b.Loop() {
+		page, err := nodes[0].ListKeysAfter(ctx, "list-", "list-5", 100)
+		if err != nil || len(page.Keys) != 100 {
+			b.Fatalf("page of %d keys, %v", len(page.Keys), err)
+		}
 	}
 }

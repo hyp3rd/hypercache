@@ -1,15 +1,16 @@
 ---
 title: Client SDK
 description:
-  Go SDK for hypercache-server clusters — multi-endpoint HA, typed errors, and four authentication modes.
+  Go SDK for hypercache-server clusters — multi-endpoint HA, owner-aware routing, typed errors, and four
+  authentication modes.
 ---
 
 # Client SDK
 
-Go client for `hypercache-server` clusters. Closes the three operational gaps the OIDC example surfaced: every
-consumer used to hand-roll HTTP, single-endpoint clients had no high availability, and there was no
-username/password auth path for Redis-shop muscle memory. Wire-protocol unchanged — the SDK speaks the same
-REST API that [every node serves at `/v1/openapi.yaml`](api.md).
+Go client for `hypercache-server` clusters. It speaks the REST API that
+[every node serves at `/v1/openapi.yaml`](api.md), authenticates, rides out node failures by trying other
+endpoints, and can follow the cluster's membership so that a request for a key goes straight to a node that
+owns it.
 
 ## Quickstart
 
@@ -50,17 +51,29 @@ func main() {
 }
 ```
 
-That's the canonical shape. Any cluster reachable at one of the seed endpoints will accept this; topology
-refresh discovers peers the seed list doesn't mention; bearer/Basic/OIDC are swap-in alternatives below.
+### Seeds
+
+Each seed is the base URL of a node's client API, or of something in front of the cluster. `New` validates
+them: a seed must be an absolute `http://` or `https://` URL with a host. A path prefix is allowed (for a
+gateway that routes by path); a query string or a fragment is not. A bare `host:port` is rejected, with the
+position of the offending seed in the error. Blank entries are ignored and a repeated seed is kept once.
+
+Credentials in a seed URL (`https://user:pass@host`) are sent as Basic auth to that seed only, when no auth
+option is set. They never appear in errors, logs or `Endpoints()`.
 
 ## Authentication
 
-Four auth modes coexist on the server (`pkg/httpauth/policy.go` resolves them in the order bearer → Basic →
-mTLS → OIDC). The SDK exposes three of them as Option helpers; mTLS users supply a pre-configured
-`*http.Client` via `WithHTTPClient`.
+The server resolves bearer tokens, Basic credentials, client certificates and OIDC tokens
+(`pkg/httpauth/policy.go`). The SDK has an option for three of them; a client certificate lives in an
+`*http.Client` you supply through `WithHTTPClient`.
 
-Applying multiple auth options keeps the **last one applied** — the underlying `http.Client.Transport` is
-replaced wholesale on each call.
+Options do not depend on their order. An auth option applies on top of the HTTP client you supply, so a
+client certificate combines with a bearer token, a Basic credential or an OIDC token. Of several auth
+options, the **last one** is in effect.
+
+Credentials go only to the cache. The identity provider's token endpoint receives the client credentials of
+the OIDC configuration and nothing else, and the client never follows a redirect, so a token is not carried
+to wherever an endpoint points.
 
 ### Static bearer token
 
@@ -68,8 +81,8 @@ replaced wholesale on each call.
 client.WithBearerAuth(os.Getenv("HYPERCACHE_TOKEN"))
 ```
 
-For tokens served from `HYPERCACHE_AUTH_CONFIG`'s `tokens:` block. Static — the SDK does not refresh; use OIDC
-for short-lived tokens.
+For tokens served from `HYPERCACHE_AUTH_CONFIG`'s `tokens:` block. Static — use OIDC for tokens that expire.
+A token that is not a valid header value (it contains a line break, for instance) is rejected by `New`.
 
 ### HTTP Basic (Redis-style `AUTH user pass`)
 
@@ -100,8 +113,28 @@ client.WithOIDCClientCredentials(clientcredentials.Config{
 })
 ```
 
-Wraps the standard `oauth2/clientcredentials` flow. Tokens are cached in memory and transparently refreshed
-before expiry.
+The standard `oauth2/clientcredentials` flow, with the token kept by the client:
+
+- A request that finds a current token takes it without waiting or locking.
+- Once four fifths of the token's usable life have passed, one request starts a renewal in the background.
+  Requests keep using the current token until the new one arrives.
+- Only when there is no token that may still be sent do requests wait. They all wait on the same exchange,
+  and each of them for no longer than its own context allows: a caller with a 100 ms deadline gets its
+  deadline back after 100 ms, whatever the identity provider is doing.
+- The exchange belongs to the client, not to the caller that started it. If that caller gives up, the
+  exchange carries on (for at most 30 seconds) and the next caller uses its result.
+- A failed exchange is not repeated for one second. Requests in that second fail at once with the same
+  error instead of each sending the provider another request.
+- A token the cache refuses before its expiry (its signing keys were rotated, or the token was revoked) is
+  dropped and replaced, and the request is sent once more to the same endpoint: the caller sees a served
+  call. Requests refused with the same token share one exchange. A token refused within 30 seconds of its
+  issue is not replaced; the cache is then refusing the client, not the token, and the call returns
+  `ErrUnauthorized`. That also keeps a cache that refuses everything from costing the provider more than
+  one exchange per 30 seconds.
+
+A failure to obtain a token ends the call with `ErrTokenAcquisition`. No endpoint is tried: none could
+serve a request without credentials. The provider's answer is reachable with `errors.As` as an
+`*oauth2.RetrieveError`.
 
 **The `audience` parameter is non-obvious.** Most IdPs (Auth0, Okta, Keycloak with the audience mapper)
 require it at token-exchange time for the resulting JWT's `aud` claim to populate to a value the cache's
@@ -114,90 +147,173 @@ verifier will accept. Set it via `EndpointParams`, not `Scopes`. See the
 tlsConfig := &tls.Config{...} // your CAs, cert, key
 client.WithHTTPClient(&http.Client{
     Transport: &http.Transport{
-        TLSClientConfig: tlsConfig,
-        MaxIdleConnsPerHost: 10,
+        TLSClientConfig:     tlsConfig,
+        MaxIdleConnsPerHost: 64,
+        IdleConnTimeout:     45 * time.Second,
     },
     Timeout: 10 * time.Second,
 })
 ```
 
-The escape hatch for everything the dedicated auth options don't cover. Apply this **before** any other auth
-option if you want both mTLS and bearer/Basic/OIDC layered on top — the auth options wrap the existing
-Transport.
-
-## Multi-endpoint high availability
-
-Pass a slice of seed URLs to `New`. The SDK picks one at random for each request; on retryable failure
-(network error, 5xx, 503 draining) it walks to the next. On 4xx (auth, scope, not-found, bad-request) it
-returns immediately — those answers are deterministic across the cluster and retrying would only slow the
-caller.
+Use it for everything the auth options do not cover, alone or together with one of them:
 
 ```go
-c, _ := client.New(
-    []string{
-        "https://cache-0.example.com:8080",
-        "https://cache-1.example.com:8080",
-        "https://cache-2.example.com:8080",
-    },
-    client.WithBearerAuth(token),
+client.New(seeds,
+    client.WithHTTPClient(mtlsClient),          // the certificate
+    client.WithBearerAuth(os.Getenv("TOKEN")),  // and a token on top
 )
 ```
 
-When every endpoint fails, the returned error wraps `client.ErrAllEndpointsFailed` and the final
-`*StatusError` is reachable via `errors.As` for inspection.
+What the SDK does with your client:
 
-### Failover policy reference
+- It works on a copy. Your `*http.Client` is not modified, and `Close` does not close its connections.
+- Its `Transport`, `Timeout` and `Jar` are used as they are. `Timeout` bounds each attempt against one
+  endpoint; zero means only the caller's context does.
+- Its redirect policy is not used: the SDK never follows a redirect (see `ErrRedirect`).
+- The OIDC token endpoint is reached through the same client.
 
-| Outcome from endpoint      | Action           |
-| -------------------------- | ---------------- |
-| Network error / timeout    | Fail over        |
-| HTTP 5xx                   | Fail over        |
-| HTTP 503 (draining)        | Fail over        |
-| HTTP 401 / 403 / 404 / 4xx | Return to caller |
-| HTTP 2xx                   | Return success   |
+When you supply a client, its connection pool is yours to size (see [Connection pool](#connection-pool)).
 
-This is conservative by design — if a 401 propagated through failover, a misconfigured token would burn every
-endpoint's auth budget before surfacing.
+## Endpoints, failover and routing
+
+### Where a call goes
+
+A call tries endpoints in order of preference until one settles it:
+
+1. For a single-key command (`Set`, `Get`, `GetItem`, `Delete`), when the topology is known: the nodes that
+   own the key, primary first.
+1. The members the cluster reports alive.
+1. The members it reports suspect.
+1. The seeds.
+
+Within a group the starting point rotates from call to call, which spreads the commands that have no owner
+to go to (batches, `Identity`, `Can`). Without `WithTopologyRefresh` only the seeds exist, and calls rotate
+over them.
+
+### What ends a call
+
+| Outcome from an endpoint                                  | What the client does                                 |
+| --------------------------------------------------------- | ---------------------------------------------------- |
+| 2xx                                                       | Returns the result                                   |
+| 400, 401, 403, a miss (`NOT_FOUND`), other 4xx, 501       | Returns that answer: every endpoint would repeat it  |
+| Connection refused or reset, timeout                      | Tries the next endpoint                              |
+| 503 (draining, or anything else), 502, 504                | Tries the next endpoint                              |
+| 500 and other 5xx                                         | Tries the next endpoint                              |
+| A redirect (3xx)                                          | Tries the next endpoint; never follows it            |
+| 404 that is not the cache's `NOT_FOUND` (wrong port/path) | Tries the next endpoint                              |
+| 408, 421, 429                                             | Tries the next endpoint                              |
+| The caller's context is cancelled or its deadline passes  | Stops and returns the context's error                |
+| 401 for an OIDC token that is not fresh                   | Fetches a new token and asks once more               |
+| No token could be obtained (OIDC)                         | Stops with `ErrTokenAcquisition`; no endpoint is hit |
+
+When every endpoint has failed, the error matches `ErrAllEndpointsFailed` **and** what each endpoint
+answered: `errors.Is(err, client.ErrDraining)` is true if any of them was draining, `errors.As` finds a
+`*StatusError` or a `*net.OpError` from any of them, and the message names every endpoint with its failure.
+
+Every command of the SDK is safe to deliver twice (a repeated `Set` or `Delete` leaves the same state), which
+is what allows a request that may have reached one endpoint to be sent to another. A write delivered twice
+is still two writes: the second one carries a newer version, so it can land after a value another client
+wrote in between and replace it. That is inherent in retrying a write on a last-write-wins store.
+
+### Health memory
+
+An endpoint that is unreachable, draining, redirecting or not serving the API is left alone for a while,
+so that a dead node does not cost every call an attempt:
+
+- The pause starts at 500 ms and doubles with each consecutive failure, up to 30 s.
+- When it is over, exactly one request probes the endpoint. While the call has another endpoint to fall back
+  on, the probe gets at most half of the call's remaining time and never more than one second.
+- A success puts the endpoint back in rotation at once.
+- A caller's deadline that expires on an endpoint counts against it only the second time in a row: one slow
+  answer under a tight deadline says more about the deadline than about the endpoint. A caller that
+  cancels says nothing about it.
+- When every endpoint is resting, they are tried anyway. A pause is a reason to prefer another endpoint,
+  not to fail a call when there is none.
+
+### Time limits
+
+The caller's context bounds a call. With a client the SDK built, each attempt against one endpoint is also
+bounded by a 10 second HTTP timeout and connections by a 5 second dial timeout. A call with no deadline of
+its own can therefore take up to one attempt timeout per endpoint; set a deadline on the context to bound
+the call as a whole.
 
 ## Topology refresh
-
-Without refresh, the seed list is the entire view of the cluster for the Client's lifetime. New nodes added
-after deploy stay invisible. `WithTopologyRefresh(interval)` enables a background loop that pulls
-`/cluster/members` from any reachable endpoint and replaces the in-memory view with the alive-or-suspect
-members' API addresses.
 
 ```go
 client.WithTopologyRefresh(30 * time.Second)
 ```
 
-The seed list is **never lost** — if a refresh produces an empty view (every known endpoint unreachable during
-a partition), the client falls back to the original seeds. This is the recovery anchor; without it, a
-partition that briefly nulled the working view would strand the client permanently.
+With this option the client asks the cluster for its members right away and then on every interval, through
+`GET /v1/cluster/topology` on the client API. From each answer it takes:
 
-**Floor: 1 second.** Refresh intervals below 1s are rejected at construction. `/cluster/members` serializes a
-full membership snapshot; hammering it faster than 1s adds more load than the refresh saves.
+- every member's advertised client API URL (`api_url`) and state (`alive`, `suspect`, `dead`);
+- the ring parameters (`replication`, `virtual_nodes`), from which it builds the same consistent-hash ring
+  as the nodes, to route single-key commands to a key's owners.
 
-For manual refresh in tests or operator-driven scenarios (post-deploy "learn the new node now" sequences),
-call `c.RefreshTopology(ctx)` synchronously.
+Rules the refresh follows:
+
+- **The seeds are never dropped.** They close every view as the last resort, whatever an answer says.
+- **One answer does not replace everything.** A refresh asks up to three endpoints at once — two current
+  members and a seed when they are in good standing — and keeps the answer that reports the most members
+  alive. A node that has lost sight of its peers cannot shrink the client's view to itself unless it is the
+  only one answering.
+- **Dead members are not dialed**, and a member without an `api_url` is not either; its keys go to their
+  next owner.
+- **Addresses are vetted.** A member URL must be a plain `http(s)` base URL without credentials or a query
+  string. When every seed is `https`, a member advertising `http` is ignored: an answer cannot move the
+  client, and its credentials, off TLS.
+- **A failed refresh changes nothing.** The view stays as it was.
+
+**Servers without the route.** A server that predates `/v1/cluster/topology` answers 404. The client then
+keeps working with its seeds, logs a warning once, and `RefreshTopology` returns an error matching
+`ErrTopologyUnsupported`. Such a node stays in rotation for the routes it does serve.
+
+**Floor: 1 second.** Intervals below 1s are rejected at construction.
+
+Call `c.RefreshTopology(ctx)` to refresh now, for example after a known membership change.
+`c.Endpoints()` returns the current view in dialing order.
 
 ## Errors
 
-Every command method returns an error that satisfies `errors.Is` against the package's sentinel set. The
-underlying `*StatusError` carries the cache's canonical `{ code, error, details }` envelope for callers that
-need finer discrimination via `errors.As`.
+Every command returns an error that works with `errors.Is` against the package's sentinels. The underlying
+`*StatusError` carries the server's `{ error, code }` envelope for callers that need more, via `errors.As`.
 
 ### Sentinels
 
-| Sentinel                       | When it matches                                        |
-| ------------------------------ | ------------------------------------------------------ |
-| `client.ErrNotFound`           | Key missing (404 / NOT_FOUND)                          |
-| `client.ErrUnauthorized`       | Credentials rejected (401 / UNAUTHORIZED)              |
-| `client.ErrForbidden`          | Credentials valid but missing scope (403)              |
-| `client.ErrDraining`           | Every endpoint reported 503 / DRAINING                 |
-| `client.ErrBadRequest`         | Malformed request shape (400 / BAD_REQUEST)            |
-| `client.ErrInternal`           | Cluster-side 5xx (500 / INTERNAL)                      |
-| `client.ErrAllEndpointsFailed` | Failover exhausted every endpoint                      |
-| `client.ErrNoEndpoints`        | `New` called with empty seed slice (construction-only) |
+| Sentinel                        | When it matches                                                                |
+| ------------------------------- | ------------------------------------------------------------------------------ |
+| `client.ErrNotFound`            | The key is not in the cache: the server's own `NOT_FOUND` answer, nothing else |
+| `client.ErrUnauthorized`        | Credentials rejected (401)                                                     |
+| `client.ErrForbidden`           | Credentials valid but missing the scope (403)                                  |
+| `client.ErrBadRequest`          | Request refused for its shape, by the server (400) or before sending           |
+| `client.ErrInternal`            | Server-side failure: the cache's `INTERNAL`, or a 5xx from anything before it  |
+| `client.ErrQuorumFailed`        | Too few owners acknowledged a write for its level (`QUORUM_FAILED`)            |
+| `client.ErrDraining`            | A node refused because it is shutting down (`DRAINING`)                        |
+| `client.ErrClusterTooSmall`     | A node sees too few members and serves nothing (`CLUSTER_TOO_SMALL`)           |
+| `client.ErrRedirect`            | An endpoint answered with a redirect; the client does not follow it            |
+| `client.ErrAllEndpointsFailed`  | No endpoint served the call                                                    |
+| `client.ErrTokenAcquisition`    | No OIDC access token could be obtained                                         |
+| `client.ErrTopologyUnsupported` | `RefreshTopology`: the endpoints do not serve the topology route               |
+| `client.ErrClosed`              | The client was closed                                                          |
+| `client.ErrNoEndpoints`         | `New` called with no seed                                                      |
+
+An answer stands for one sentinel at most. The envelope's `code` decides when there is one; the HTTP status
+decides only when there is none — which is the case for anything a proxy answers, and for the 401 and 403 of
+servers that predate the envelope on those. A 404 that is not about a key — a path the server does not serve
+(`NO_ROUTE`), or a bare 404 from something that is not a cache node — matches **no** sentinel: it is not a
+miss.
+
+`ErrDraining` reaches a caller only together with `ErrAllEndpointsFailed`, because a draining node is
+passed over: it means some endpoint was draining and no other served the call. `ErrClusterTooSmall` works the
+same way. A node configured with a minimum cluster size answers it for reads as well as writes while it is
+alone or on the small side of a network partition; the client rests that endpoint and asks the others.
+
+`ErrQuorumFailed` is about the cluster, not about the endpoint that reported it: the node coordinated the
+write and fewer owners acknowledged it than the write consistency level asks for. The client asks the other
+endpoints, since another coordinator may reach owners the first could not, and keeps the endpoint in
+rotation. When none succeeds the error matches both `ErrQuorumFailed` and `ErrAllEndpointsFailed`. The write
+is not undone: it stays on the owners that took it and reaches the others when they return, so a later read
+may or may not see it, and sending it again is safe.
 
 ### Recipes
 
@@ -214,49 +330,74 @@ if err != nil {
 }
 ```
 
-**When you need `.Code` or `.Details`:**
+**When you need the code or the message:**
 
 ```go
 err := c.Set(ctx, key, value, ttl)
 
 var se *client.StatusError
 if errors.As(err, &se) {
-    log.Warnf("cache rejected write: code=%s details=%s", se.Code, se.Details)
+    log.Warnf("cache rejected write: status=%d code=%s message=%s", se.HTTPStatus, se.Code, se.Message)
 }
 ```
 
-**When failover exhausts every endpoint:**
+**When no endpoint served the call:**
 
 ```go
-err := c.Get(ctx, key)
+_, err := c.Get(ctx, key)
 if errors.Is(err, client.ErrAllEndpointsFailed) {
-    var se *client.StatusError
-    if errors.As(err, &se) {
-        // se.Code is from the LAST endpoint we tried.
-        log.Errorf("cluster appears down; last status: %s", se.Code)
+    // The message lists every endpoint with its failure.
+    log.Errorf("cluster unreachable: %v", err)
+
+    if errors.Is(err, client.ErrDraining) {
+        // At least one node is shutting down: a rolling restart is likely in progress.
     }
+}
+```
+
+**When the caller's context ended:**
+
+```go
+_, err := c.Get(ctx, key)
+if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+    // The call stopped where it was. It is not reported as a cluster failure.
 }
 ```
 
 ## Commands
 
-| Method                      | Returns                      | Notable errors                                  |
-| --------------------------- | ---------------------------- | ----------------------------------------------- |
-| `Set(ctx, key, value, ttl)` | `error`                      | `ErrForbidden`, `ErrBadRequest`                 |
-| `Get(ctx, key)`             | `[]byte, error`              | `ErrNotFound`                                   |
-| `GetItem(ctx, key)`         | `*Item, error`               | `ErrNotFound`; `Item` carries metadata          |
-| `Delete(ctx, key)`          | `error`                      | Idempotent — missing key is not an error        |
-| `BatchSet(ctx, items)`      | `[]BatchPutResult, error`    | Per-item `Err`; outer err only on transport/4xx |
-| `BatchGet(ctx, keys)`       | `[]BatchGetResult, error`    | Per-key `Found` flag; misses are not errors     |
-| `BatchDelete(ctx, keys)`    | `[]BatchDeleteResult, error` | Per-item `Err`; idempotent                      |
-| `Identity(ctx)`             | `*Identity, error`           | `ErrUnauthorized` if the token is invalid       |
-| `Can(ctx, capability)`      | `bool, error`                | `ErrBadRequest` on unknown capability strings   |
-| `Endpoints()`               | `[]string`                   | Current view (post-refresh)                     |
-| `RefreshTopology(ctx)`      | `error`                      | Manual refresh — usually called by the loop     |
-| `Close()`                   | `error`                      | Stops the refresh loop; idempotent              |
+| Method                      | Returns                      | Notable errors                                    |
+| --------------------------- | ---------------------------- | ------------------------------------------------- |
+| `Set(ctx, key, value, ttl)` | `error`                      | `ErrForbidden`, `ErrBadRequest`                   |
+| `Get(ctx, key)`             | `[]byte, error`              | `ErrNotFound`                                     |
+| `GetItem(ctx, key)`         | `*Item, error`               | `ErrNotFound`; `Item` carries metadata            |
+| `Delete(ctx, key)`          | `error`                      | A missing key is not an error                     |
+| `BatchSet(ctx, items)`      | `[]BatchPutResult, error`    | Per-item `Err`; outer err when the request failed |
+| `BatchGet(ctx, keys)`       | `[]BatchGetResult, error`    | Per-key `Found` flag; misses are not errors       |
+| `BatchDelete(ctx, keys)`    | `[]BatchDeleteResult, error` | Per-item `Err`; a missing key is not an error     |
+| `Identity(ctx)`             | `*Identity, error`           | `ErrUnauthorized` if the credentials are rejected |
+| `Can(ctx, capability)`      | `bool, error`                | `ErrBadRequest` on unknown capability strings     |
+| `Endpoints()`               | `[]string`                   | Current view, in dialing order                    |
+| `RefreshTopology(ctx)`      | `error`                      | `ErrTopologyUnsupported` on servers without it    |
+| `Close()`                   | `error`                      | Later calls fail with `ErrClosed`                 |
 
 `*Item` carries the full envelope — `Value` (raw bytes; base64 unwound for you), `Version`, `Owners`, `Node`,
 `ExpiresAt`. Use `Get` when you only need bytes; `GetItem` when you need metadata.
+
+### Keys
+
+A key is sent as one escaped path segment, so `/`, spaces, `?`, `%` and non-ASCII characters are safe.
+Four keys have no single-key route and are refused before anything is sent, with `ErrBadRequest`: the empty
+key, `"."` and `".."` (the server resolves them as path segments) and `"keys"` (the name of the listing
+route). The batch commands accept `"."`, `".."` and `"keys"`.
+
+### TTL
+
+`ttl <= 0` means the entry does not expire. The wire carries whole milliseconds, so a TTL is rounded **up**
+to the next millisecond: a positive TTL below one millisecond becomes 1 ms instead of 0, which the server
+would read as "does not expire". `Set` and `BatchSet` round the same way.
+
+### Identity
 
 `*Identity` carries `ID`, `Scopes`, and `Capabilities`. The canonical canary at startup:
 
@@ -293,22 +434,23 @@ a successful probe, not an error. Spelling mistakes (an unknown capability strin
 `errors.Is(err, ErrBadRequest)` so the typo surfaces rather than silently degrading to "I guess I can't".
 Use this for at-startup gating; use `Identity` when you need the full picture.
 
+### Close
+
+`Close` stops the topology refresh and a token exchange in progress, and releases the idle connections of a
+transport the SDK created. It returns promptly: it does not wait for calls in flight and does not cancel
+them. It may be called more than once and from several goroutines. Calls made afterwards fail with
+`ErrClosed`.
+
 ## Token-refresh visibility
 
-With `WithOIDCClientCredentials`, the underlying `oauth2/clientcredentials` source rotates tokens silently
-before expiry. Without instrumentation, "why are my requests suddenly 401?" is a hard debug — by the time
-the operator looks, the token's already been refreshed.
-
-The SDK wraps the source so every rotation surfaces as an Info log via `WithLogger`:
+With `WithOIDCClientCredentials`, every token the client obtains is logged at Info through `WithLogger`:
 
 ```text
 {"time":"...","level":"INFO","msg":"oidc token rotated","expires_at":"2026-05-12T15:42:01Z","token_type":"Bearer"}
 ```
 
-One line per rotation — the wrapper compares the new token's `Expiry` against the previous one and only
-emits when they differ. Cached returns (the typical happy path between rotations) stay silent.
-
-Apply `WithLogger` so the rotations are visible:
+One line per token fetched; requests that reuse the current token log nothing. A failed exchange is logged
+at Warn (`oidc token fetch failed`). The token itself is never logged.
 
 ```go
 c, _ := client.New(
@@ -318,8 +460,7 @@ c, _ := client.New(
 )
 ```
 
-`WithLogger` order doesn't matter — the wrapper reads the client's logger at rotation time, not at
-construction. Late-bound `WithLogger` calls still reach the OIDC log surface.
+The order of `WithLogger` and the OIDC option does not matter.
 
 ## Batch operations
 
@@ -327,11 +468,13 @@ The single-key methods (`Set`/`Get`/`Delete`) are one HTTP round-trip per call. 
 ingest paths, the `Batch*` methods cut the round-trip count to one per N keys. The wire endpoints are
 `POST /v1/cache/batch/{put,get,delete}` — see [api.md](api.md) for the raw shapes.
 
+A batch goes to one node, which coordinates it; it is not split by key owner.
+
 ### Per-item granularity
 
-Batch results carry **per-item outcomes**. A single batch call can succeed at the HTTP level while
-individual items fail (cluster draining for some shards, oversized value, etc.). The outer error fires
-only when the request itself failed — transport, auth, 4xx, all endpoints exhausted.
+Batch results carry **per-item outcomes**. A call can succeed while individual items are refused (an empty
+key, a value that is not valid base64). The outer error is for the request as a whole — transport, auth,
+4xx, every endpoint failing.
 
 ```go
 results, err := c.BatchSet(ctx, []client.BatchSetItem{
@@ -340,18 +483,29 @@ results, err := c.BatchSet(ctx, []client.BatchSetItem{
     {Key: "k3", Value: []byte("v3"), TTL: 5 * time.Minute},
 })
 if err != nil {
-    return err // HTTP-level: auth, network, all endpoints failed
+    return err // the request as a whole failed
 }
 
 for _, r := range results {
-    if !r.Stored {
-        log.Warnf("batch item %s failed: %v", r.Key, r.Err) // *StatusError
+    if r.Err != nil {
+        log.Warnf("batch item %s failed: %v", r.Key, r.Err)
     }
 }
 ```
 
-`r.Err` is a `*StatusError` so the same `errors.Is(r.Err, client.ErrDraining)` shortcut works inside
-per-item handling that you'd write for a single-key call.
+`r.Err` is an `error`: nil for an item that went through, a `*StatusError` otherwise. The same shortcuts
+work as for a single-key call — `errors.Is(r.Err, client.ErrBadRequest)`, or `errors.As` for the code and
+the message.
+
+### Draining nodes
+
+A node that is shutting down refuses writes. For a batch write that means the node took nothing, so the
+client sends the batch to another node, exactly as it does for a single-key write. It recognizes both ways
+a node says so: a 503 with code `DRAINING` for the whole batch, and a 200 in which every item failed with
+`DRAINING`. Only when every endpoint refuses does the call fail, with an error matching `ErrDraining`.
+
+An answer in which only *some* items report `DRAINING` is returned as it is: the node did take part of the
+batch.
 
 ### `BatchGet` — partial misses
 
@@ -381,23 +535,29 @@ keys slice — index `i` of the result is the outcome for index `i` of the input
 
 ## Production caveats
 
-The SDK is intentionally a thin layer over `net/http`. It does NOT provide retry-with-backoff, connection
-pooling beyond what `http.Transport` already does, or distributed-tracing instrumentation. Those concerns live
-in the caller:
+### Connection pool
 
-- **Pool HTTP connections** by passing a tuned `*http.Transport` via `WithHTTPClient`. Defaults are fine for
-  low-throughput workloads; high-throughput callers will want `MaxIdleConnsPerHost` and `IdleConnTimeout` set
-  explicitly.
-- **Retry policy.** The SDK fails over across endpoints for one request; it does NOT retry the request itself
-  after exhausting them. Wrap the call in a bounded exponential-backoff helper if you want retry semantics
-  across `ErrAllEndpointsFailed`.
+A client that builds its own HTTP client sizes the pool for its workload: up to 256 idle connections per
+node, retired after 45 seconds of idleness (before the server's 60 second keep-alive timeout can close one
+under a request), with a 5 second dial timeout. Callers that overlap reuse connections instead of dialing
+per request.
+
+A client you supply through `WithHTTPClient` is left alone, so its pool is yours to size. `net/http` keeps
+only **two** idle connections per host by default; under concurrency that means a new connection for most
+requests. Set `MaxIdleConnsPerHost` to at least the number of calls you expect to overlap, and
+`IdleConnTimeout` below 60 seconds.
+
+### Other
+
+- **Retry policy.** The SDK tries each endpoint once per call; it does not retry a call after every
+  endpoint has failed. Wrap the call in a bounded exponential-backoff helper if you want that.
+- **Request bodies are held in memory** and sent with a known length. A write that lands on a keep-alive
+  connection the server has just closed is resent by the transport on a fresh connection; when the transport
+  cannot tell that this is safe, the call moves on to another endpoint.
 - **Observability.** Propagate trace context by setting your tracing middleware on the request context —
-  `context.WithValue(ctx, ...)` flows into the `http.Request.Context()` and the cache server's OTel tracer
-  picks up the `traceparent` header if your transport adds one. The SDK itself does not add OTel
-  instrumentation.
-- **Token-refresh visibility.** `WithOIDCClientCredentials` refreshes silently — there's no log when a token
-  rotates. If you're debugging "why are my requests suddenly 401?", set `WithLogger(logger)` and watch the
-  Debug-level lines for refresh activity.
+  it flows into the `http.Request.Context()`, and a transport you supply can add a `traceparent` header.
+  The SDK itself does not add OTel instrumentation. `WithLogger` shows each failover at Debug, refresh failures
+  at Warn and token rotations at Info.
 
 ## See also
 

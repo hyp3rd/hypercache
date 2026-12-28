@@ -2,6 +2,10 @@ package backend
 
 import (
 	"context"
+	"sync/atomic"
+	"time"
+
+	"github.com/hyp3rd/sectools/pkg/converters"
 
 	"github.com/hyp3rd/hypercache/internal/constants"
 	"github.com/hyp3rd/hypercache/internal/sentinel"
@@ -11,23 +15,30 @@ import (
 // InMemory is a cache backend that stores the items in memory, leveraging a
 // custom sharded ConcurrentMap. Thread-safety is provided by the underlying
 // ConcurrentMap; no backend-level mutex is needed.
+//
+// Beyond IBackend, InMemory offers the operations a cache needs to keep
+// its own bookkeeping exact: writes and removals that return the item
+// they displaced (Swap, Take, TakeExpired), reads that record the access
+// without copying the item (Read, ReadAt, ReadItem), and a scan for
+// expired keys that copies nothing (Expired).
 type InMemory struct {
-	items           cache.ConcurrentMap    // map to store the items in the cache
-	itemPoolManager *cache.ItemPoolManager // item pool manager to manage the item pool
-	capacity        int                    // capacity of the cache, limits the number of items that can be stored in the cache
+	items cache.ConcurrentMap // map to store the items in the cache
+	// capacity limits the number of items that can be stored in the
+	// cache. It is read on every write and can be changed while the
+	// cache is in use.
+	capacity atomic.Int64
 }
 
 // NewInMemory creates a new in-memory cache with the given options.
 func NewInMemory(opts ...Option[InMemory]) (IBackend[InMemory], error) {
 	backendInstance := &InMemory{
-		items:           cache.New(),
-		itemPoolManager: cache.NewItemPoolManager(),
+		items: cache.New(),
 	}
 	// Apply the backend options
 	ApplyOptions(backendInstance, opts...)
 
 	// Check if the `capacity` is valid
-	if backendInstance.capacity < 0 {
+	if backendInstance.capacity.Load() < 0 {
 		return nil, sentinel.ErrInvalidCapacity
 	}
 
@@ -40,12 +51,17 @@ func (cacheBackend *InMemory) SetCapacity(capacity int) {
 		return
 	}
 
-	cacheBackend.capacity = capacity
+	cacheBackend.capacity.Store(int64(capacity))
 }
 
 // Capacity returns the capacity of the cacheBackend.
 func (cacheBackend *InMemory) Capacity() int {
-	return cacheBackend.capacity
+	capacity, err := converters.ToInt(cacheBackend.capacity.Load())
+	if err != nil {
+		return 0
+	}
+
+	return capacity
 }
 
 // Count returns the number of items in the cache.
@@ -69,25 +85,75 @@ func (cacheBackend *InMemory) Touch(_ context.Context, key string) bool {
 	return cacheBackend.items.Touch(key)
 }
 
+// Read returns the value stored under key and records the access,
+// without copying the item. An item whose time to live has run out is
+// reported as cache.ReadExpired and left in place.
+func (cacheBackend *InMemory) Read(key string) (any, cache.ReadStatus) {
+	return cacheBackend.items.Read(key)
+}
+
+// ReadAt is Read for a caller that has read the clock already.
+func (cacheBackend *InMemory) ReadAt(key string, now time.Time) (any, cache.ReadStatus) {
+	return cacheBackend.items.ReadAt(key, now)
+}
+
+// ReadItem is Read for callers that need the item's metadata as well. It
+// returns a copy taken after the access was recorded.
+func (cacheBackend *InMemory) ReadItem(key string) (cache.Item, cache.ReadStatus) {
+	return cacheBackend.items.ReadItem(key)
+}
+
+// SizeOf returns the size recorded for the item stored under key.
+func (cacheBackend *InMemory) SizeOf(key string) (int64, bool) {
+	return cacheBackend.items.SizeOf(key)
+}
+
 // Set adds a Item to the cache.
 func (cacheBackend *InMemory) Set(_ context.Context, item *cache.Item) error {
+	_, err := cacheBackend.Swap(item)
+
+	return err
+}
+
+// Swap adds item to the cache and returns the item it replaced, if any.
+// The backend keeps the pointer it is given; the returned item is no
+// longer referenced by the backend and belongs to the caller.
+func (cacheBackend *InMemory) Swap(item *cache.Item) (*cache.Item, error) {
 	// Check for invalid key, value, or duration
 	err := item.Valid()
 	if err != nil {
-		cacheBackend.itemPoolManager.Put(item)
-
-		return err
+		return nil, err
 	}
 
-	cacheBackend.items.Set(item.Key, item)
+	previous, _ := cacheBackend.items.Swap(item.Key, item)
 
-	return nil
+	return previous, nil
+}
+
+// Take removes the item stored under key and returns it.
+func (cacheBackend *InMemory) Take(key string) (*cache.Item, bool) {
+	return cacheBackend.items.Pop(key)
+}
+
+// TakeExpired removes the item stored under key if its time to live has
+// run out at now, and returns it. An item that was written or read again
+// since the caller found it expired is left alone.
+func (cacheBackend *InMemory) TakeExpired(key string, now time.Time) (*cache.Item, bool) {
+	return cacheBackend.items.RemoveExpired(key, now)
+}
+
+// Expired passes the keys of the items whose time to live has run out
+// at now to visit, in batches. No item is copied, and visit may remove
+// items; see cache.ConcurrentMap.Expired.
+func (cacheBackend *InMemory) Expired(now time.Time, visit func(keys []string) bool) {
+	cacheBackend.items.Expired(now, visit)
 }
 
 // List returns a list of all items in the cache filtered and ordered by the given options.
+//
+// Filters are applied in a fixed order whatever order they are passed
+// in: selections first, then the sort field, then the sort direction.
 func (cacheBackend *InMemory) List(_ context.Context, filters ...IFilter) ([]*cache.Item, error) {
-	var err error
-
 	items := make([]*cache.Item, 0, cacheBackend.items.Count())
 
 	for _, item := range cacheBackend.items.All() {
@@ -98,54 +164,31 @@ func (cacheBackend *InMemory) List(_ context.Context, filters ...IFilter) ([]*ca
 		items = append(items, &cloned)
 	}
 
-	// Apply the filters
-	if len(filters) > 0 {
-		for _, filter := range filters {
-			items, err = filter.ApplyFilter(constants.InMemoryBackend, items)
-			if err != nil {
-				return nil, err
-			}
-		}
-	}
-
-	return items, nil
+	return applyFilters(constants.InMemoryBackend, items, filters)
 }
 
 // Remove removes items with the given key from the cacheBackend. If an item is not found, it does nothing.
+// A context that is already done removes nothing.
 func (cacheBackend *InMemory) Remove(ctx context.Context, keys ...string) error {
-	done := make(chan struct{})
-
-	go func() {
-		defer close(done)
-
-		for _, key := range keys {
-			cacheBackend.items.Remove(key)
-		}
-	}()
-
-	select {
-	case <-done:
-		return nil
-	case <-ctx.Done():
+	if ctx.Err() != nil {
 		return sentinel.ErrTimeoutOrCanceled
 	}
+
+	for _, key := range keys {
+		cacheBackend.items.Remove(key)
+	}
+
+	return nil
 }
 
-// Clear removes all items from the cacheBackend.
+// Clear removes all items from the cacheBackend. A context that is
+// already done clears nothing.
 func (cacheBackend *InMemory) Clear(ctx context.Context) error {
-	done := make(chan struct{})
-
-	go func() {
-		defer close(done)
-
-		// clear the cacheBackend
-		cacheBackend.items.Clear()
-	}()
-
-	select {
-	case <-done:
-		return nil
-	case <-ctx.Done():
+	if ctx.Err() != nil {
 		return sentinel.ErrTimeoutOrCanceled
 	}
+
+	cacheBackend.items.Clear()
+
+	return nil
 }

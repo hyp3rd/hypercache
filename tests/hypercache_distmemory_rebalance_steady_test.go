@@ -135,6 +135,18 @@ func TestDistRebalance_IdleClusterUnderTrafficIsSilent(t *testing.T) {
 	}
 }
 
+// requireFirstRebalancePass waits until every node of the cluster has
+// run a rebalance pass.
+func requireFirstRebalancePass(t *testing.T, dc *DistCluster) {
+	t.Helper()
+
+	for i, node := range dc.Nodes {
+		if !Eventually(settleTimeout, func() bool { return node.Metrics().RebalanceScans > 0 }) {
+			t.Fatalf("node %d never ran a rebalance pass", i)
+		}
+	}
+}
+
 // TestDistRebalance_LostOwnershipDrainsOnce pins the corrective
 // behavior for keys that ARE legitimately out of place — e.g. a
 // node bootstrapped as a singleton, accepted writes, and then
@@ -157,6 +169,12 @@ func TestDistRebalance_LostOwnershipDrainsOnce(t *testing.T) {
 		t, 5, 3,
 		backend.WithDistRebalanceInterval(50*time.Millisecond),
 	)
+
+	// Every node has looked at its keys once before anything is planted.
+	// The keys are then out of place with nothing else having changed,
+	// which is the case to cover: whether they were drained must not
+	// depend on a node's first pass happening to come after the planting.
+	requireFirstRebalancePass(t, dc)
 
 	// Plant one stuck key per node by injecting into the shards of
 	// nodes that are NOT in the ring's owner set for that key.

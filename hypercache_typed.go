@@ -115,7 +115,8 @@ func (t *Typed[T, V]) GetWithInfo(ctx context.Context, key string) (*cache.Item,
 }
 
 // GetOrSet returns the existing value when present, or stores value and
-// returns it. If the existing entry is the wrong type, the wrapper
+// returns it. An entry that has expired counts as absent and is
+// replaced. If the existing entry is the wrong type, the wrapper
 // surfaces ErrTypeMismatch rather than overwriting (avoids silent
 // data loss when two callers fight over a key).
 func (t *Typed[T, V]) GetOrSet(ctx context.Context, key string, value V, expiration time.Duration) (V, error) {
@@ -135,8 +136,8 @@ func (t *Typed[T, V]) GetOrSet(ctx context.Context, key string, value V, expirat
 }
 
 // GetMultiple is the typed analog of HyperCache.GetMultiple. Hits land
-// in the result map under their key; misses (sentinel.ErrKeyNotFound)
-// and type mismatches (sentinel.ErrTypeMismatch) land in the error map.
+// in the result map under their key; misses (ErrKeyNotFound) and type
+// mismatches (ErrTypeMismatch) land in the error map.
 // Mirrors the dual-map shape of the underlying API.
 func (t *Typed[T, V]) GetMultiple(ctx context.Context, keys ...string) (map[string]V, map[string]error) {
 	rawHits, errs := t.hc.GetMultiple(ctx, keys...)

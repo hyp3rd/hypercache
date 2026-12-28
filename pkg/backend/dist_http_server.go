@@ -15,9 +15,11 @@ import (
 
 	"github.com/goccy/go-json"
 	fiber "github.com/gofiber/fiber/v3"
+	recoverer "github.com/gofiber/fiber/v3/middleware/recover"
 	"github.com/hyp3rd/ewrap"
 
 	"github.com/hyp3rd/hypercache/internal/constants"
+	"github.com/hyp3rd/hypercache/internal/freshconn"
 	"github.com/hyp3rd/hypercache/internal/sentinel"
 )
 
@@ -25,6 +27,9 @@ type distHTTPServer struct {
 	app  *fiber.App
 	ln   net.Listener
 	addr string
+	// silent follows the connections that have not sent anything, so
+	// that stopping the server does not wait for them.
+	silent *freshconn.Tracker
 	// ctx is the server-lifecycle context captured at start. Handlers
 	// pass it to backend operations so cancellation propagates when the
 	// caller cancels the constructor ctx (e.g. via DistMemory Stop).
@@ -236,14 +241,14 @@ type DistHTTPLimits struct {
 	// compression of Set request bodies whose serialized payload size
 	// exceeds this many bytes. The client sets `Content-Encoding:
 	// gzip` and the server transparently decompresses before
-	// unmarshaling. 0 disables compression — matches the pre-Phase-B
-	// wire format byte-for-byte. Operators on bandwidth-constrained
-	// links with large values (>1 KiB) typically see meaningful
-	// reductions; values smaller than the threshold pay no cost.
+	// unmarshaling. 0 disables compression. Operators on
+	// bandwidth-constrained links with large values (>1 KiB) typically
+	// see meaningful reductions; values smaller than the threshold pay
+	// no cost.
 	//
-	// Server compatibility: a server with compression disabled will
-	// reject a gzip-encoded body with HTTP 400. Roll out the threshold
-	// to all peers before raising it on any peer.
+	// The threshold governs what a node sends. Every node decompresses
+	// what it receives whatever its own threshold is, so the setting can
+	// differ between nodes and be changed one node at a time.
 	CompressionThreshold int
 }
 
@@ -281,18 +286,32 @@ func (l DistHTTPLimits) withDefaults() DistHTTPLimits {
 	return l
 }
 
+// peerReadBufferSize is the room a peer request has for its request line
+// and headers together. A read or a delete carries the key in the
+// request line: MaxDistKeyBytes bytes that take up to three each once
+// escaped, next to the write stamp and, in the headers, the peer
+// credential and trace context. Sixteen kilobytes hold the worst case
+// about three times over, so the limit on keys is the one that binds,
+// not the framework's default buffer.
+const peerReadBufferSize = 16 << 10
+
 func newDistHTTPServer(addr string, limits DistHTTPLimits, auth DistHTTPAuth) *distHTTPServer {
 	limits = limits.withDefaults()
 
 	app := fiber.New(fiber.Config{
-		ReadTimeout:  limits.ReadTimeout,
-		WriteTimeout: limits.WriteTimeout,
-		IdleTimeout:  limits.IdleTimeout,
-		BodyLimit:    limits.BodyLimit,
-		Concurrency:  limits.Concurrency,
+		ReadTimeout:    limits.ReadTimeout,
+		WriteTimeout:   limits.WriteTimeout,
+		IdleTimeout:    limits.IdleTimeout,
+		BodyLimit:      limits.BodyLimit,
+		Concurrency:    limits.Concurrency,
+		ReadBufferSize: peerReadBufferSize,
 	})
 
-	return &distHTTPServer{app: app, addr: addr, auth: auth, tlsConfig: limits.TLSConfig}
+	// A request that makes a handler panic costs that request, not the
+	// node.
+	app.Use(recoverer.New())
+
+	return &distHTTPServer{app: app, addr: addr, auth: auth, tlsConfig: limits.TLSConfig, silent: freshconn.Attach(app)}
 }
 
 // LastServeError returns the last error captured from the background
@@ -352,10 +371,11 @@ func (s *distHTTPServer) start(bindCtx context.Context, dm *DistMemory) error {
 	s.registerGet(dm)
 	s.registerRemove(dm)
 	s.registerHealth(dm)
+	s.registerPing(dm)
 	s.registerDrain(dm)
 	s.registerProbe(dm)
 	s.registerGossip(dm)
-	s.registerMerkle(dm)
+	s.registerSync(dm)
 
 	return s.listen(bindCtx)
 }
@@ -369,6 +389,8 @@ func (s *distHTTPServer) start(bindCtx context.Context, dm *DistMemory) error {
 // inbound `Content-Encoding` header, so this handler does not need
 // explicit gzip handling — it sees the plaintext JSON regardless of
 // whether the client compressed (CompressionThreshold > 0) or not.
+// BodyLimit bounds the decompressed size as well as the size on the wire:
+// a body that inflates past it is refused, not buffered.
 func (s *distHTTPServer) handleSet(fctx fiber.Ctx, dm *DistMemory) error {
 	var req httpSetRequestIn
 
@@ -403,10 +425,17 @@ func (s *distHTTPServer) registerSet(dm *DistMemory) {
 // handleGet looks up a key locally for a remote owner that ring-routed
 // to this node. Get itself is synchronous and doesn't take a ctx, so this
 // handler doesn't need one.
+//
+// A node still catching up after its start answers 503: the reader must
+// not count it toward its consistency level, and asks another owner.
 func (*distHTTPServer) handleGet(fctx fiber.Ctx, dm *DistMemory) error {
 	key := fctx.Query("key")
-	if key == "" {
+	if key == "" || len(key) > MaxDistKeyBytes {
 		return fctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{constants.ErrorLabel: constants.ErrMsgMissingCacheKey})
+	}
+
+	if !dm.hydrated.Load() {
+		return fctx.Status(fiber.StatusServiceUnavailable).JSON(fiber.Map{constants.ErrorLabel: sentinel.ErrNodeCatchingUp.Error()})
 	}
 
 	// loadLocal returns a private copy and never an expired item, so the
@@ -435,7 +464,7 @@ func (s *distHTTPServer) registerGet(dm *DistMemory) {
 // distHTTPServer.ctx for why per-request fiber.Ctx is unsafe here.
 func (s *distHTTPServer) handleRemove(fctx fiber.Ctx, dm *DistMemory) error {
 	key := fctx.Query("key")
-	if key == "" {
+	if key == "" || len(key) > MaxDistKeyBytes {
 		return fctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{constants.ErrorLabel: constants.ErrMsgMissingCacheKey})
 	}
 
@@ -471,21 +500,30 @@ func (s *distHTTPServer) registerRemove(dm *DistMemory) {
 }
 
 func (s *distHTTPServer) registerHealth(dm *DistMemory) {
+	// /health answers load balancers and readiness probes: 200 while the
+	// node takes traffic, 503 once it drains. Peers do not use it to
+	// decide whether the node is alive; they use /internal/ping, which
+	// keeps answering through a drain.
+	//
 	// Auth-wrapped: when a token is configured, /health requires it too.
 	// Operators who want a public health probe should supply a custom
 	// ServerVerify that exempts the /health path.
-	//
-	// Drain semantics: when dm.IsDraining() is true the endpoint
-	// returns HTTP 503 with body "draining" so external load balancers
-	// stop routing traffic. The drain check fires before the
-	// always-ok response so a draining node never falsely advertises
-	// readiness.
 	s.app.Get("/health", s.wrapAuth(func(fctx fiber.Ctx) error {
 		if dm.IsDraining() {
 			return fctx.Status(fiber.StatusServiceUnavailable).SendString("draining")
 		}
 
 		return fctx.SendString("ok")
+	}))
+}
+
+// registerPing wires `GET /internal/ping`, the peer-liveness route. It
+// answers as long as the process serves requests, draining or not, and
+// names the node, so a prober can tell the node it expects from another
+// one that took over its address.
+func (s *distHTTPServer) registerPing(dm *DistMemory) {
+	s.app.Get("/internal/ping", s.wrapAuth(func(fctx fiber.Ctx) error {
+		return fctx.JSON(httpPingResponse{ID: string(dm.localNode.ID)})
 	}))
 }
 
@@ -537,15 +575,12 @@ func (s *distHTTPServer) registerProbe(dm *DistMemory) {
 	}))
 }
 
-// registerGossip wires `POST /internal/gossip` — the SWIM
-// membership-dissemination endpoint. The body is a JSON array of
-// GossipMember snapshots; the receiver's acceptGossip merges them
-// via higher-incarnation-wins and self-refutes if any entry
-// claims this node is suspect or dead.
+// registerGossip wires `POST /internal/gossip`, the membership exchange:
+// the body is a JSON array of the members the caller knows, the answer
+// is the array of members this node knows after merging them.
 //
-// Auth-wrapped like the rest of `/internal/*` because gossip can
-// inject membership state — an unauthenticated peer could mark
-// real nodes as dead by spoofing a high-incarnation snapshot.
+// Auth-wrapped like the rest of `/internal/*`: whoever can post here can
+// add members to this node's view.
 func (s *distHTTPServer) registerGossip(dm *DistMemory) {
 	s.app.Post("/internal/gossip", s.wrapAuth(func(fctx fiber.Ctx) error {
 		var members []GossipMember
@@ -555,21 +590,52 @@ func (s *distHTTPServer) registerGossip(dm *DistMemory) {
 			return fctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{constants.ErrorLabel: err.Error()})
 		}
 
-		dm.acceptGossip(gossipMembersToNodes(members))
-
-		return fctx.SendStatus(fiber.StatusOK)
+		return fctx.JSON(dm.acceptGossip(membersWithHostPort(members)))
 	}))
 }
 
-func (s *distHTTPServer) registerMerkle(dm *DistMemory) {
-	s.app.Get("/internal/merkle", s.wrapAuth(func(fctx fiber.Ctx) error {
-		tree := dm.BuildMerkleTree()
+// membersWithHostPort keeps the members whose address this node could dial.
+// Over HTTP an address is a host:port; anything else is noise or an
+// attempt to make this node talk to something that is not a peer.
+func membersWithHostPort(members []GossipMember) []GossipMember {
+	out := members[:0]
 
-		return fctx.JSON(fiber.Map{
-			"root":        tree.Root,
-			"leaf_hashes": tree.LeafHashes,
-			"chunk_size":  tree.ChunkSize,
-		})
+	for i := range members {
+		host, port, err := net.SplitHostPort(members[i].Address)
+		if err != nil || host == "" || port == "" {
+			continue
+		}
+
+		out = append(out, members[i])
+	}
+
+	return out
+}
+
+// registerSync wires `POST /internal/sync`, the anti-entropy route, and
+// `GET /internal/keys`, the per-shard key listing behind cluster-wide key
+// enumeration.
+func (s *distHTTPServer) registerSync(dm *DistMemory) {
+	s.app.Post("/internal/sync", s.wrapAuth(func(fctx fiber.Ctx) error {
+		var wire httpSyncRequestIn
+
+		err := json.Unmarshal(fctx.Body(), &wire)
+		if err != nil {
+			return fctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{constants.ErrorLabel: err.Error()})
+		}
+
+		resp, err := dm.serveSync(s.ctx, wire.toSyncRequest(time.Now()))
+		if err != nil {
+			return fctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{constants.ErrorLabel: err.Error()})
+		}
+
+		return fctx.JSON(toWireSyncResponse(resp))
+	}))
+
+	// The page route comes first: fiber matches in order, and the two
+	// share a prefix.
+	s.app.Get("/internal/keys/after", s.wrapAuth(func(fctx fiber.Ctx) error {
+		return handleKeyPage(fctx, dm)
 	}))
 
 	s.app.Get("/internal/keys", s.wrapAuth(func(fctx fiber.Ctx) error {
@@ -577,8 +643,45 @@ func (s *distHTTPServer) registerMerkle(dm *DistMemory) {
 	}))
 }
 
+// handleKeyPage serves `GET /internal/keys/after?q=&after=&limit=`: one
+// page of this node's keys for a cluster-wide listing. The node returns
+// the limit smallest keys that match `q` and sort after `after`, says
+// whether more follow, and counts the matching keys it is primary for.
+// One call scans the node's keys once and answers with one page, so the
+// node that coordinates a listing never asks for more than it will use.
+func handleKeyPage(fctx fiber.Ctx, dm *DistMemory) error {
+	limit := maxKeyPage
+
+	if raw := fctx.Query("limit"); raw != "" {
+		parsed, err := strconv.Atoi(raw)
+		if err != nil || parsed <= 0 {
+			return fctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{constants.ErrorLabel: "invalid limit"})
+		}
+
+		limit = parsed
+	}
+
+	after := fctx.Query("after")
+	if len(after) > MaxDistKeyBytes {
+		return fctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{constants.ErrorLabel: "invalid cursor"})
+	}
+
+	matcher, err := buildKeyMatcher(fctx.Query("q"))
+	if err != nil {
+		return fctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{constants.ErrorLabel: err.Error()})
+	}
+
+	// The query values alias the request buffer; the page is built from
+	// the node's own keys, so nothing of the request outlives the call.
+	page := dm.localKeyPage(matcher, after, limit)
+
+	return fctx.JSON(httpKeyPage(page))
+}
+
 // handleKeys serves shard-level cursor pagination for the
-// `/internal/keys` endpoint. Pre-Phase-C this returned every key in
+// `/internal/keys` endpoint. Nodes of this version list keys through
+// `/internal/keys/after` (see handleKeyPage); this route stays for the
+// nodes of an earlier version that still ask for it. Pre-Phase-C this returned every key in
 // the cluster in one response — fine for test fixtures, infeasible
 // for any real workload. The cursor is the *next* shard index to
 // read; an absent cursor starts at 0, an empty `next_cursor` in the
@@ -744,10 +847,9 @@ func (s *distHTTPServer) stop(ctx context.Context) error {
 		return nil
 	}
 
-	// ShutdownWithContext closes listeners gracefully, waits for in-flight
-	// requests, and force-closes once ctx's deadline elapses — replacing
-	// the previous `go func() { ch <- s.app.Shutdown() }()` pattern which
-	// leaked the shutdown goroutine when our ctx fired before fiber
-	// finished draining.
-	return s.app.ShutdownWithContext(ctx)
+	// The shutdown closes the listener and waits for the requests in
+	// progress, within ctx. A connection a peer opened and never used
+	// holds no request: it is closed after a short grace instead of being
+	// waited for (see freshconn).
+	return s.silent.Shutdown(ctx, s.app)
 }

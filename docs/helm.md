@@ -52,7 +52,13 @@ helm install hyc chart/hypercache \
 helm install hyc chart/hypercache \
   --namespace hyc-prod --create-namespace \
   --set replicaCount=3 --set cluster.replicationFactor=2 \
-  --set podDisruptionBudget.minAvailable=2
+  --set podDisruptionBudget.maxUnavailable=1
+
+# Favor consistency under a network partition: a pod that sees fewer
+# than 3 of the 5 members stops serving (see operations.md, split-brain).
+helm install hyc chart/hypercache \
+  --namespace hyc-prod --create-namespace \
+  --set cluster.minClusterSize=3
 
 # Expose the client API via LoadBalancer.
 helm install hyc chart/hypercache \
@@ -78,14 +84,43 @@ Helm renders six resources by default (seven when auth is set inline):
 
 - **Liveness** hits the binary's `/healthz` on the client API port. If
   this fails, k8s restarts the pod — the Go runtime is dead.
-- **Readiness** hits the dist HTTP `/health`. This endpoint flips to 503
-  when an operator calls Drain, so a pod removed from rotation by
-  `Drain` stops receiving Service traffic immediately, regardless of
-  liveness state.
+- **Readiness** hits `/readyz` on the client API port. It answers 503
+  while a pod that just started is still pulling the data it shares with
+  its peers, and again once the pod drains. A rolling update waits for
+  readiness, so the next pod is not restarted until this one has its
+  data back. With `cluster.minClusterSize` set, it also answers 503
+  while the pod sees fewer members than that, so the client Service
+  sends traffic only to pods that serve. Pods start in parallel and find
+  each other through the headless Service, which lists pods that are
+  not ready, so a new cluster comes up without help.
 
-The binary runs SIGTERM → Drain → API stop → Cache.Stop with a 30 s
-internal deadline; `terminationGracePeriodSeconds: 45` in the chart
-gives it slack.
+Both routes are public: the probes need no credentials, whatever auth
+the cluster uses.
+
+On SIGTERM the binary drains, keeps serving for `cluster.shutdownGrace`
+(5 s by default) while the endpoint removal propagates, closes the
+client API and stops the cache, all within a 30 s internal deadline;
+`terminationGracePeriodSeconds: 45` in the chart gives it slack.
+
+## Scaling down
+
+Scaling the StatefulSet down stops the pods with the highest ordinals. A pod that is only stopped is treated
+as a failure: the others wait out the dead timeout and rebuild its copies from the replicas that remain. To
+keep everything, including what only that pod held, decommission each pod that is about to go, highest
+ordinal first, and only then lower the replica count:
+
+```sh
+# The pod that a scale-down from 5 to 4 removes.
+kubectl -n hyc-prod port-forward pod/hyc-hypercache-4 8081:8081 &
+curl -X POST 'http://127.0.0.1:8081/cluster/decommission?timeout=5m'
+# {"decommissioned":true,"members":4,"informed":4,"handed_over":18231}
+
+helm upgrade hyc chart/hypercache --namespace hyc-prod --reuse-values --set replicaCount=4
+```
+
+The upgrade also shortens every pod's seed list, through a rolling restart that waits for readiness between
+pods. Keep `replicaCount` at or above `cluster.replicationFactor`, and above `cluster.minClusterSize` when
+that is set.
 
 ## Operations
 

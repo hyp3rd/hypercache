@@ -223,10 +223,11 @@ func (dm *DistMemory) startHintReplayIfEnabled(ctx context.Context) {
 		return
 	}
 
-	stopCh := make(chan struct{})
+	if !dm.hintReplayStarted.CompareAndSwap(false, true) {
+		return // already running
+	}
 
-	dm.hintStopCh = stopCh
-	go dm.hintReplayLoop(ctx, stopCh)
+	dm.loops.Go(func() { dm.hintReplayLoop(ctx) })
 
 	dm.logger.Info(
 		"hint replay loop started",
@@ -235,7 +236,7 @@ func (dm *DistMemory) startHintReplayIfEnabled(ctx context.Context) {
 	)
 }
 
-func (dm *DistMemory) hintReplayLoop(ctx context.Context, stopCh <-chan struct{}) {
+func (dm *DistMemory) hintReplayLoop(ctx context.Context) {
 	ticker := time.NewTicker(dm.hintReplayInt)
 	defer ticker.Stop()
 
@@ -243,8 +244,6 @@ func (dm *DistMemory) hintReplayLoop(ctx context.Context, stopCh <-chan struct{}
 		select {
 		case <-ticker.C:
 			dm.replayHints(ctx)
-		case <-stopCh:
-			return
 		case <-ctx.Done():
 			return
 		}
@@ -415,7 +414,10 @@ func (dm *DistMemory) attemptHint(ctx context.Context, nodeID string, entry hint
 	if entry.remove {
 		err = transport.ForwardRemove(ctx, nodeID, entry.item.Key, entry.item.Version, entry.item.Origin, false)
 	} else {
-		err = transport.ForwardSet(ctx, nodeID, entry.item, false)
+		// A hint queued by a hand-over stands in for the hand-over: the
+		// new primary must pass the item on to its replicas, as it would
+		// have had the first attempt reached it.
+		err = transport.ForwardSet(ctx, nodeID, entry.item, entry.source == hintSourceMigration)
 	}
 
 	if err != nil {

@@ -3,93 +3,146 @@ package client
 import (
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
 
 	"github.com/hyp3rd/ewrap"
 )
 
-// Sentinel errors returned by the client. Use errors.Is to match
-// them — every command method wraps its underlying *StatusError so
-// `errors.Is(err, client.ErrNotFound)` is the canonical detection
-// shape regardless of HTTP status mapping changes upstream.
-//
-// The sentinel set is intentionally small and stable. New conditions
-// either map to an existing sentinel (the recommended path) or to
-// the typed StatusError below for cases that need finer
-// discrimination.
+// Sentinel errors returned by the client. Match them with errors.Is:
+// command methods return them wrapped, either inside the server's
+// *StatusError or next to the failures of the endpoints that were
+// tried.
 var (
-	// ErrNotFound is returned when a key is missing from the cache,
-	// or when a node-scoped resource (e.g. /v1/me on a misrouted
-	// request) doesn't exist on the selected endpoint.
+	// ErrNotFound means the cache holds no value for the key. It is
+	// reported only when the server said so in its own error envelope
+	// (code NOT_FOUND): a bare 404 from a port, path or proxy that does
+	// not serve the client API is not a miss and does not match.
 	ErrNotFound = ewrap.New("hypercache: key not found")
-	// ErrUnauthorized means the credentials presented (bearer,
-	// Basic, OIDC token, or cert) were not accepted by the cluster.
-	// Caller must rotate credentials or re-authenticate; retrying
-	// the same call against another endpoint won't help.
+	// ErrUnauthorized means the credentials presented (bearer, Basic,
+	// OIDC token, or certificate) were not accepted. Asking another
+	// endpoint does not help, so the call ends at the first one.
 	ErrUnauthorized = ewrap.New("hypercache: unauthorized")
-	// ErrForbidden means the credentials resolved to an identity
-	// but the identity's scopes don't satisfy the route's scope
-	// requirement. Caller needs a credential with the missing scope.
+	// ErrForbidden means the credentials resolved to an identity whose
+	// scopes do not cover the route.
 	ErrForbidden = ewrap.New("hypercache: forbidden")
-	// ErrDraining means the targeted node is draining (preparing
-	// for shutdown / rolling deploy). The client retries on the
-	// next endpoint automatically; this sentinel surfaces only
-	// when EVERY endpoint reports draining at once — i.e. the
-	// entire cluster is mid-rolling-deploy.
+	// ErrDraining means a node refused the request because it is
+	// draining ahead of a shutdown. The client moves on to another
+	// endpoint by itself, so callers see this only together with
+	// ErrAllEndpointsFailed: some endpoint was draining and no other
+	// served the call.
 	ErrDraining = ewrap.New("hypercache: cluster draining")
-	// ErrBadRequest means the server rejected the request shape
-	// (malformed key, invalid TTL string, unparseable body). Not
-	// retryable — the caller has a bug to fix.
+	// ErrBadRequest means the request was rejected for its shape: by
+	// the server (malformed key, invalid TTL, unparseable body) or by
+	// the client before sending anything (empty key, nil context).
+	// Sending it again cannot succeed.
 	ErrBadRequest = ewrap.New("hypercache: bad request")
-	// ErrInternal wraps the cluster's INTERNAL/500 error class. The
-	// client surfaces it as a sentinel so retry-with-backoff
-	// helpers can distinguish "server is broken, try later" from
-	// auth/scope/not-found.
+	// ErrInternal means a server-side failure: the cache's own
+	// INTERNAL answers, and 5xx answers from anything in front of it.
 	ErrInternal = ewrap.New("hypercache: internal server error")
-	// ErrAllEndpointsFailed is returned when failover exhausted
-	// every known endpoint without a successful response. The
-	// underlying causes (network errors, 5xx, draining) are
-	// preserved via fmt.Errorf wrapping; use errors.As against
-	// *StatusError or net.Error if you need the original.
+	// ErrQuorumFailed means fewer owners acknowledged a write or a
+	// delete than the cluster's write consistency level asks for,
+	// whichever endpoint coordinated it. The nodes are answering; the
+	// cluster is short of reachable owners for the key. The write is not
+	// undone: it stays on the owners that took it and reaches the others
+	// when they return, so a later read may or may not see it. Sending
+	// it again is safe.
+	ErrQuorumFailed = ewrap.New("hypercache: write missed its consistency level")
+	// ErrClusterTooSmall means a node refused the request because it
+	// sees fewer cluster members than its configured minimum: it is
+	// alone or on the small side of a partition and serves nothing until
+	// that ends. The node did nothing with the request. The client moves
+	// on to another endpoint by itself, so callers see this only
+	// together with ErrAllEndpointsFailed.
+	ErrClusterTooSmall = ewrap.New("hypercache: node is below its minimum cluster size")
+	// ErrRedirect means an endpoint answered with a redirect. The
+	// client never follows one: the request carries credentials meant
+	// for the configured endpoints only, and following a 301 or 302
+	// would resend a write as a read. Point the client at the address
+	// that serves the API.
+	ErrRedirect = ewrap.New("hypercache: endpoint answered with a redirect")
+	// ErrAllEndpointsFailed means no endpoint served the call. Every
+	// endpoint's own failure stays reachable through errors.Is and
+	// errors.As on the same error.
 	ErrAllEndpointsFailed = ewrap.New("hypercache: all endpoints failed")
-	// ErrNoEndpoints is returned when New is called with an empty
-	// endpoint slice. The constructor catches this; runtime paths
-	// fall back to the original seed list, so this only surfaces
-	// at construction time.
+	// ErrNoEndpoints is returned by New when the seed list is empty.
 	ErrNoEndpoints = ewrap.New("hypercache: at least one endpoint required")
+	// ErrTokenAcquisition means the client could not obtain an access
+	// token from the identity provider, so the request was not sent to
+	// any endpoint. The provider's answer, when there is one, is
+	// reachable with errors.As as an *oauth2.RetrieveError.
+	ErrTokenAcquisition = ewrap.New("hypercache: cannot obtain an access token")
+	// ErrTopologyUnsupported is returned by RefreshTopology when the
+	// endpoints it asked do not serve the topology route, as servers
+	// older than the route do not. The client keeps working with the
+	// endpoints it already has.
+	ErrTopologyUnsupported = ewrap.New("hypercache: cluster topology not served")
+	// ErrClosed is returned by every command after Close.
+	ErrClosed = ewrap.New("hypercache: client closed")
 )
 
-// StatusError carries the cache's canonical error envelope (the
-// `{ code, error, details }` JSON shape every 4xx/5xx returns)
-// plus the HTTP status. Use errors.As to extract it for fields
-// the sentinels don't capture (Details, the original Code string).
-//
-// StatusError implements `Is(target error) bool` so a wrapped
-// StatusError still matches the family sentinels — `errors.Is(err,
-// ErrNotFound)` returns true whether the caller got the raw
-// *StatusError back or a wrapped error.
+// Errors raised before a request is sent. They are wrapped in the
+// sentinel that tells the caller what to do about them.
+var (
+	errNilContext    = ewrap.New("nil context")
+	errEmptyKey      = ewrap.New("empty key")
+	errRouteKey      = ewrap.New(`the keys ".", ".." and "keys" have no single-key route; use the batch commands for them`)
+	errTopologyEmpty = ewrap.New("topology answer lists no live member")
+	errBodyTooLarge  = ewrap.New("response body exceeds the limit for this route")
+	errNoAccessToken = ewrap.New("identity provider returned no usable access token")
+)
+
+// Codes of the server's error envelope.
+const (
+	codeNotFound     = "NOT_FOUND"
+	codeBadRequest   = "BAD_REQUEST"
+	codeDraining     = "DRAINING"
+	codeInternal     = "INTERNAL"
+	codeUnauthorized = "UNAUTHORIZED"
+	codeForbidden    = "FORBIDDEN"
+	// codeNoRoute is how a cache node says it does not serve the path or
+	// method, as opposed to codeNotFound, a key that is not in the cache.
+	codeNoRoute = "NO_ROUTE"
+	// codeQuorumFailed is a write or a delete that too few owners
+	// acknowledged for the write consistency level.
+	codeQuorumFailed = "QUORUM_FAILED"
+	// codeClusterTooSmall is a node that serves no cache data because it
+	// sees fewer cluster members than its minimum.
+	codeClusterTooSmall = "CLUSTER_TOO_SMALL"
+)
+
+// First status of each class the client tells apart.
+const (
+	statusRedirectFloor    = 300
+	statusClientErrorFloor = 400
+	statusServerErrorFloor = 500
+)
+
+// StatusError is a non-2xx answer from an endpoint. When the body was
+// the cache's error envelope, Code and Message carry it; otherwise Code
+// is empty and Message holds the start of whatever the endpoint sent.
+// Use errors.As to reach it for the fields the sentinels do not carry.
 type StatusError struct {
-	// HTTPStatus is the response status (e.g. 404, 401, 503).
+	// HTTPStatus is the response status (e.g. 404, 401, 503). Zero for
+	// a per-item batch failure whose code the client does not know.
 	HTTPStatus int
-	// Code is the canonical machine-readable identifier from the
-	// server's error envelope (e.g. "NOT_FOUND", "DRAINING",
-	// "UNAUTHORIZED", "INTERNAL", "BAD_REQUEST"). Stable across
-	// server versions; clients should key off this rather than
-	// HTTPStatus alone.
+	// Code is the machine-readable identifier from the server's error
+	// envelope: "NOT_FOUND", "BAD_REQUEST", "UNAUTHORIZED", "FORBIDDEN",
+	// "NO_ROUTE", "DRAINING", "QUORUM_FAILED", "CLUSTER_TOO_SMALL",
+	// "INTERNAL". Empty when the answer was not an envelope: anything a
+	// proxy answers, and the 401, 403 and 404 of servers older than the
+	// envelope for those.
 	Code string
-	// Message is the human-readable summary the server emitted.
-	// Safe to log; never contains secrets.
+	// Message is the human-readable summary the endpoint sent.
 	Message string
-	// Details is an optional free-form field carrying context
-	// (e.g. "key 'foo' has invalid character at offset 3"). May
-	// be empty.
+	// Details is an optional free-form field of the envelope.
 	Details string
 }
 
 // Error renders the status, code, and message into a single string.
-// Format is stable enough for log scraping but not a public API
-// contract; structured-logging users should pull the fields off
-// the StatusError directly.
 func (e *StatusError) Error() string {
 	if e == nil {
 		return "<nil>"
@@ -102,57 +155,225 @@ func (e *StatusError) Error() string {
 	return fmt.Sprintf("hypercache: %d [%s]: %s", e.HTTPStatus, e.Code, e.Message)
 }
 
-// Is implements the errors.Is contract: a wrapped *StatusError
-// matches the corresponding family sentinel based on the canonical
-// Code string (preferred) or HTTPStatus (fallback for codes we
-// don't recognize).
+// Is reports whether the answer belongs to the family target names. An
+// answer belongs to one family at most: the envelope's code decides
+// when the client knows it, the status class decides otherwise.
 func (e *StatusError) Is(target error) bool {
 	if e == nil {
-		return target == nil
-	}
-
-	switch target {
-	case ErrNotFound:
-		return e.Code == "NOT_FOUND" || e.HTTPStatus == http.StatusNotFound
-	case ErrUnauthorized:
-		return e.Code == "UNAUTHORIZED" || e.HTTPStatus == http.StatusUnauthorized
-	case ErrForbidden:
-		return e.HTTPStatus == http.StatusForbidden
-	case ErrDraining:
-		return e.Code == "DRAINING" || e.HTTPStatus == http.StatusServiceUnavailable
-	case ErrBadRequest:
-		return e.Code == "BAD_REQUEST" || e.HTTPStatus == http.StatusBadRequest
-	case ErrInternal:
-		return e.Code == "INTERNAL" || (e.HTTPStatus >= 500 && e.HTTPStatus != http.StatusServiceUnavailable)
-	}
-
-	return false
-}
-
-// isRetryable reports whether an error returned by a single-endpoint
-// request should trigger failover to the next endpoint. The failover
-// policy is conservative: we retry on transport failures (the
-// endpoint is unreachable or returned an unexpected wire shape) and
-// on 5xx + 503 draining (the endpoint is up but unhealthy), but NOT
-// on 4xx — a 401/403/400/404 is a deterministic answer and trying
-// another endpoint won't change it.
-func isRetryable(err error) bool {
-	if err == nil {
 		return false
 	}
 
-	if se, ok := errors.AsType[*StatusError](err); ok {
-		// 5xx and 503 retry; other 4xx are terminal. 503/draining
-		// is special-cased: even when the server is technically
-		// returning a valid response, the right thing to do is
-		// move on to the next endpoint.
-		return se.HTTPStatus >= 500 || se.HTTPStatus == http.StatusServiceUnavailable
+	family := e.family()
+
+	return family != nil && family == target
+}
+
+// family returns the sentinel this answer stands for, or nil.
+func (e *StatusError) family() error {
+	switch e.Code {
+	case codeNotFound:
+		return ErrNotFound
+	case codeBadRequest:
+		return ErrBadRequest
+	case codeDraining:
+		return ErrDraining
+	case codeInternal:
+		return ErrInternal
+	case codeUnauthorized:
+		return ErrUnauthorized
+	case codeForbidden:
+		return ErrForbidden
+	case codeQuorumFailed:
+		return ErrQuorumFailed
+	case codeClusterTooSmall:
+		return ErrClusterTooSmall
+	default:
+		return e.familyOfStatus()
+	}
+}
+
+// familyOfStatus maps an answer without a known code. A 404 is left
+// out on purpose: without the envelope it says the route is missing,
+// not that a key is.
+func (e *StatusError) familyOfStatus() error {
+	switch {
+	case e.HTTPStatus == http.StatusUnauthorized:
+		return ErrUnauthorized
+	case e.HTTPStatus == http.StatusForbidden:
+		return ErrForbidden
+	case e.HTTPStatus == http.StatusBadRequest:
+		return ErrBadRequest
+	case e.HTTPStatus >= statusRedirectFloor && e.HTTPStatus < statusClientErrorFloor:
+		return ErrRedirect
+	case e.HTTPStatus >= statusServerErrorFloor:
+		return ErrInternal
+	default:
+		return nil
+	}
+}
+
+// routeMissing reports whether the endpoint does not serve the route at
+// all: a 404 or 405 that says so with the NO_ROUTE code, or a 404 with
+// no envelope, which is how older nodes and other services answer.
+func (e *StatusError) routeMissing() bool {
+	if e.Code == codeNoRoute {
+		return true
 	}
 
-	// Non-StatusError errors come from the transport layer:
-	// connection refused, timeout, TLS handshake failure, etc.
-	// Always retry these — they indicate the endpoint isn't
-	// answering at all, which is exactly the case failover exists
-	// to handle.
-	return true
+	return e.HTTPStatus == http.StatusNotFound && e.Code == ""
+}
+
+// endpointError is one endpoint's failure to serve a call.
+type endpointError struct {
+	endpoint string
+	err      error
+}
+
+// Error names the endpoint and the cause. net/http wraps transport
+// failures in a *url.Error that repeats the method and the full URL;
+// the endpoint is named here already, so only its cause is printed.
+func (e *endpointError) Error() string {
+	cause := e.err
+
+	urlErr, ok := errors.AsType[*url.Error](cause)
+	if ok && urlErr.Err != nil {
+		cause = urlErr.Err
+	}
+
+	return e.endpoint + ": " + cause.Error()
+}
+
+func (e *endpointError) Unwrap() error { return e.err }
+
+// allEndpointsError reports that no endpoint served a call. It keeps
+// every endpoint's failure, so errors.Is and errors.As see all of them
+// and not only the last one tried.
+type allEndpointsError struct {
+	failures []error
+}
+
+func (e *allEndpointsError) Error() string {
+	var sb strings.Builder
+
+	sb.WriteString(ErrAllEndpointsFailed.Error())
+	sb.WriteString(" (")
+	sb.WriteString(strconv.Itoa(len(e.failures)))
+	sb.WriteString(" tried)")
+
+	for i, failure := range e.failures {
+		if i == 0 {
+			sb.WriteString(": ")
+		} else {
+			sb.WriteString("; ")
+		}
+
+		sb.WriteString(failure.Error())
+	}
+
+	return sb.String()
+}
+
+// Unwrap exposes ErrAllEndpointsFailed and each endpoint's failure.
+func (e *allEndpointsError) Unwrap() []error {
+	out := make([]error, 0, len(e.failures)+1)
+
+	out = append(out, error(ErrAllEndpointsFailed))
+
+	return append(out, e.failures...)
+}
+
+// terminalError marks a failure no endpoint is to blame for and no
+// other endpoint would avoid: a request that could not be built, or a
+// successful answer that could not be decoded.
+type terminalError struct {
+	err error
+}
+
+func (e *terminalError) Error() string { return e.err.Error() }
+
+func (e *terminalError) Unwrap() error { return e.err }
+
+// retryClass says whether another endpoint should be asked after one
+// attempt failed.
+type retryClass uint8
+
+const (
+	// retryNever: every endpoint would give the same answer.
+	retryNever retryClass = iota
+	// retryAlways: this endpoint did not act on the request, so sending
+	// it elsewhere cannot apply it twice.
+	retryAlways
+	// retryIfIdempotent: this endpoint may have acted on the request.
+	// Only a request that is safe to deliver twice goes elsewhere.
+	retryIfIdempotent
+)
+
+// healthSignal says what one attempt revealed about its endpoint.
+type healthSignal uint8
+
+const (
+	// healthUnknown: the attempt says nothing about the endpoint.
+	healthUnknown healthSignal = iota
+	// healthGood: the endpoint answered as a cache node does.
+	healthGood
+	// healthBad: the endpoint is unreachable, shutting down, or is not
+	// serving the client API.
+	healthBad
+)
+
+// classify decides what a failed attempt means for the rest of the call
+// and for the endpoint.
+func classify(err error) (retryClass, healthSignal) {
+	if _, ok := errors.AsType[*terminalError](err); ok {
+		return retryNever, healthUnknown
+	}
+
+	if statusErr, ok := errors.AsType[*StatusError](err); ok {
+		return classifyStatus(statusErr)
+	}
+
+	// Anything else is a transport failure. A failed dial never
+	// delivered the request; a failure after that may have.
+	opErr, ok := errors.AsType[*net.OpError](err)
+	if ok && opErr.Op == "dial" {
+		return retryAlways, healthBad
+	}
+
+	return retryIfIdempotent, healthBad
+}
+
+// classifyStatus is classify for a non-2xx answer.
+func classifyStatus(e *StatusError) (retryClass, healthSignal) {
+	switch {
+	case e.Code == codeNoRoute:
+		// A cache node that does not serve this route, which a node of
+		// another version might. The node itself is answering.
+		return retryAlways, healthGood
+	case e.Code == codeQuorumFailed:
+		// The node coordinated the write and too few owners acknowledged
+		// it. Another coordinator may reach owners this one cannot, and
+		// the node itself is answering.
+		return retryIfIdempotent, healthGood
+	case e.HTTPStatus < statusClientErrorFloor, e.routeMissing():
+		// A redirect, or a 404 from something that is not a cache
+		// handler: the address is wrong, and another one may be right.
+		return retryAlways, healthBad
+	case e.HTTPStatus == http.StatusRequestTimeout,
+		e.HTTPStatus == http.StatusMisdirectedRequest,
+		e.HTTPStatus == http.StatusTooManyRequests:
+		return retryAlways, healthBad
+	case e.HTTPStatus < statusServerErrorFloor, e.HTTPStatus == http.StatusNotImplemented:
+		// The request itself was refused. The endpoint is fine.
+		return retryNever, healthGood
+	case e.HTTPStatus == http.StatusServiceUnavailable:
+		// Draining, below its minimum cluster size, or no ring yet: the
+		// node says it did nothing.
+		return retryAlways, healthBad
+	case e.HTTPStatus == http.StatusBadGateway, e.HTTPStatus == http.StatusGatewayTimeout:
+		return retryIfIdempotent, healthBad
+	default:
+		// A failure handling this request. Another node may do better,
+		// and this one is answering.
+		return retryIfIdempotent, healthGood
+	}
 }

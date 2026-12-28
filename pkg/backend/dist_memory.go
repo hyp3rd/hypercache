@@ -2,15 +2,11 @@ package backend
 
 import (
 	"context"
-	"crypto/rand"
-	"crypto/sha256"
 	"fmt"
-	"hash"
 	"hash/fnv"
 	"log/slog"
 	"math"
-	"math/big"
-	"slices"
+	"net"
 	"strconv"
 	"strings"
 	"sync"
@@ -44,14 +40,6 @@ const (
 	listPrealloc          = 32 // pre-allocation size for List results
 )
 
-// Merkle internal tuning constants & errors.
-const (
-	defaultMerkleChunkSize = 128
-	merklePreallocEntries  = 256
-	merkleVersionBytes     = 8
-	shiftPerByte           = 8 // bit shift per byte when encoding uint64
-)
-
 var errNoTransport = ewrap.New("no transport")
 
 // DistMemory is the distributed in-memory backend: one instance per
@@ -63,7 +51,14 @@ var errNoTransport = ewrap.New("no transport")
 type DistMemory struct {
 	shards     []*distShard
 	shardCount int
-	capacity   int // logical global capacity (0 = unlimited). Not strictly enforced yet.
+	// shardCountU is shardCount as the type shard rotation counts in.
+	shardCountU uint64
+	// capacity bounds the items this node holds (0 = no bound); see
+	// dist_capacity.go. evictTurn rotates the shard evictions sample
+	// from, and evictNotes holds the evictions to announce to peers.
+	capacity   atomic.Int64
+	evictTurn  atomic.Uint64
+	evictNotes evictionNotifier
 	localNode  *cluster.Node
 	membership *cluster.Membership
 	ring       *cluster.Ring
@@ -101,9 +96,21 @@ type DistMemory struct {
 	// configuration (static for now, future: dynamic membership/gossip)
 	replication  int
 	virtualNodes int
-	nodeAddr     string
-	nodeID       string
-	seeds        []string // static seed node addresses
+	// nodeAddr is the address the node listens on; advertiseAddr, when
+	// set, is the one it gives its peers instead.
+	nodeAddr      string
+	advertiseAddr string
+	nodeID        string
+	// apiURL is the base URL of this node's client-facing API, announced
+	// to the other members.
+	apiURL string
+	// seedAddrs holds the seeds as configured; seeds is the parsed list
+	// with the retry state of each.
+	seedAddrs []string
+	seeds     seedBook
+	// deadRetention is how long a dead member is remembered (zero means
+	// the default, see deadMemberRetention).
+	deadRetention time.Duration
 
 	// heartbeat / failure detection. Phase E added SWIM
 	// self-refutation (refuteIfSuspected) and HTTP gossip
@@ -114,7 +121,6 @@ type DistMemory struct {
 	hbInterval     time.Duration
 	hbSuspectAfter time.Duration
 	hbDeadAfter    time.Duration
-	stopCh         chan struct{}
 
 	// heartbeat sampling (Phase 2)
 	hbSampleSize int // number of random peers to probe each tick (0=probe all)
@@ -134,10 +140,24 @@ type DistMemory struct {
 	// consistency / versioning (initial)
 	readConsistency  ConsistencyLevel
 	writeConsistency ConsistencyLevel
+	// minClusterSize is the number of ring members below which this node
+	// stops coordinating reads and writes. See WithDistMinClusterSize.
+	minClusterSize int
 	// clock issues the version of every write and delete this node
 	// coordinates and absorbs the versions it sees from peers. See
 	// versionClock.
 	clock versionClock
+	// clearedUpTo is the version of the last Clear this node knows of:
+	// every write and delete up to it is gone, here and on every node
+	// that has heard of the clear. Zero means the cache was never
+	// cleared. See dist_clear.go.
+	clearedUpTo atomic.Uint64
+	// clearSettled is the mark whose items this node has finished
+	// dropping, and clearMu lets one adoption run at a time. Between the
+	// two, a caller that brings a mark already being adopted waits for
+	// the drop to finish instead of returning while it is under way.
+	clearSettled atomic.Uint64
+	clearMu      sync.Mutex
 
 	// hinted handoff
 	hintTTL        time.Duration
@@ -149,23 +169,32 @@ type DistMemory struct {
 	hints          map[string]map[string]hintedEntry // nodeID -> key -> pending hint (one per key, newest write wins)
 	hintTotal      int                               // current total hints queued (under hintsMu)
 	hintBytes      int64                             // approximate bytes of queued hints (under hintsMu)
-	hintStopCh     chan struct{}
+	// hintReplayStarted is set once the replay loop runs, so it is
+	// started at most once.
+	hintReplayStarted atomic.Bool
 
 	// parallel reads
 	parallelReads bool
 
-	// simple gossip
+	// gossipInterval paces the membership exchange loop (0 = off).
 	gossipInterval time.Duration
-	gossipStopCh   chan struct{}
 
 	// anti-entropy
-	merkleChunkSize int // number of keys per leaf chunk (power-of-two recommended)
-	listKeysMax     int // cap for fallback ListKeys pulls (0 = unlimited)
+	merkleLeaves int // slices the key space is cut into for anti-entropy (0 = default)
+	listKeysMax  int // cap for fallback ListKeys pulls (0 = unlimited)
 
 	// periodic merkle auto-sync
 	autoSyncInterval         time.Duration
-	autoSyncStopCh           chan struct{}
 	autoSyncPeersPerInterval int // limit number of peers synced per tick (0=all)
+	// autoSyncCursor rotates the peers a tick starts with, so a per-tick
+	// limit reaches every peer in turn. Touched only by the sync loop.
+	autoSyncCursor int
+
+	// hydration: a node that starts with peers pulls the data it shares
+	// with them, and reports ready once it has.
+	skipHydration    bool
+	hydrationTimeout time.Duration
+	hydrated         atomic.Bool
 
 	lastAutoSyncDuration atomic.Int64 // nanoseconds of last full loop
 	lastAutoSyncError    atomic.Value // error string or nil
@@ -181,10 +210,6 @@ type DistMemory struct {
 	// tombstone retention / compaction
 	tombstoneTTL      time.Duration
 	tombstoneSweepInt time.Duration
-	tombStopCh        chan struct{}
-
-	// originalConfig retains the originating configuration (if constructed via config constructor)
-	originalConfig any
 
 	// latency histograms for core ops (Phase 1)
 	latency *distLatencyCollector
@@ -193,8 +218,7 @@ type DistMemory struct {
 	rebalanceInterval      time.Duration
 	rebalanceBatchSize     int
 	rebalanceMaxConcurrent int
-	rebalanceStopCh        chan struct{}
-	lastRebalanceVersion   atomic.Uint64
+	rebalance              rebalanceState
 
 	// httpLimits caps inbound request bodies (server) and inbound response
 	// bodies (auto-created client) plus tunes timeouts and concurrency.
@@ -226,6 +250,17 @@ type DistMemory struct {
 	// stopped guards Stop() against double-invocation (idempotent shutdown).
 	stopped atomic.Bool
 
+	// loops counts the background goroutines that end when lifeCtx is
+	// cancelled; Stop waits for them.
+	loops sync.WaitGroup
+
+	// leaving is set once Decommission has announced this node's
+	// departure. From then on the node does not contradict claims that it
+	// is gone, and its shards are closed to new items.
+	leaving atomic.Bool
+	// decommissionMu lets one Decommission run at a time.
+	decommissionMu sync.Mutex
+
 	// draining is set by Drain to mark this node for graceful shutdown:
 	// /health returns 503, Set/Remove reject with sentinel.ErrDraining,
 	// Get continues to serve. One-way — operators restart the process
@@ -240,6 +275,10 @@ type DistMemory struct {
 	// Span values are zero-allocation, so the always-on instrumentation
 	// is cheap on the hot path when tracing is disabled.
 	tracer trace.Tracer
+	// traced is true when a tracer provider was supplied. Without one the
+	// data path skips span creation altogether: even a no-op tracer makes
+	// every operation build its span options and attributes.
+	traced bool
 
 	// meter is the OpenTelemetry meter used to register observable
 	// counters/gauges that mirror the in-process distMetrics atomics.
@@ -281,8 +320,6 @@ const (
 type idleConnCloser interface {
 	closeIdleConnections()
 }
-
-var errUnexpectedBackendType = ewrap.New("backend: unexpected backend type") // stable error (no dynamic wrapping needed)
 
 // distTransportSlot wraps a DistTransport interface value so it can be stored
 // in atomic.Pointer (atomic.Pointer requires a concrete pointer type).
@@ -359,7 +396,12 @@ type distShard struct {
 	// not take it; only code that must see or change an item and its
 	// tombstone as one unit does. It is always acquired before the map
 	// shard lock inside items, never while iterating items.
-	mu                sync.RWMutex
+	mu sync.RWMutex
+	// closed is set, under mu, once the node has left the cluster: from
+	// then on the shard takes no new item (see applyItem). Because the
+	// flag is read under the lock every store takes anyway, no write can
+	// land behind the hand-over that follows.
+	closed            bool
 	tombs             map[string]tombstone        // per-key tombstones; guarded by mu
 	originalPrimary   map[string]cluster.NodeID   // recorded primary owner at first insert
 	originalPrimaryMu sync.RWMutex                // guards originalPrimary
@@ -377,15 +419,6 @@ func WithDistShardCount(n int) DistMemoryOption {
 	return func(dm *DistMemory) {
 		if n > 0 {
 			dm.shardCount = n
-		}
-	}
-}
-
-// WithDistMerkleChunkSize sets the number of keys per leaf hash chunk (default 128 if 0).
-func WithDistMerkleChunkSize(n int) DistMemoryOption {
-	return func(dm *DistMemory) {
-		if n > 0 {
-			dm.merkleChunkSize = n
 		}
 	}
 }
@@ -479,117 +512,6 @@ func WithDistRemovalGrace(d time.Duration) DistMemoryOption {
 	}
 }
 
-// --- Merkle tree anti-entropy structures ---
-
-// MerkleTree represents a binary hash tree over key/version pairs.
-type MerkleTree struct { // minimal representation
-	LeafHashes [][]byte // ordered leaf hashes
-	Root       []byte
-	ChunkSize  int
-}
-
-// BuildMerkleTree constructs a Merkle tree snapshot of local data (best-effort, locks each shard briefly).
-func (dm *DistMemory) BuildMerkleTree() *MerkleTree {
-	chunkSize := dm.merkleChunkSize
-	if chunkSize <= 0 {
-		chunkSize = defaultMerkleChunkSize
-	}
-
-	entries := dm.merkleEntries()
-	if len(entries) == 0 {
-		return &MerkleTree{ChunkSize: chunkSize}
-	}
-
-	slices.SortFunc(entries, func(a, b merkleKV) int {
-		return strings.Compare(a.k, b.k)
-	})
-
-	hasher := sha256.New()
-	buf := make([]byte, merkleVersionBytes)
-	leaves := make([][]byte, 0, (len(entries)+chunkSize-1)/chunkSize)
-
-	for i := 0; i < len(entries); i += chunkSize {
-		end := min(i+chunkSize, len(entries))
-
-		hasher.Reset()
-
-		for _, e := range entries[i:end] {
-			_, _ = hasher.Write([]byte(e.k))
-			encodeUint64BigEndian(buf, e.v)
-
-			_, _ = hasher.Write(buf)
-		}
-
-		leaves = append(leaves, append([]byte(nil), hasher.Sum(nil)...))
-	}
-
-	root := foldMerkle(leaves, hasher)
-
-	return &MerkleTree{LeafHashes: leaves, Root: append([]byte(nil), root...), ChunkSize: chunkSize}
-}
-
-// merkleKV is an internal pair used during tree construction & sync.
-type merkleKV struct {
-	k string
-	v uint64
-}
-
-// DiffLeafRanges compares two trees and returns indexes of differing leaf chunks.
-func (mt *MerkleTree) DiffLeafRanges(other *MerkleTree) []int {
-	if mt == nil || other == nil {
-		return nil
-	}
-
-	if len(mt.LeafHashes) != len(other.LeafHashes) { // size mismatch -> full resync
-		idxs := make([]int, len(mt.LeafHashes))
-		for i := range idxs {
-			idxs[i] = i
-		}
-
-		return idxs
-	}
-
-	var diffs []int
-
-	for i := range mt.LeafHashes {
-		if !equalBytes(mt.LeafHashes[i], other.LeafHashes[i]) {
-			diffs = append(diffs, i)
-		}
-	}
-
-	return diffs
-}
-
-func equalBytes(a, b []byte) bool { // tiny helper
-	if len(a) != len(b) {
-		return false
-	}
-
-	for i := range a {
-		if a[i] != b[i] {
-			return false
-		}
-	}
-
-	return true
-}
-
-// SyncWith performs Merkle anti-entropy against a remote node (pull newer versions for differing chunks).
-//
-// Returns nil even when the local and remote trees agree (a "clean" sync).
-// Callers that need to distinguish clean from dirty cycles — currently only
-// the adaptive auto-sync backoff path — use syncWithStatus directly.
-func (dm *DistMemory) SyncWith(ctx context.Context, nodeID string) error {
-	_, err := dm.syncWithStatus(ctx, nodeID)
-
-	return err
-}
-
-// WithDistCapacity sets logical capacity (not strictly enforced yet).
-func WithDistCapacity(capacity int) DistMemoryOption {
-	return func(dm *DistMemory) { dm.capacity = capacity }
-}
-
 // WithDistMembership injects an existing membership and (optionally) a local node for multi-node tests.
 // If node is nil a new one will be created.
 func WithDistMembership(m *cluster.Membership, node *cluster.Node) DistMemoryOption {
@@ -647,6 +569,35 @@ func WithDistIndirectProbes(k int, timeout time.Duration) DistMemoryOption {
 
 		dm.indirectProbeK = k
 		dm.indirectProbeTimeout = timeout
+	}
+}
+
+// WithDistMinClusterSize makes a node stop serving while its ring names
+// fewer than n members, itself included: it refuses the writes and
+// deletes it is asked to coordinate with sentinel.ErrClusterTooSmall,
+// applying nothing, and answers the reads it is asked to coordinate as
+// misses. Zero or one, the default, turns the check off.
+//
+// Without it a node cut off from its peers declares them dead, takes them
+// off its ring and carries on with the members it still sees. Both sides
+// of a partition then accept writes for the same keys, and a side that
+// missed a delete keeps serving the deleted value until the partition
+// heals. That favors availability. Setting n to a majority of the
+// cluster's intended size (two of three, three of five) favors
+// consistency instead: at most one side can be that large, so the other
+// stops serving, and a client that is refused there goes to a node that
+// still serves.
+//
+// The check applies to the operations a node coordinates. A node below
+// its minimum still applies the writes and answers the reads that a peer
+// coordinates, because that peer has counted members for itself.
+//
+// A node that has just started sees only itself until it has met its
+// peers, so a cluster with a minimum serves nothing until that many
+// members are up.
+func WithDistMinClusterSize(n int) DistMemoryOption {
+	return func(dm *DistMemory) {
+		dm.minClusterSize = max(n, 0)
 	}
 }
 
@@ -715,7 +666,12 @@ func WithDistGossipInterval(d time.Duration) DistMemoryOption {
 	return func(dm *DistMemory) { dm.gossipInterval = d }
 }
 
-// WithDistNode identity (id optional; derived from address if empty). Address used for future RPC.
+// WithDistNode sets the node's identity. id may be empty, in which case
+// it is derived from the address. address is the host:port the node
+// listens on for its peers and, unless WithDistAdvertiseAddr says
+// otherwise, the address it gives them. An address that is not host:port
+// (a bare name) labels the node without opening a listener, for nodes
+// that share a process or stand alone.
 func WithDistNode(id, address string) DistMemoryOption {
 	return func(dm *DistMemory) {
 		if address != "" {
@@ -726,7 +682,12 @@ func WithDistNode(id, address string) DistMemoryOption {
 	}
 }
 
-// WithDistSeeds configures static seed node addresses.
+// WithDistSeeds configures the nodes this one contacts to find the
+// cluster. Each entry is `id@host:port` or a bare `host:port`. With an ID
+// the node is assumed to be a member from the start; with a bare address
+// the node listening there is asked who it is. Seeds are contacted at
+// startup and again whenever this node is not in touch with them, so a
+// node that loses sight of the cluster finds it again.
 func WithDistSeeds(addresses []string) DistMemoryOption {
 	cp := make([]string, 0, len(addresses))
 	for _, a := range addresses {
@@ -735,7 +696,7 @@ func WithDistSeeds(addresses []string) DistMemoryOption {
 		}
 	}
 
-	return func(dm *DistMemory) { dm.seeds = cp }
+	return func(dm *DistMemory) { dm.seedAddrs = cp }
 }
 
 // WithDistHTTPLimits configures the HTTP transport limits for the dist
@@ -849,6 +810,7 @@ func WithDistTracerProvider(tp trace.TracerProvider) DistMemoryOption {
 	return func(dm *DistMemory) {
 		if tp != nil {
 			dm.tracer = tp.Tracer(distTracerName)
+			dm.traced = true
 		}
 	}
 }
@@ -924,151 +886,57 @@ func NewDistMemory(ctx context.Context, opts ...DistMemoryOption) (IBackend[Dist
 	}
 
 	dm.installTelemetryDefaults()
-
-	if floor := tombstoneHintFactor * dm.hintTTL; dm.tombstoneTTL > 0 && dm.tombstoneTTL < floor {
-		dm.logger.Warn(
-			"tombstone TTL is shorter than twice the hint TTL; raising it so a replayed hint cannot resurrect a deleted key",
-			slog.Duration("configured", dm.tombstoneTTL),
-			slog.Duration("effective", floor),
-		)
-
-		dm.tombstoneTTL = floor
-	}
-
+	dm.settleLimits()
 	dm.ensureShardConfig()
 	dm.initMembershipIfNeeded()
+
 	// Pass the lifecycle ctx to subsystems that capture it (HTTP handlers,
 	// background loops). The constructor ctx is used only for operations
 	// that must complete during NewDistMemory itself (e.g. listener bind).
-	dm.tryStartHTTP(ctx)
+	startErr := dm.tryStartHTTP(ctx)
+	if startErr != nil {
+		lifeCancel()
+
+		return nil, startErr
+	}
+
+	dm.joinSeedsOnStart(ctx)
 	dm.logClusterJoin()
-
-	dm.startHeartbeatIfEnabled(lifeCtx)
-	dm.startHintReplayIfEnabled(lifeCtx)
-	dm.startGossipIfEnabled()
-	dm.startAutoSyncIfEnabled(lifeCtx)
-	dm.startTombstoneSweeper(lifeCtx)
-	dm.startRebalancerIfEnabled(lifeCtx)
-	dm.startRepairQueueIfEnabled(lifeCtx)
+	dm.startBackgroundWork(lifeCtx)
 
 	return dm, nil
 }
 
-// NewDistMemoryWithConfig builds a DistMemory from an external dist.Config shape without introducing a direct import here.
-// Accepts a generic 'cfg' to avoid adding a dependency layer; expects exported fields matching internal/dist Config.
-func NewDistMemoryWithConfig(ctx context.Context, cfg any, opts ...DistMemoryOption) (IBackend[DistMemory], error) {
-	type minimalConfig struct { // external mirror subset
-		NodeID           string
-		BindAddr         string
-		AdvertiseAddr    string
-		Seeds            []string
-		Replication      int
-		VirtualNodes     int
-		ReadConsistency  int
-		WriteConsistency int
-		HintTTL          time.Duration
-		HintReplay       time.Duration
-		HintMaxPerNode   int
-	}
-
-	var mc minimalConfig
-
-	if asserted, ok := cfg.(minimalConfig); ok { // best-effort copy
-		mc = asserted
-	}
-
-	derived := distOptionsFromMinimal(mc)
-
-	all := make([]DistMemoryOption, 0, len(derived)+len(opts))
-
-	all = append(all, derived...)
-	all = append(all, opts...)
-
-	dmIface, err := NewDistMemory(ctx, all...)
-	if err != nil {
-		return nil, err
-	}
-
-	dm, ok := dmIface.(*DistMemory)
-	if !ok {
-		return nil, errUnexpectedBackendType
-	}
-
-	dm.originalConfig = cfg
-
-	return dm, nil
-}
-
-// distOptionsFromMinimal converts a minimalConfig into DistMemoryOptions (pure helper for lint complexity reduction).
-func distOptionsFromMinimal(mc struct {
-	NodeID, BindAddr, AdvertiseAddr   string
-	Seeds                             []string
-	Replication, VirtualNodes         int
-	ReadConsistency, WriteConsistency int
-	HintTTL, HintReplay               time.Duration
-	HintMaxPerNode                    int
-},
-) []DistMemoryOption {
-	var opts []DistMemoryOption
-
-	add := func(cond bool, opt DistMemoryOption) { // helper reduces complexity in parent
-		if cond {
-			opts = append(opts, opt)
-		}
-	}
-
-	add(mc.NodeID != "" || mc.AdvertiseAddr != "", WithDistNode(mc.NodeID, mc.AdvertiseAddr))
-
-	if len(mc.Seeds) > 0 { // seeds need copy; keep single conditional here
-		cp := make([]string, len(mc.Seeds))
-		copy(cp, mc.Seeds)
-
-		opts = append(opts, WithDistSeeds(cp))
-	}
-
-	add(mc.Replication > 0, WithDistReplication(mc.Replication))
-	add(mc.VirtualNodes > 0, WithDistVirtualNodes(mc.VirtualNodes))
-	add(
-		mc.ReadConsistency >= 0 && mc.ReadConsistency <= int(ConsistencyQuorum),
-		WithDistReadConsistency(ConsistencyLevel(mc.ReadConsistency)),
-	)
-	add(
-		mc.WriteConsistency >= 0 && mc.WriteConsistency <= int(ConsistencyQuorum),
-		WithDistWriteConsistency(ConsistencyLevel(mc.WriteConsistency)),
-	)
-	add(mc.HintTTL > 0, WithDistHintTTL(mc.HintTTL))
-	add(mc.HintReplay > 0, WithDistHintReplayInterval(mc.HintReplay))
-	add(mc.HintMaxPerNode > 0, WithDistHintMaxPerNode(mc.HintMaxPerNode))
-
-	return opts
+// NewDistMemoryWithConfig builds a DistMemory from options. The cfg
+// argument is not read.
+//
+// Deprecated: use NewDistMemory. This constructor was meant to accept a
+// configuration struct but could never recognize one, and it lowered the
+// write consistency to ONE as a side effect of trying. It now behaves
+// exactly like NewDistMemory(ctx, opts...).
+func NewDistMemoryWithConfig(ctx context.Context, _ any, opts ...DistMemoryOption) (IBackend[DistMemory], error) {
+	return NewDistMemory(ctx, opts...)
 }
 
 // ensureShardConfig initializes shards respecting configured shardCount.
 // helper methods relocated after exported methods for lint ordering.
 
-// Capacity returns logical capacity.
-func (dm *DistMemory) Capacity() int { return dm.capacity }
-
-// SetCapacity sets logical capacity.
-func (dm *DistMemory) SetCapacity(capacity int) {
-	if capacity >= 0 {
-		dm.capacity = capacity
-	}
-}
-
 // Count returns total items across shards.
-func (dm *DistMemory) Count(_ context.Context) int {
-	total := 0
-
-	for _, s := range dm.shards {
-		total += s.items.Count()
-	}
-
-	return total
-}
+func (dm *DistMemory) Count(_ context.Context) int { return dm.itemsHeld() }
 
 // Get fetches item.
 func (dm *DistMemory) Get(ctx context.Context, key string) (*cache.Item, bool) {
+	if !dm.traced {
+		start := time.Now()
+		item, hit := dm.getImpl(ctx, key)
+
+		if dm.latency != nil {
+			dm.latency.observe(opGet, time.Since(start))
+		}
+
+		return item, hit
+	}
+
 	ctx, span := dm.tracer.Start(
 		ctx, "dist.get",
 		trace.WithAttributes(
@@ -1097,11 +965,26 @@ func (dm *DistMemory) Set(ctx context.Context, item *cache.Item) error {
 		return validateErr
 	}
 
+	if len(item.Key) > MaxDistKeyBytes {
+		return sentinel.ErrKeyTooLong
+	}
+
 	// The key outlives this call: it becomes a map key in the store and
 	// travels with hints and rebalance records. Callers such as HTTP
 	// handlers often pass a string backed by a buffer their framework
 	// reuses for the next request, so take a private copy once, here.
 	item.Key = strings.Clone(item.Key)
+
+	if !dm.traced {
+		start := time.Now()
+		err := dm.setImpl(ctx, item, noop.Span{})
+
+		if dm.latency != nil {
+			dm.latency.observe(opSet, time.Since(start))
+		}
+
+		return err
+	}
 
 	ctx, span := dm.tracer.Start(
 		ctx, "dist.set",
@@ -1149,20 +1032,22 @@ func (dm *DistMemory) List(_ context.Context, filters ...IFilter) ([]*cache.Item
 		}
 	}
 
-	for _, filter := range filters {
-		var err error
-
-		items, err = filter.ApplyFilter(constants.DistMemoryBackend, items)
-		if err != nil {
-			return nil, err
-		}
-	}
-
-	return items, nil
+	return applyFilters(constants.DistMemoryBackend, items, filters)
 }
 
 // Remove deletes keys.
 func (dm *DistMemory) Remove(ctx context.Context, keys ...string) error {
+	if !dm.traced {
+		start := time.Now()
+		err := dm.removeImpl(ctx, keys)
+
+		if dm.latency != nil {
+			dm.latency.observe(opRemove, time.Since(start))
+		}
+
+		return err
+	}
+
 	ctx, span := dm.tracer.Start(
 		ctx, "dist.remove",
 		trace.WithAttributes(attribute.Int("dist.keys.count", len(keys))),
@@ -1182,39 +1067,6 @@ func (dm *DistMemory) Remove(ctx context.Context, keys ...string) error {
 	}
 
 	return err
-}
-
-// Clear drops every item, tombstone and rebalance record held on this
-// node. It is local: the other nodes keep their copies, and a later read
-// can bring a key back from them.
-func (dm *DistMemory) Clear(ctx context.Context) error {
-	for _, sh := range dm.shards {
-		if ctx.Err() != nil {
-			return sentinel.ErrTimeoutOrCanceled
-		}
-
-		sh.mu.Lock()
-
-		sh.items.Clear()
-		dm.metrics.tombstonesActive.Add(-int64(len(sh.tombs)))
-		clear(sh.tombs)
-
-		sh.mu.Unlock()
-
-		sh.originalPrimaryMu.Lock()
-		clear(sh.originalPrimary)
-		sh.originalPrimaryMu.Unlock()
-
-		sh.originalOwnersMu.Lock()
-		clear(sh.originalOwners)
-		sh.originalOwnersMu.Unlock()
-
-		sh.removedAtMu.Lock()
-		clear(sh.removedAt)
-		sh.removedAtMu.Unlock()
-	}
-
-	return nil
 }
 
 // LocalItem returns a copy of the live item this node holds for key,
@@ -1260,6 +1112,12 @@ func (dm *DistMemory) DebugInject(it *cache.Item) {
 
 	sh.items.Set(it.Key, it)
 	sh.mu.Unlock()
+
+	// Every other way in refuses a key this node does not own, so the
+	// rebalancer only looks at the keys again when the ring changes. A
+	// key planted here may be out of place with the ring as it is: have
+	// the next tick look.
+	dm.rebalance.pending.Store(true)
 }
 
 // LocalNodeID returns this instance's node ID (testing helper).
@@ -1311,8 +1169,8 @@ type distMetrics struct {
 	indirectProbeRefuted         atomic.Int64 // direct probe failed but indirect probe succeeded — target reachable, caller's network was the issue
 	drains                       atomic.Int64 // number of drain transitions observed on this node (one-way, so 0 or 1 in normal use)
 	nodesSuspect                 atomic.Int64 // number of times a node transitioned to suspect
-	nodesDead                    atomic.Int64 // number of times a node transitioned to dead/pruned
-	nodesRemoved                 atomic.Int64
+	nodesDead                    atomic.Int64 // peers declared dead and taken off the ring
+	nodesRemoved                 atomic.Int64 // dead peers forgotten once their retention has passed
 	versionConflicts             atomic.Int64 // times a newer version (or tie-broken origin) replaced previous candidate
 	versionTieBreaks             atomic.Int64 // subset of conflicts decided by origin tie-break
 	readPrimaryPromote           atomic.Int64 // times read path skipped unreachable primary and promoted next owner
@@ -1335,7 +1193,10 @@ type distMetrics struct {
 	autoSyncLoops                atomic.Int64 // number of auto-sync ticks executed
 	tombstonesActive             atomic.Int64 // approximate active tombstones
 	tombstonesPurged             atomic.Int64 // cumulative purged tombstones
+	evictions                    atomic.Int64 // items this node evicted to stay within its capacity
+	evictionsFromPeers           atomic.Int64 // items dropped because another owner evicted them
 	writeQuorumFailures          atomic.Int64 // number of write operations that failed quorum
+	refusedClusterTooSmall       atomic.Int64 // reads, writes and deletes not coordinated because the node saw fewer members than its minimum
 	writeAcks                    atomic.Int64 // cumulative replica write acks (includes primary)
 	writeAttempts                atomic.Int64 // total write operations attempted (Set)
 	writeForwardPromotion        atomic.Int64 // times a Set forward to primary failed and the local replica self-promoted
@@ -1344,6 +1205,7 @@ type distMetrics struct {
 	rebalanceBatches             atomic.Int64 // number of batches processed
 	rebalanceThrottle            atomic.Int64 // times rebalance was throttled due to concurrency limits
 	rebalanceLastNanos           atomic.Int64 // duration of last full rebalance scan (ns)
+	rebalanceScans               atomic.Int64 // full passes over local keys made by the rebalancer
 	rebalanceReplicaDiff         atomic.Int64 // number of keys whose value was pushed to newly added replicas (replica-only diff)
 	rebalanceReplicaDiffThrottle atomic.Int64 // number of times replica diff scan exited early due to per-tick limit
 	rebalancedPrimary            atomic.Int64 // number of keys whose primary ownership changed (migrations to new primary)
@@ -1397,7 +1259,10 @@ type DistMetrics struct {
 	ChaosLatencies               int64 // transport calls that had latency injected by Chaos (test-only)
 	TombstonesActive             int64
 	TombstonesPurged             int64
+	Evictions                    int64 // items this node evicted to stay within its capacity
+	EvictionsFromPeers           int64 // items dropped because another owner evicted them
 	WriteQuorumFailures          int64
+	RefusedClusterTooSmall       int64 // reads, writes and deletes not coordinated because the node saw fewer members than its minimum
 	WriteAcks                    int64
 	WriteAttempts                int64
 	WriteForwardPromotion        int64
@@ -1406,6 +1271,7 @@ type DistMetrics struct {
 	RebalanceBatches             int64
 	RebalanceThrottle            int64
 	RebalanceLastNanos           int64
+	RebalanceScans               int64 // full passes over local keys made by the rebalancer
 	RebalancedReplicaDiff        int64
 	RebalanceReplicaDiffThrottle int64
 	RebalancedPrimary            int64
@@ -1413,18 +1279,11 @@ type DistMetrics struct {
 	MembersAlive                 int64  // current alive members
 	MembersSuspect               int64  // current suspect members
 	MembersDead                  int64  // current dead members
+	MembersLeft                  int64  // members that were decommissioned and are still remembered
 }
 
 // Metrics returns a snapshot of distributed metrics.
-// Metrics returns a snapshot of distributed metrics.
 func (dm *DistMemory) Metrics() DistMetrics {
-	lastErr := ""
-	if v := dm.lastAutoSyncError.Load(); v != nil {
-		if s, ok := v.(string); ok {
-			lastErr = s
-		}
-	}
-
 	memSnap := dm.membershipSnapshot()
 
 	return DistMetrics{
@@ -1467,14 +1326,17 @@ func (dm *DistMemory) Metrics() DistMetrics {
 		MerkleFetchNanos:             dm.metrics.merkleFetchNanos.Load(),
 		AutoSyncLoops:                dm.metrics.autoSyncLoops.Load(),
 		LastAutoSyncNanos:            dm.lastAutoSyncDuration.Load(),
-		LastAutoSyncError:            lastErr,
+		LastAutoSyncError:            dm.lastSyncError(),
 		AutoSyncCleanTicks:           dm.autoSyncCleanTicks.Load(),
 		AutoSyncBackoffFactor:        dm.autoSyncBackoffFactor.Load(),
 		ChaosDrops:                   dm.chaos.Drops(),
 		ChaosLatencies:               dm.chaos.Latencies(),
 		TombstonesActive:             dm.metrics.tombstonesActive.Load(),
 		TombstonesPurged:             dm.metrics.tombstonesPurged.Load(),
+		Evictions:                    dm.metrics.evictions.Load(),
+		EvictionsFromPeers:           dm.metrics.evictionsFromPeers.Load(),
 		WriteQuorumFailures:          dm.metrics.writeQuorumFailures.Load(),
+		RefusedClusterTooSmall:       dm.metrics.refusedClusterTooSmall.Load(),
 		WriteAcks:                    dm.metrics.writeAcks.Load(),
 		WriteAttempts:                dm.metrics.writeAttempts.Load(),
 		WriteForwardPromotion:        dm.metrics.writeForwardPromotion.Load(),
@@ -1483,6 +1345,7 @@ func (dm *DistMemory) Metrics() DistMetrics {
 		RebalanceBatches:             dm.metrics.rebalanceBatches.Load(),
 		RebalanceThrottle:            dm.metrics.rebalanceThrottle.Load(),
 		RebalanceLastNanos:           dm.metrics.rebalanceLastNanos.Load(),
+		RebalanceScans:               dm.metrics.rebalanceScans.Load(),
 		RebalancedReplicaDiff:        dm.metrics.rebalanceReplicaDiff.Load(),
 		RebalanceReplicaDiffThrottle: dm.metrics.rebalanceReplicaDiffThrottle.Load(),
 		RebalancedPrimary:            dm.metrics.rebalancedPrimary.Load(),
@@ -1490,6 +1353,7 @@ func (dm *DistMemory) Metrics() DistMetrics {
 		MembersAlive:                 memSnap.alive,
 		MembersSuspect:               memSnap.suspect,
 		MembersDead:                  memSnap.dead,
+		MembersLeft:                  memSnap.left,
 	}
 }
 
@@ -1499,10 +1363,8 @@ func (dm *DistMemory) DistMembershipSnapshot() map[string]any {
 		return nil
 	}
 
-	counts := map[string]int{"alive": 0, "suspect": 0, "dead": 0}
-	for _, n := range dm.membership.List() {
-		counts[n.State.String()]++
-	}
+	states := dm.membership.Counts()
+	counts := map[string]int{"alive": states.Alive, "suspect": states.Suspect, "dead": states.Dead, "left": states.Left}
 
 	return map[string]any{
 		"version": dm.membership.Version(),
@@ -1528,15 +1390,14 @@ func (dm *DistMemory) Stop(ctx context.Context) error {
 		return nil
 	}
 
-	// Cancel the lifecycle context first so in-flight HTTP handlers and
-	// background loops see Done() before we start tearing down channels.
-	// Background loops still listen on their stopCh below for backward
-	// compatibility; new code should prefer ctx.Done() over the channel.
+	// Cancelling the lifecycle context ends every background loop and
+	// every call they have in flight; wait for them before tearing down
+	// what they use.
 	if dm.lifeCancel != nil {
 		dm.lifeCancel()
 	}
 
-	dm.closeBackgroundLoops()
+	dm.waitForLoops(ctx)
 
 	if dm.repairQueue != nil {
 		// Drain pending entries before returning so a clean shutdown
@@ -1619,53 +1480,6 @@ func (dm *DistMemory) IsOwner(key string) bool {
 	return dm.ownsKeyInternal(key)
 }
 
-// AddPeer adds a peer address into local membership (best-effort, no network validation).
-// If the peer already exists (by address) it's ignored. Used by tests to simulate join propagation.
-func (dm *DistMemory) AddPeer(address string) {
-	if dm == nil || dm.membership == nil || address == "" {
-		return
-	}
-
-	if dm.localNode != nil && dm.localNode.Address == address {
-		return
-	}
-
-	for _, n := range dm.membership.List() {
-		if n.Address == address {
-			return
-		}
-	}
-
-	dm.membership.Upsert(cluster.NewNode("", address))
-	dm.logger.Info(
-		"peer added to membership",
-		slog.String("peer_addr", address),
-		slog.Int("members_after", len(dm.membership.List())),
-	)
-}
-
-// RemovePeer removes a peer by address (best-effort) to simulate node leave in tests.
-func (dm *DistMemory) RemovePeer(address string) {
-	if dm == nil || dm.membership == nil || address == "" {
-		return
-	}
-
-	for _, n := range dm.membership.List() {
-		if n.Address == address {
-			dm.membership.Remove(n.ID)
-
-			dm.logger.Info(
-				"peer removed from membership",
-				slog.String("peer_id", string(n.ID)),
-				slog.String("peer_addr", address),
-				slog.Int("members_after", len(dm.membership.List())),
-			)
-
-			return
-		}
-	}
-}
-
 // startRepairQueueIfEnabled builds + starts the read-repair queue
 // when WithDistReadRepairBatch was set with a non-zero interval +
 // batch size. The queue holds a closure over loadTransport so it
@@ -1692,26 +1506,20 @@ func (dm *DistMemory) startRepairQueueIfEnabled(ctx context.Context) {
 	)
 }
 
-// closeBackgroundLoops closes every stopCh wired into a background
-// goroutine launched by NewDistMemory. Extracted from Stop to keep
-// that method under the function-length budget; ordering is not
-// load-bearing (each loop's select handles its own teardown).
-func (dm *DistMemory) closeBackgroundLoops() {
-	stopChs := []*chan struct{}{
-		&dm.stopCh,
-		&dm.hintStopCh,
-		&dm.gossipStopCh,
-		&dm.autoSyncStopCh,
-		&dm.tombStopCh,
-		&dm.rebalanceStopCh,
-	}
+// waitForLoops waits for the goroutines that end with lifeCtx, or until
+// ctx gives up on them.
+func (dm *DistMemory) waitForLoops(ctx context.Context) {
+	done := make(chan struct{})
 
-	for _, ch := range stopChs {
-		if *ch != nil {
-			close(*ch)
+	go func() {
+		dm.loops.Wait()
+		close(done)
+	}()
 
-			*ch = nil
-		}
+	select {
+	case <-done:
+	case <-ctx.Done():
+		dm.logger.Warn("stop: background loops still running when the deadline passed")
 	}
 }
 
@@ -1768,6 +1576,17 @@ type distMembershipSnap struct {
 	alive   int64
 	suspect int64
 	dead    int64
+	left    int64
+}
+
+// lastSyncError returns the error of the last background sync that
+// failed, or the empty string.
+func (dm *DistMemory) lastSyncError() string {
+	if recorded, ok := dm.lastAutoSyncError.Load().(string); ok {
+		return recorded
+	}
+
+	return ""
 }
 
 // membershipSnapshot returns the current membership version plus the
@@ -1778,83 +1597,14 @@ func (dm *DistMemory) membershipSnapshot() distMembershipSnap {
 		return distMembershipSnap{}
 	}
 
-	out := distMembershipSnap{version: dm.membership.Version()}
+	counts := dm.membership.Counts()
 
-	for _, n := range dm.membership.List() {
-		switch n.State.String() {
-		case "alive":
-			out.alive++
-		case "suspect":
-			out.suspect++
-		case "dead":
-			out.dead++
-		default: // ignore future states
-		}
-	}
-
-	return out
-}
-
-// sortedMerkleEntries returns merkle entries sorted by key.
-func (dm *DistMemory) sortedMerkleEntries() []merkleKV {
-	entries := dm.merkleEntries()
-
-	slices.SortFunc(entries, func(a, b merkleKV) int {
-		return strings.Compare(a.k, b.k)
-	})
-
-	return entries
-}
-
-// resolveMissingKeys returns the keys the remote node holds and this
-// node does not. It goes through the DistTransport interface, so it
-// behaves the same for every transport, including wrapped ones.
-func (dm *DistMemory) resolveMissingKeys(ctx context.Context, nodeID string, entries []merkleKV) map[string]struct{} {
-	transport := dm.loadTransport()
-	if transport == nil {
-		return nil
-	}
-
-	keys, err := transport.ListKeys(ctx, nodeID, "")
-	if err != nil || len(keys) == 0 {
-		return nil
-	}
-
-	if dm.listKeysMax > 0 && len(keys) > dm.listKeysMax { // cap enforcement
-		keys = keys[:dm.listKeysMax]
-	}
-
-	missing := make(map[string]struct{}, len(keys))
-	for _, k := range keys {
-		missing[k] = struct{}{}
-	}
-
-	for _, e := range entries { // drop the ones this node already holds
-		delete(missing, e.k)
-	}
-
-	return missing
-}
-
-// applyMerkleDiffs fetches and adopts keys for differing Merkle chunks.
-func (dm *DistMemory) applyMerkleDiffs(
-	ctx context.Context,
-	nodeID string,
-	entries []merkleKV,
-	diffs []int,
-	chunkSize int,
-) {
-	for _, ci := range diffs {
-		start := ci * chunkSize
-		if start >= len(entries) {
-			continue
-		}
-
-		end := min(start+chunkSize, len(entries))
-
-		for _, e := range entries[start:end] {
-			dm.fetchAndAdopt(ctx, nodeID, e.k)
-		}
+	return distMembershipSnap{
+		version: dm.membership.Version(),
+		alive:   int64(counts.Alive),
+		suspect: int64(counts.Suspect),
+		dead:    int64(counts.Dead),
+		left:    int64(counts.Left),
 	}
 }
 
@@ -1873,7 +1623,7 @@ func (dm *DistMemory) loadTransport() DistTransport {
 //
 // When a Chaos is configured via WithDistChaos, the supplied transport is
 // transparently wrapped before being stored — every chaos roll happens
-// inside the wrapper so callers (Forward*, Health, Gossip, FetchMerkle)
+// inside the wrapper so callers (Forward*, Health, Gossip, Sync)
 // don't have to know chaos exists. Double-wrapping is detected and
 // short-circuited, so this is safe to call from option appliers in any
 // order.
@@ -1887,511 +1637,13 @@ func (dm *DistMemory) storeTransport(t DistTransport) {
 	dm.transport.Store(&distTransportSlot{t: t})
 }
 
-// Rebalancing (Phase 3 initial implementation).
-func (dm *DistMemory) startRebalancerIfEnabled(ctx context.Context) {
-	if dm.rebalanceInterval <= 0 || dm.membership == nil || dm.ring == nil {
-		return
-	}
-
-	if dm.rebalanceBatchSize <= 0 {
-		dm.rebalanceBatchSize = defaultRebalanceBatchSize
-	}
-
-	if dm.rebalanceMaxConcurrent <= 0 {
-		dm.rebalanceMaxConcurrent = defaultRebalanceMaxConcurrent
-	}
-
-	stopCh := make(chan struct{})
-
-	dm.rebalanceStopCh = stopCh
-
-	go dm.rebalanceLoop(ctx, stopCh)
-
-	dm.logger.Info(
-		"rebalance loop started",
-		slog.Duration("interval", dm.rebalanceInterval),
-		slog.Int("batch_size", dm.rebalanceBatchSize),
-		slog.Int("max_concurrent", dm.rebalanceMaxConcurrent),
-		slog.Int("replica_diff_max_per_tick", dm.replicaDiffMaxPerTick),
-	)
-}
-
-func (dm *DistMemory) rebalanceLoop(ctx context.Context, stopCh <-chan struct{}) {
-	ticker := time.NewTicker(dm.rebalanceInterval)
-	defer ticker.Stop()
-
-	for {
-		select {
-		case <-ticker.C:
-			dm.runRebalanceTick(ctx)
-		case <-stopCh:
-			return
-		case <-ctx.Done():
-			return
-		}
-	}
-}
-
-// runRebalanceTick performs a lightweight ownership diff and migrates keys best-effort.
-func (dm *DistMemory) runRebalanceTick(ctx context.Context) {
-	mv := uint64(0)
-	if dm.membership != nil {
-		mv = dm.membership.Version()
-	}
-
-	// Always perform a scan so that throttled prior ticks or new key inserts
-	// can be migrated even if membership version hasn't advanced.
-	start := time.Now()
-
-	candidates := dm.collectRebalanceCandidates()
-	if len(candidates) > 0 {
-		dm.migrateItems(ctx, candidates)
-	}
-
-	// After migration attempts, replicate to any new replicas introduced for keys where we remain primary.
-	dm.replicateNewReplicas(ctx)
-
-	// Perform shedding cleanup after replica diff (delete local copies after grace once we are no longer owner).
-	dm.shedRemovedKeys()
-
-	dm.metrics.rebalanceLastNanos.Store(time.Since(start).Nanoseconds())
-	dm.lastRebalanceVersion.Store(mv)
-}
-
-// collectRebalanceCandidates scans shards for items whose primary ownership changed.
-// Note: we copy items (not pointers) to avoid pointer-to-loop-variable issues.
-func (dm *DistMemory) collectRebalanceCandidates() []cache.Item {
-	if len(dm.shards) == 0 {
-		return nil
-	}
-
-	const capHint = 1024
-
-	out := make([]cache.Item, 0, capHint)
-	for _, sh := range dm.shards {
-		if sh == nil {
-			continue
-		}
-
-		for _, it := range sh.items.All() { // snapshot iteration
-			cloned := *it
-			if dm.shouldRebalance(sh, &cloned) {
-				out = append(out, cloned)
-			}
-		}
-	}
-
-	return out
-}
-
-// shouldRebalance determines if the item should be migrated away.
-// Triggers when this node lost all ownership or was previously primary and is no longer.
-func (dm *DistMemory) shouldRebalance(sh *distShard, it *cache.Item) bool {
-	if !dm.ownsKeyInternal(it.Key) { // lost all ownership
-		if dm.removalGracePeriod > 0 && sh.removedAt != nil { // record timestamp if not already
-			sh.removedAtMu.Lock()
-
-			if _, exists := sh.removedAt[it.Key]; !exists {
-				sh.removedAt[it.Key] = time.Now()
-			}
-
-			sh.removedAtMu.Unlock()
-		}
-
-		return true
-	}
-
-	if dm.ring == nil || sh.originalPrimary == nil { // nothing else to compare
-		return false
-	}
-
-	owners := dm.ring.Lookup(it.Key)
-	if len(owners) == 0 { // ring empty => treat as owned
-		return false
-	}
-
-	curPrimary := owners[0]
-
-	sh.originalPrimaryMu.RLock()
-
-	prevPrimary, hadPrev := sh.originalPrimary[it.Key]
-	sh.originalPrimaryMu.RUnlock()
-
-	if !hadPrev { // no historical record
-		return false
-	}
-
-	return prevPrimary == dm.localNode.ID && curPrimary != dm.localNode.ID
-}
-
-// replicateNewReplicas scans for keys where this node is still primary but new replica owners were added since first observation.
-// It forwards the current item to newly added replicas (best-effort) and updates originalOwners snapshot.
-func (dm *DistMemory) replicateNewReplicas(ctx context.Context) {
-	if dm.ring == nil || dm.loadTransport() == nil {
-		return
-	}
-
-	limit := dm.replicaDiffMaxPerTick
-
-	processed := 0
-	for _, sh := range dm.shards {
-		if sh == nil {
-			continue
-		}
-
-		processed = dm.replDiffShard(ctx, sh, processed, limit)
-		if limit > 0 && processed >= limit {
-			return
-		}
-	}
-}
-
-func (dm *DistMemory) replDiffShard(ctx context.Context, sh *distShard, processed, limit int) int {
-	// Snapshot under the iter.Seq2 RLock so we don't hold the shard read
-	// lock across sendReplicaDiff's network I/O. Capacity is conservative
-	// (Count may drift between snapshot start and end, but the slice
-	// grows as needed).
-	snapshot := make([]cache.Item, 0, sh.items.Count())
-	for _, it := range sh.items.All() {
-		snapshot = append(snapshot, *it)
-	}
-
-	for i := range snapshot {
-		if limit > 0 && processed >= limit {
-			return processed
-		}
-
-		it := &snapshot[i]
-
-		owners := dm.ring.Lookup(it.Key)
-		if len(owners) == 0 || owners[0] != dm.localNode.ID {
-			dm.maybeRecordRemoval(sh, it.Key)
-
-			continue
-		}
-
-		if !dm.ensureOwnerBaseline(sh, it.Key, owners) {
-			continue
-		} // baseline created
-
-		newRepls := dm.computeNewReplicas(sh, it.Key, owners)
-		if len(newRepls) == 0 {
-			continue
-		}
-
-		processed = dm.sendReplicaDiff(ctx, it, newRepls, processed, limit)
-		dm.setOwnerBaseline(sh, it.Key, owners)
-	}
-
-	return processed
-}
-
-func (*DistMemory) ensureOwnerBaseline(sh *distShard, key string, owners []cluster.NodeID) bool { // returns existed
-	sh.originalOwnersMu.RLock()
-
-	_, had := sh.originalOwners[key]
-	sh.originalOwnersMu.RUnlock()
-
-	if had {
-		return true
-	}
-
-	sh.originalOwnersMu.Lock()
-
-	if sh.originalOwners[key] == nil {
-		cp := make([]cluster.NodeID, len(owners))
-		copy(cp, owners)
-
-		sh.originalOwners[key] = cp
-	}
-
-	sh.originalOwnersMu.Unlock()
-
-	return false
-}
-
-func (*DistMemory) computeNewReplicas(sh *distShard, key string, owners []cluster.NodeID) []cluster.NodeID {
-	sh.originalOwnersMu.RLock()
-
-	prev := sh.originalOwners[key]
-	sh.originalOwnersMu.RUnlock()
-
-	prevSet := make(map[cluster.NodeID]struct{}, len(prev))
-	for _, p := range prev {
-		prevSet[p] = struct{}{}
-	}
-
-	var out []cluster.NodeID
-
-	for _, o := range owners[1:] {
-		if _, ok := prevSet[o]; !ok {
-			out = append(out, o)
-		}
-	}
-
-	return out
-}
-
-func (dm *DistMemory) sendReplicaDiff(
-	ctx context.Context,
-	it *cache.Item,
-	repls []cluster.NodeID,
-	processed, limit int,
-) int {
-	transport := dm.loadTransport()
-	if transport == nil {
-		return processed
-	}
-
-	for _, rid := range repls {
-		if rid == dm.localNode.ID {
-			continue
-		}
-
-		pushErr := transport.ForwardSet(ctx, string(rid), it, false)
-		if pushErr != nil {
-			dm.queueHint(string(rid), it, hintSourceReplication)
-		}
-
-		dm.metrics.replicaFanoutSet.Add(1)
-		dm.metrics.rebalancedKeys.Add(1)
-		dm.metrics.rebalanceReplicaDiff.Add(1)
-
-		processed++
-		if limit > 0 && processed >= limit {
-			dm.metrics.rebalanceReplicaDiffThrottle.Add(1)
-
-			return processed
-		}
-	}
-
-	return processed
-}
-
-func (*DistMemory) setOwnerBaseline(sh *distShard, key string, owners []cluster.NodeID) {
-	sh.originalOwnersMu.Lock()
-
-	cp := make([]cluster.NodeID, len(owners))
-	copy(cp, owners)
-
-	sh.originalOwners[key] = cp
-	sh.originalOwnersMu.Unlock()
-}
-
-func (dm *DistMemory) maybeRecordRemoval(sh *distShard, key string) {
-	if dm.removalGracePeriod <= 0 || sh.removedAt == nil {
-		return
-	}
-
-	if dm.ownsKeyInternal(key) {
-		return
-	}
-
-	sh.removedAtMu.Lock()
-
-	if _, ok := sh.removedAt[key]; !ok {
-		sh.removedAt[key] = time.Now()
-	}
-
-	sh.removedAtMu.Unlock()
-}
-
-// migrateItems concurrently migrates items in batches respecting configured limits.
-func (dm *DistMemory) migrateItems(ctx context.Context, items []cache.Item) {
-	if len(items) == 0 {
-		return
-	}
-
-	sem := make(chan struct{}, dm.rebalanceMaxConcurrent)
-
-	var wg sync.WaitGroup
-
-	for start := 0; start < len(items); {
-		end := min(start+dm.rebalanceBatchSize, len(items))
-
-		batch := items[start:end]
-
-		start = end
-
-		select {
-		case sem <- struct{}{}:
-		default:
-			// saturated; record throttle and then block
-			dm.metrics.rebalanceThrottle.Add(1)
-
-			sem <- struct{}{}
-		}
-
-		batchItems := batch
-		wg.Go(func() {
-			defer func() { <-sem }()
-
-			dm.metrics.rebalanceBatches.Add(1)
-
-			for i := range batchItems {
-				itm := batchItems[i] // value copy
-				dm.migrateIfNeeded(ctx, &itm)
-			}
-		})
-	}
-
-	wg.Wait()
-}
-
-// migrateIfNeeded forwards item to new primary if this node no longer owns it.
-func (dm *DistMemory) migrateIfNeeded(ctx context.Context, item *cache.Item) {
-	owners := dm.lookupOwners(item.Key)
-	if len(owners) == 0 || owners[0] == dm.localNode.ID {
-		return
-	}
-
-	transport := dm.loadTransport()
-	if transport == nil {
-		return
-	}
-
-	// increment metrics once per attempt (ownership changed). Success is best-effort.
-	dm.metrics.rebalancedKeys.Add(1)
-	dm.metrics.rebalancedPrimary.Add(1)
-
-	// Hand the item to the new primary, asking it to pass the item on
-	// to its replicas.
-	migrationErr := transport.ForwardSet(ctx, string(owners[0]), item, true)
-	if migrationErr != nil {
-		dm.logger.Info(
-			"rebalance migration forward failed; queued for hint replay",
-			slog.Int("key_length", len(item.Key)),
-			slog.String("new_primary", string(owners[0])),
-			slog.Any("err", migrationErr),
-		)
-
-		dm.queueHint(string(owners[0]), item, hintSourceMigration)
-
-		// The new owner did not confirm the item — unreachable, or its
-		// ring view differs. Keep the local copy and bookkeeping so the
-		// next tick retries: a key is never dropped here before another
-		// node is known to hold it. The hint queue keeps one entry per
-		// key, so retries do not pile up.
-		return
-	}
-
-	// Update originalPrimary so a future primary-shift comparison
-	// (the second branch of shouldRebalance) sees the new owner.
-	sh := dm.shardFor(item.Key)
-	if sh.originalPrimary != nil {
-		sh.originalPrimaryMu.Lock()
-
-		sh.originalPrimary[item.Key] = owners[0]
-		sh.originalPrimaryMu.Unlock()
-	}
-
-	// If this node is no longer an owner of the key, release the local
-	// copy now that the new primary holds it — otherwise every later
-	// tick would flag and migrate the same key again. With a grace
-	// period configured the release is deferred to shedRemovedKeys.
-	if !dm.ownsKeyInternal(item.Key) {
-		if dm.removalGracePeriod > 0 && sh.removedAt != nil {
-			sh.removedAtMu.Lock()
-
-			if _, exists := sh.removedAt[item.Key]; !exists {
-				sh.removedAt[item.Key] = time.Now()
-			}
-
-			sh.removedAtMu.Unlock()
-		} else {
-			dm.dropIfUnchanged(sh, item.Key, stampOf(item))
-		}
-	}
-}
-
-// shedRemovedKeys deletes keys for which this node is no longer an owner after grace period.
-// Best-effort: we iterate shards, check removal timestamps, and remove local copy if grace elapsed.
-func (dm *DistMemory) shedRemovedKeys() {
-	if dm.removalGracePeriod <= 0 {
-		return
-	}
-
-	now := time.Now()
-	for _, sh := range dm.shards {
-		if sh != nil {
-			dm.shedShard(sh, now)
-		}
-	}
-}
-
-func (dm *DistMemory) shedShard(sh *distShard, now time.Time) {
-	if sh.removedAt == nil {
-		return
-	}
-
-	grace := dm.removalGracePeriod
-
-	sh.removedAtMu.Lock()
-
-	var dels []string
-
-	for k, at := range sh.removedAt {
-		if now.Sub(at) >= grace {
-			dels = append(dels, k)
-			delete(sh.removedAt, k)
-		}
-	}
-
-	sh.removedAtMu.Unlock()
-
-	for _, k := range dels {
-		if dm.ownsKeyInternal(k) {
-			continue
-		}
-
-		if cur, ok := sh.items.Get(k); ok {
-			dm.dropIfUnchanged(sh, k, stampOf(cur))
-		}
-	}
-}
-
-func encodeUint64BigEndian(buf []byte, v uint64) {
-	for i := merkleVersionBytes - 1; i >= 0; i-- { // big endian for deterministic hashing
-		buf[i] = byte(v)
-
-		v >>= shiftPerByte
-	}
-}
-
-// foldMerkle reduces leaf hashes into a single root using a binary tree.
-func foldMerkle(leaves [][]byte, hasher hash.Hash) []byte {
-	if len(leaves) == 0 {
-		return nil
-	}
-
-	level := leaves
-	for len(level) > 1 {
-		next := make([][]byte, 0, (len(level)+1)/2)
-		for i := 0; i < len(level); i += 2 {
-			if i+1 == len(level) { // odd node promoted
-				next = append(next, append([]byte(nil), level[i]...))
-
-				break
-			}
-
-			hasher.Reset()
-
-			_, _ = hasher.Write(level[i])
-			_, _ = hasher.Write(level[i+1])
-			next = append(next, append([]byte(nil), hasher.Sum(nil)...))
-		}
-
-		level = next
-	}
-
-	return level[0]
-}
-
 // ensureShardConfig initializes shards respecting configured shardCount.
 func (dm *DistMemory) ensureShardConfig() {
 	if dm.shardCount <= 0 {
 		dm.shardCount = defaultDistShardCount
 	}
+
+	dm.shardCountU, _ = converters.SafeUint64FromInt(dm.shardCount) // shardCount is positive here
 
 	for len(dm.shards) < dm.shardCount { // grow
 		// originalPrimary & originalOwners protected by their mutexes for concurrent rebalance scans/migrations.
@@ -2406,38 +1658,33 @@ func (dm *DistMemory) ensureShardConfig() {
 	}
 }
 
-// initMembershipIfNeeded sets up membership/ring and local node defaults.
-func (dm *DistMemory) initMembershipIfNeeded() {
-	if dm.membership == nil {
-		dm.initStandaloneMembership()
-		dm.installEventBusObserver()
-
-		return
-	}
-
-	if dm.localNode == nil {
-		dm.localNode = cluster.NewNode("", "local")
-	}
-
-	dm.membership.Upsert(dm.localNode)
-
-	dm.ring = dm.membership.Ring()
-	if dm.nodeAddr == "" && dm.localNode != nil {
-		dm.nodeAddr = dm.localNode.Address
-	}
-
-	dm.installEventBusObserver()
-}
-
-// tryStartHTTP starts internal HTTP transport if not provided.
+// tryStartHTTP starts the internal HTTP listener and transport when the
+// node has an address to listen on and was not given a transport.
 //
 // The bind ctx (parameter) controls the listener.Listen call only; the
 // server stores dm.lifeCtx as its handler-side operation context, so
 // in-flight backend work observes Stop's cancellation independent of
 // the constructor ctx the caller supplied.
-func (dm *DistMemory) tryStartHTTP(ctx context.Context) {
+//
+// A node that cannot bind its peer address is not a member of anything:
+// it would run, accept client writes and never hear from or reach a
+// peer. The failure is returned so construction fails instead.
+func (dm *DistMemory) tryStartHTTP(ctx context.Context) error {
 	if dm.loadTransport() != nil || dm.nodeAddr == "" {
-		return
+		return nil
+	}
+
+	// An address that is not host:port names the node without asking it
+	// to listen: in-process clusters and single nodes are built that
+	// way. Only an address that could be listened on and cannot be bound
+	// is a failure.
+	if !listenable(dm.nodeAddr) {
+		dm.logger.Info(
+			"node address is not host:port; running without a peer listener",
+			slog.String("addr", dm.nodeAddr),
+		)
+
+		return nil
 	}
 
 	// Resolve once so server and auto-created client share the same
@@ -2451,14 +1698,14 @@ func (dm *DistMemory) tryStartHTTP(ctx context.Context) {
 	server.logger = dm.logger
 
 	err := server.start(ctx, dm)
-	if err != nil { // best-effort, but the operator must see this
+	if err != nil {
 		dm.logger.Error(
 			"dist HTTP listener bind failed",
 			slog.String("addr", dm.nodeAddr),
 			slog.Any("err", err),
 		)
 
-		return
+		return ewrap.Wrapf(err, "dist node %s: listen on %s", dm.localNode.ID, dm.nodeAddr)
 	}
 
 	dm.httpServer = server
@@ -2466,6 +1713,7 @@ func (dm *DistMemory) tryStartHTTP(ctx context.Context) {
 	dm.logger.Info(
 		"dist HTTP listener started",
 		slog.String("addr", dm.nodeAddr),
+		slog.String("advertised_as", dm.localNode.Address),
 		slog.Bool("tls", limits.TLSConfig != nil),
 		slog.Bool("auth", dm.httpAuth.inboundConfigured()),
 	)
@@ -2473,26 +1721,31 @@ func (dm *DistMemory) tryStartHTTP(ctx context.Context) {
 	resolver := dm.makePeerURLResolver(limits)
 
 	dm.storeTransport(NewDistHTTPTransportWithAuth(limits, dm.httpAuth, resolver))
+
+	return nil
+}
+
+// listenable reports whether addr has the host:port shape of an address
+// a listener can be bound to.
+func listenable(addr string) bool {
+	_, _, err := net.SplitHostPort(addr)
+
+	return err == nil
 }
 
 // makePeerURLResolver returns a resolver that maps node IDs to base URLs.
 // The scheme follows whether TLS is configured: https:// when
-// limits.TLSConfig is non-nil, http:// otherwise. Extracted from
-// tryStartHTTP / EnableHTTPForTest so both share one source of truth for
-// scheme selection — getting it wrong causes the client to dial plaintext
-// against a TLS listener (or vice versa).
+// limits.TLSConfig is non-nil, http:// otherwise.
 func (dm *DistMemory) makePeerURLResolver(limits DistHTTPLimits) func(string) (string, bool) {
-	scheme := "http://"
+	scheme := schemeHTTP + "://"
 	if limits.TLSConfig != nil {
-		scheme = "https://"
+		scheme = schemeHTTPS + "://"
 	}
 
 	return func(nodeID string) (string, bool) {
 		if dm.membership != nil {
-			for _, n := range dm.membership.List() {
-				if string(n.ID) == nodeID {
-					return scheme + n.Address, true
-				}
+			if addr, ok := dm.membership.Address(cluster.NodeID(nodeID)); ok {
+				return scheme + addr, true
 			}
 		}
 
@@ -2502,26 +1755,6 @@ func (dm *DistMemory) makePeerURLResolver(limits DistHTTPLimits) func(string) (s
 
 		return "", false
 	}
-}
-
-// startHeartbeatIfEnabled launches heartbeat loop if configured.
-func (dm *DistMemory) startHeartbeatIfEnabled(ctx context.Context) {
-	if dm.hbInterval > 0 && dm.loadTransport() != nil {
-		stopCh := make(chan struct{})
-
-		dm.stopCh = stopCh
-		go dm.heartbeatLoop(ctx, stopCh)
-
-		dm.logger.Info(
-			"heartbeat loop started",
-			slog.Duration("interval", dm.hbInterval),
-			slog.Duration("suspect_after", dm.hbSuspectAfter),
-			slog.Duration("dead_after", dm.hbDeadAfter),
-			slog.Int("indirect_probe_k", dm.indirectProbeK),
-		)
-	}
-
-	dm.startHeartbeatEventPublisher()
 }
 
 // lookupOwners returns ring owners slice for a key (nil if no ring).
@@ -2548,464 +1781,6 @@ func (*DistMemory) requiredAcks(total int, lvl ConsistencyLevel) int {
 	}
 }
 
-// --- Simple gossip (in-process only) ---.
-func (dm *DistMemory) startGossipIfEnabled() {
-	if dm.gossipInterval <= 0 {
-		return
-	}
-
-	stopCh := make(chan struct{})
-
-	dm.gossipStopCh = stopCh
-	go dm.gossipLoop(stopCh)
-
-	dm.logger.Info(
-		"gossip loop started",
-		slog.Duration("interval", dm.gossipInterval),
-	)
-}
-
-// startAutoSyncIfEnabled launches periodic merkle syncs to all other members.
-func (dm *DistMemory) startAutoSyncIfEnabled(ctx context.Context) {
-	if dm.autoSyncInterval <= 0 || dm.membership == nil {
-		return
-	}
-
-	if dm.autoSyncStopCh != nil { // already running
-		return
-	}
-
-	stopCh := make(chan struct{})
-
-	dm.autoSyncStopCh = stopCh
-
-	interval := dm.autoSyncInterval
-	go dm.autoSyncLoop(ctx, interval, stopCh)
-
-	dm.logger.Info(
-		"merkle auto-sync loop started",
-		slog.Duration("interval", interval),
-		slog.Int("peer_cap_per_tick", dm.autoSyncPeersPerInterval),
-	)
-}
-
-// syncWithStatus mirrors SyncWith but additionally reports whether the cycle
-// found no divergence (clean=true means: zero differing chunks, zero
-// remote-only keys). Used by runAutoSyncTick to drive the adaptive backoff
-// without changing the public SyncWith signature.
-func (dm *DistMemory) syncWithStatus(ctx context.Context, nodeID string) (bool, error) {
-	transport := dm.loadTransport()
-	if transport == nil {
-		return false, errNoTransport
-	}
-
-	startFetch := time.Now()
-
-	remoteTree, err := transport.FetchMerkle(ctx, nodeID)
-	if err != nil {
-		dm.logger.Warn(
-			"merkle sync fetch failed",
-			slog.String("peer_id", nodeID),
-			slog.Any("err", err),
-		)
-
-		return false, err
-	}
-
-	fetchDur := time.Since(startFetch)
-	dm.metrics.merkleFetchNanos.Store(fetchDur.Nanoseconds())
-
-	startBuild := time.Now()
-	localTree := dm.BuildMerkleTree()
-	buildDur := time.Since(startBuild)
-	dm.metrics.merkleBuildNanos.Store(buildDur.Nanoseconds())
-
-	// Equal roots mean both nodes hold the same keys at the same
-	// versions: skip the leaf diff and the remote key listing entirely.
-	if localTree.ChunkSize == remoteTree.ChunkSize && equalBytes(localTree.Root, remoteTree.Root) {
-		return true, nil
-	}
-
-	entries := dm.sortedMerkleEntries()
-	startDiff := time.Now()
-	diffs := localTree.DiffLeafRanges(remoteTree)
-	diffDur := time.Since(startDiff)
-	dm.metrics.merkleDiffNanos.Store(diffDur.Nanoseconds())
-
-	missing := dm.resolveMissingKeys(ctx, nodeID, entries)
-
-	dm.applyMerkleDiffs(ctx, nodeID, entries, diffs, localTree.ChunkSize)
-
-	for k := range missing { // missing = remote-only keys
-		dm.fetchAndAdopt(ctx, nodeID, k)
-	}
-
-	if len(diffs) == 0 && len(missing) == 0 {
-		return true, nil
-	}
-
-	dm.metrics.merkleSyncs.Add(1)
-
-	return false, nil
-}
-
-// autoSyncLoop drives Merkle anti-entropy on a timer. With adaptive
-// backoff disabled (the default) it behaves like a fixed-interval ticker.
-// With backoff enabled it resets the timer between ticks using
-// nextAutoSyncDelay, doubling on clean cycles and snapping back to 1× on
-// dirty ones.
-func (dm *DistMemory) autoSyncLoop(ctx context.Context, interval time.Duration, stopCh <-chan struct{}) {
-	if dm.autoSyncMaxBackoffFactor > 1 {
-		dm.autoSyncBackoffFactor.Store(1)
-	}
-
-	timer := time.NewTimer(interval)
-	defer timer.Stop()
-
-	for {
-		select {
-		case <-stopCh:
-			return
-		case <-timer.C:
-			clean := dm.runAutoSyncTick(ctx)
-			dm.updateAutoSyncBackoff(clean)
-			timer.Reset(dm.nextAutoSyncDelay(interval))
-		}
-	}
-}
-
-// runAutoSyncTick performs one auto-sync cycle. Returns true when every
-// peer reported a clean (no-divergence) result and at least one peer was
-// actually synced; false on any divergence, any sync error, or when no
-// peers were eligible (caller treats "no peers" as not-clean to avoid
-// backing off in single-node configurations).
-func (dm *DistMemory) runAutoSyncTick(ctx context.Context) bool {
-	start := time.Now()
-
-	var lastErr error
-
-	members := dm.membership.List()
-	limit := dm.autoSyncPeersPerInterval
-	synced := 0
-	dirty := false
-
-	for _, member := range members {
-		if member == nil || member.ID == dm.localNode.ID || member.State != cluster.NodeAlive {
-			continue // self, or a peer not known to be up
-		}
-
-		if limit > 0 && synced >= limit {
-			break
-		}
-
-		clean, err := dm.syncWithStatus(ctx, string(member.ID))
-		if err != nil { // capture last error only; treat as dirty so we don't back off through outages
-			lastErr = err
-			dirty = true
-		} else if !clean {
-			dirty = true
-		}
-
-		synced++
-	}
-
-	dm.lastAutoSyncDuration.Store(time.Since(start).Nanoseconds())
-
-	if lastErr != nil {
-		dm.lastAutoSyncError.Store(lastErr.Error())
-	} else {
-		dm.lastAutoSyncError.Store("")
-	}
-
-	dm.metrics.autoSyncLoops.Add(1)
-
-	return synced > 0 && !dirty
-}
-
-// updateAutoSyncBackoff advances the backoff factor based on tick outcome.
-// Clean tick: double up to the cap. Dirty tick: snap back to 1×. No-op
-// when adaptive backoff is disabled (autoSyncMaxBackoffFactor <= 1).
-func (dm *DistMemory) updateAutoSyncBackoff(clean bool) {
-	if dm.autoSyncMaxBackoffFactor <= 1 {
-		return
-	}
-
-	prev := dm.autoSyncBackoffFactor.Load()
-
-	var next int64
-
-	if clean {
-		dm.autoSyncCleanTicks.Add(1)
-
-		next = min(prev*2, int64(dm.autoSyncMaxBackoffFactor))
-	} else {
-		next = 1
-	}
-
-	if next == prev {
-		return
-	}
-
-	dm.autoSyncBackoffFactor.Store(next)
-	dm.logger.Info(
-		"merkle auto-sync backoff factor changed",
-		slog.Int64("from", prev),
-		slog.Int64("to", next),
-		slog.Bool("clean", clean),
-	)
-}
-
-// nextAutoSyncDelay returns the sleep duration before the next auto-sync
-// tick. When adaptive backoff is disabled this is just `interval`; when
-// enabled it is `interval * currentFactor`.
-func (dm *DistMemory) nextAutoSyncDelay(interval time.Duration) time.Duration {
-	if dm.autoSyncMaxBackoffFactor <= 1 {
-		return interval
-	}
-
-	factor := max(dm.autoSyncBackoffFactor.Load(), 1)
-
-	return interval * time.Duration(factor)
-}
-
-func (dm *DistMemory) gossipLoop(stopCh <-chan struct{}) {
-	ticker := time.NewTicker(dm.gossipInterval)
-	defer ticker.Stop()
-
-	for {
-		select {
-		case <-ticker.C:
-			dm.runGossipTick()
-		case <-stopCh:
-			return
-		}
-	}
-}
-
-func (dm *DistMemory) runGossipTick() {
-	if dm.membership == nil || dm.loadTransport() == nil {
-		return
-	}
-
-	peers := dm.membership.List()
-	if len(peers) <= 1 {
-		return
-	}
-
-	var candidates []*cluster.Node
-
-	for _, n := range peers {
-		if n.ID != dm.localNode.ID {
-			candidates = append(candidates, n)
-		}
-	}
-
-	if len(candidates) == 0 {
-		return
-	}
-
-	// secure random selection (not strictly required but avoids G404 warning)
-	n := len(candidates)
-
-	idxBig, err := rand.Int(rand.Reader, big.NewInt(int64(n))) // #nosec G404 - cryptographic randomness acceptable here
-	if err != nil {
-		return
-	}
-
-	target := candidates[idxBig.Int64()]
-	transport := dm.loadTransport()
-	snapshot := dm.membership.List()
-
-	// In-process fast path: skip the wire and call acceptGossip
-	// directly. Pre-Phase-E this was the ONLY path; the function
-	// bailed for any other transport type, so cross-process
-	// clusters never disseminated membership / never refuted
-	// suspect claims. The fall-through below now uses the
-	// transport's Gossip method, which routes via HTTP for the
-	// auto-created DistHTTPTransport.
-	if ip, ok := transport.(*InProcessTransport); ok {
-		if remote, ok2 := ip.lookup(string(target.ID)); ok2 {
-			remote.acceptGossip(snapshot)
-		}
-
-		return
-	}
-
-	gossipErr := transport.Gossip(dm.lifeCtx, string(target.ID), nodesToGossipMembers(snapshot))
-	if gossipErr != nil {
-		dm.logger.Debug(
-			"gossip push failed",
-			slog.String("peer_id", string(target.ID)),
-			slog.Any("err", gossipErr),
-		)
-	}
-}
-
-func (dm *DistMemory) acceptGossip(nodes []*cluster.Node) {
-	if dm.membership == nil {
-		return
-	}
-
-	for _, node := range nodes {
-		if node.ID == dm.localNode.ID {
-			dm.refuteIfSuspected(node)
-
-			continue
-		}
-
-		existing := false
-		for _, cur := range dm.membership.List() {
-			if cur.ID == node.ID {
-				existing = true
-
-				if node.Incarnation > cur.Incarnation {
-					dm.membership.Upsert(&cluster.Node{
-						ID:          node.ID,
-						Address:     node.Address,
-						State:       node.State,
-						Incarnation: node.Incarnation,
-						LastSeen:    time.Now(),
-					})
-				}
-
-				break
-			}
-		}
-
-		if !existing {
-			dm.membership.Upsert(&cluster.Node{
-				ID:          node.ID,
-				Address:     node.Address,
-				State:       node.State,
-				Incarnation: node.Incarnation,
-				LastSeen:    time.Now(),
-			})
-		}
-	}
-}
-
-// refuteIfSuspected handles the SWIM self-refute path: when a peer
-// gossips that THIS node is Suspect or Dead at incarnation N, bump
-// our local incarnation to N+1 and re-upsert ourselves as Alive.
-// Higher-incarnation-wins propagation in `acceptGossip` ensures the
-// next gossip tick disseminates the refutation cluster-wide.
-//
-// Pre-fix this path was a no-op (`continue` on local-ID match) — a
-// node that fell briefly behind heartbeat would be marked Suspect by
-// peers and could not undo it through gossip; only a fresh probe
-// would clear suspicion. Self-refute closes the loop required for
-// the heartbeat marker to drop its `experimental` qualifier.
-func (dm *DistMemory) refuteIfSuspected(claim *cluster.Node) {
-	if claim == nil || dm.localNode == nil {
-		return
-	}
-
-	if claim.State == cluster.NodeAlive {
-		return // peer agrees we're alive — nothing to refute
-	}
-
-	// Only refute when the peer's claim is at >= our incarnation;
-	// older claims are stale and ignored.
-	if claim.Incarnation < dm.localNode.Incarnation {
-		return
-	}
-
-	dm.membership.Refute(dm.localNode.ID)
-
-	dm.logger.Info(
-		"self-refuted suspect/dead claim from peer",
-		slog.Uint64("claim_incarnation", claim.Incarnation),
-		slog.String("claim_state", claim.State.String()),
-	)
-}
-
-// initStandaloneMembership initializes membership & ring for standalone mode with optional seeds.
-func (dm *DistMemory) initStandaloneMembership() {
-	ringOpts := []cluster.RingOption{}
-	if dm.replication > 0 {
-		ringOpts = append(ringOpts, cluster.WithReplication(dm.replication))
-	}
-
-	if dm.virtualNodes > 0 {
-		ringOpts = append(ringOpts, cluster.WithVirtualNodes(dm.virtualNodes))
-	}
-
-	ring := cluster.NewRing(ringOpts...)
-	membership := cluster.NewMembership(ring)
-
-	if dm.localNode == nil {
-		addr := dm.nodeAddr
-		if addr == "" {
-			addr = "local"
-		}
-
-		dm.localNode = cluster.NewNode(dm.nodeID, addr)
-	}
-
-	membership.Upsert(dm.localNode)
-
-	for _, raw := range dm.seeds { // add seeds
-		spec := parseSeedSpec(raw)
-		if spec.addr == dm.localNode.Address { // skip self
-			continue
-		}
-
-		if spec.id == string(dm.localNode.ID) { // skip self by ID too
-			continue
-		}
-
-		membership.Upsert(cluster.NewNode(spec.id, spec.addr))
-	}
-
-	dm.membership = membership
-	dm.ring = ring
-}
-
-// seedSpec carries a parsed seed entry. Returned as a struct (not two
-// strings) so the same-typed pair doesn't trip the confusing-results
-// linter while staying compatible with the no-named-returns rule.
-type seedSpec struct {
-	id   string
-	addr string
-}
-
-// parseSeedSpec splits a seed entry into id + addr. The accepted
-// shapes are `id@addr` (cross-process clusters where every node
-// must know its peers' IDs to route through the consistent hash
-// ring) and bare `addr` (legacy / in-process tests that rely on
-// heartbeat or gossip to fill the ID later). Everything before the
-// first `@` is the ID; everything after is the address.
-//
-// `id@addr` is what the production server binary uses — without IDs
-// in seeds, the ring lookups return empty owners, every node
-// promotes itself, and writes never propagate across the cluster.
-func parseSeedSpec(raw string) seedSpec {
-	id, addr, found := strings.Cut(raw, "@")
-	if !found {
-		return seedSpec{addr: raw}
-	}
-
-	return seedSpec{id: id, addr: addr}
-}
-
-// heartbeatLoop probes peers and updates membership. SWIM-style
-// indirect probes (Phase B.1) and self-refutation via gossip
-// (Phase E) are wired into the surrounding helpers — this loop
-// only schedules the per-tick work.
-func (dm *DistMemory) heartbeatLoop(ctx context.Context, stopCh <-chan struct{}) { // reduced cognitive complexity via helpers
-	ticker := time.NewTicker(dm.hbInterval)
-	defer ticker.Stop()
-
-	for {
-		select {
-		case <-ticker.C:
-			dm.runHeartbeatTick(ctx)
-		case <-stopCh:
-			return
-		}
-	}
-}
-
 // --- Internal helpers (after exported methods) ---
 
 // hashKey returns shard index for key.
@@ -3025,12 +1800,8 @@ func (dm *DistMemory) ownsKeyInternal(key string) bool {
 		return true
 	}
 
-	owners := dm.ring.Lookup(key)
-	if slices.Contains(owners, dm.localNode.ID) {
-		return true
-	}
-
-	return len(owners) == 0 // empty ring => owner
+	// An empty ring has no owners to defer to, so the node keeps the key.
+	return dm.ring.Owns(key, dm.localNode.ID) || dm.ring.Nodes() == 0
 }
 
 // distMetricSpec describes one OTel observable instrument backed by a
@@ -3120,7 +1891,7 @@ var distMetricSpecs = []distMetricSpec{
 	},
 	{
 		name: "dist.replica.get.miss", unit: unitOp, counter: true,
-		desc: "Replica Get returned not-found for a key the primary holds",
+		desc: "Reads that found an owner without a key another owner holds",
 		get:  func(m DistMetrics) int64 { return m.ReplicaGetMiss },
 	},
 	{
@@ -3167,12 +1938,12 @@ var distMetricSpecs = []distMetricSpec{
 	},
 	{
 		name: "dist.nodes.dead", unit: unitTransition, counter: true,
-		desc: "Cumulative peer transitions to dead state",
+		desc: "Peers declared dead and taken off the ring",
 		get:  func(m DistMetrics) int64 { return m.NodesDead },
 	},
 	{
 		name: "dist.nodes.removed", unit: unitTransition, counter: true,
-		desc: "Cumulative peer prunes from membership",
+		desc: "Dead peers forgotten once their retention has passed",
 		get:  func(m DistMetrics) int64 { return m.NodesRemoved },
 	},
 
@@ -3248,7 +2019,7 @@ var distMetricSpecs = []distMetricSpec{
 	// --- Anti-entropy (Merkle) ---
 	{
 		name: "dist.merkle.syncs", unit: unitSync, counter: true,
-		desc: "Completed Merkle sync operations",
+		desc: "Completed anti-entropy rounds, including those that found the peers in sync",
 		get:  func(m DistMetrics) int64 { return m.MerkleSyncs },
 	},
 	{
@@ -3314,6 +2085,18 @@ var distMetricSpecs = []distMetricSpec{
 		get:  func(m DistMetrics) int64 { return m.TombstonesPurged },
 	},
 
+	// --- Capacity ---
+	{
+		name: "dist.evictions", unit: unitKey, counter: true,
+		desc: "Items this node evicted to stay within its capacity",
+		get:  func(m DistMetrics) int64 { return m.Evictions },
+	},
+	{
+		name: "dist.evictions.from_peers", unit: unitKey, counter: true,
+		desc: "Items dropped because another owner evicted them",
+		get:  func(m DistMetrics) int64 { return m.EvictionsFromPeers },
+	},
+
 	// --- Writes / quorum ---
 	{
 		name: "dist.write.attempts", unit: unitOp, counter: true,
@@ -3329,6 +2112,11 @@ var distMetricSpecs = []distMetricSpec{
 		name: "dist.write.quorum_failures", unit: unitOp, counter: true,
 		desc: "Set operations that failed quorum",
 		get:  func(m DistMetrics) int64 { return m.WriteQuorumFailures },
+	},
+	{
+		name: "dist.refused.cluster_too_small", unit: unitOp, counter: true,
+		desc: "Reads, writes and deletes not coordinated because the node saw fewer members than its minimum cluster size",
+		get:  func(m DistMetrics) int64 { return m.RefusedClusterTooSmall },
 	},
 	{
 		name: "dist.write.forward_promotion", unit: unitOp, counter: true,
@@ -3363,6 +2151,11 @@ var distMetricSpecs = []distMetricSpec{
 		get:  func(m DistMetrics) int64 { return m.RebalanceLastNanos },
 	},
 	{
+		name: "dist.rebalance.scans", unit: unitTick, counter: true,
+		desc: "Full passes over local keys made by the rebalancer",
+		get:  func(m DistMetrics) int64 { return m.RebalanceScans },
+	},
+	{
 		name: "dist.rebalance.replica_diff", unit: unitKey, counter: true,
 		desc: "Keys pushed to newly added replicas (replica-only diff)",
 		get:  func(m DistMetrics) int64 { return m.RebalancedReplicaDiff },
@@ -3393,6 +2186,11 @@ var distMetricSpecs = []distMetricSpec{
 		name: "dist.members.dead", unit: unitNode, counter: false,
 		desc: "Currently dead members in the cluster",
 		get:  func(m DistMetrics) int64 { return m.MembersDead },
+	},
+	{
+		name: "dist.members.left", unit: unitNode, counter: false,
+		desc: "Members that were decommissioned and are still remembered",
+		get:  func(m DistMetrics) int64 { return m.MembersLeft },
 	},
 	{
 		name: "dist.membership.version", unit: unitVersion, counter: false,
@@ -3536,264 +2334,39 @@ func (dm *DistMemory) setupOTelMetrics() {
 	dm.metricRegistration = reg
 }
 
-// recordOriginalPrimary stores first-seen primary owner for key.
-func (dm *DistMemory) recordOriginalPrimary(sh *distShard, key string) {
-	if sh == nil || sh.originalPrimary == nil || dm.ring == nil {
-		return
+// settleLimits fills in the limits options left unset and corrects the
+// ones that would be unsafe.
+func (dm *DistMemory) settleLimits() {
+	// The rebalancer's limits apply to every pass, whoever starts it, so
+	// they are settled here and not when the loop is launched.
+	if dm.rebalanceBatchSize <= 0 {
+		dm.rebalanceBatchSize = defaultRebalanceBatchSize
 	}
 
-	sh.originalPrimaryMu.RLock()
-
-	_, exists := sh.originalPrimary[key]
-	sh.originalPrimaryMu.RUnlock()
-
-	if exists {
-		return
+	if dm.rebalanceMaxConcurrent <= 0 {
+		dm.rebalanceMaxConcurrent = defaultRebalanceMaxConcurrent
 	}
 
-	owners := dm.ring.Lookup(key)
-	if len(owners) == 0 {
-		return
-	}
-
-	sh.originalPrimaryMu.Lock()
-
-	if _, exists2 := sh.originalPrimary[key]; !exists2 {
-		sh.originalPrimary[key] = owners[0]
-	}
-
-	sh.originalPrimaryMu.Unlock()
-
-	// Also record full owner set baseline if not yet present.
-	if sh.originalOwners != nil {
-		sh.originalOwnersMu.Lock()
-
-		if _, ok := sh.originalOwners[key]; !ok {
-			cp := make([]cluster.NodeID, len(owners))
-			copy(cp, owners)
-
-			sh.originalOwners[key] = cp
-		}
-
-		sh.originalOwnersMu.Unlock()
-	}
-}
-
-// runHeartbeatTick runs one heartbeat iteration (best-effort).
-func (dm *DistMemory) runHeartbeatTick(ctx context.Context) { //nolint:revive
-	if dm.loadTransport() == nil || dm.membership == nil {
-		return
-	}
-
-	now := time.Now()
-
-	peers := dm.membership.List()
-	// optional sampling
-	if dm.hbSampleSize > 0 && dm.hbSampleSize < len(peers) {
-		// Fisher–Yates partial shuffle for first sampleCount elements
-		sampleCount := dm.hbSampleSize
-		for i := range sampleCount { // Go 1.22 int range form
-			swapIndex := i
-			span := len(peers) - i
-
-			if span > 1 {
-				idxBig, err := rand.Int(rand.Reader, big.NewInt(int64(span)))
-				if err == nil {
-					swapIndex = i + int(idxBig.Int64())
-				}
-			}
-
-			peers[i], peers[swapIndex] = peers[swapIndex], peers[i]
-		}
-
-		peers = peers[:sampleCount]
-	}
-
-	for _, node := range peers { // rename for clarity
-		if node.ID == dm.localNode.ID {
-			continue
-		}
-
-		dm.evaluateLiveness(ctx, now, node)
-	}
-}
-
-// evaluateLiveness applies timeout-based transitions then performs a probe.
-func (dm *DistMemory) evaluateLiveness(ctx context.Context, now time.Time, node *cluster.Node) {
-	elapsed := now.Sub(node.LastSeen)
-
-	if dm.hbDeadAfter > 0 && elapsed > dm.hbDeadAfter { // prune dead
-		if dm.membership.Remove(node.ID) {
-			dm.metrics.nodesRemoved.Add(1)
-			dm.metrics.nodesDead.Add(1)
-
-			dm.logger.Warn(
-				"peer pruned (dead)",
-				slog.String("peer_id", string(node.ID)),
-				slog.String("peer_addr", node.Address),
-				slog.Duration("elapsed_since_seen", elapsed),
-			)
-		}
-
-		return
-	}
-
-	if dm.hbSuspectAfter > 0 && elapsed > dm.hbSuspectAfter && node.State == cluster.NodeAlive { // suspect
-		dm.membership.Mark(node.ID, cluster.NodeSuspect)
-		dm.metrics.nodesSuspect.Add(1)
-
-		dm.logger.Info(
-			"peer marked suspect (timeout)",
-			slog.String("peer_id", string(node.ID)),
-			slog.Duration("elapsed_since_seen", elapsed),
-		)
-	}
-
-	transport := dm.loadTransport()
-	if transport == nil {
-		return
-	}
-
-	ctxHealth, cancel := context.WithTimeout(ctx, dm.hbInterval/2)
-	err := transport.Health(ctxHealth, string(node.ID))
-
-	cancel()
-
-	if err != nil {
-		dm.metrics.heartbeatFailure.Add(1)
-		dm.handleProbeFailure(ctx, transport, node, err)
-
-		return
-	}
-
-	dm.metrics.heartbeatSuccess.Add(1)
-	// Mark alive (refresh LastSeen, clear suspicion)
-	dm.membership.Mark(node.ID, cluster.NodeAlive)
-}
-
-// handleProbeFailure runs the SWIM indirect-probe refutation path on
-// a direct-probe failure: when indirect probes are enabled and any
-// relay confirms the target is reachable, the direct failure is
-// dismissed as caller-side. Otherwise the target is escalated to
-// suspect. Extracted from evaluateLiveness to keep that function under
-// the function-length lint cap.
-func (dm *DistMemory) handleProbeFailure(ctx context.Context, transport DistTransport, node *cluster.Node, directErr error) {
-	if dm.indirectProbeK > 0 && dm.indirectProbeReachable(ctx, transport, node.ID) {
-		dm.metrics.indirectProbeRefuted.Add(1)
-
-		dm.logger.Info(
-			"peer probe refuted by indirect probe",
-			slog.String("peer_id", string(node.ID)),
-			slog.Any("direct_err", directErr),
+	if floor := tombstoneHintFactor * dm.hintTTL; dm.tombstoneTTL > 0 && dm.tombstoneTTL < floor {
+		dm.logger.Warn(
+			"tombstone TTL is shorter than twice the hint TTL; raising it so a replayed hint cannot resurrect a deleted key",
+			slog.Duration("configured", dm.tombstoneTTL),
+			slog.Duration("effective", floor),
 		)
 
-		// Refresh LastSeen — target is alive per the indirect path.
-		dm.membership.Mark(node.ID, cluster.NodeAlive)
-
-		return
+		dm.tombstoneTTL = floor
 	}
-
-	if node.State != cluster.NodeAlive {
-		return
-	}
-
-	dm.membership.Mark(node.ID, cluster.NodeSuspect)
-	dm.metrics.nodesSuspect.Add(1)
-
-	dm.logger.Info(
-		"peer marked suspect (probe failed)",
-		slog.String("peer_id", string(node.ID)),
-		slog.Any("err", directErr),
-	)
 }
 
-// indirectProbeReachable runs up to indirectProbeK indirect probes
-// against `targetID` via random alive peers. Returns true the moment
-// any relay reports the target reachable — the caller's direct probe
-// is then refuted and the target is treated as alive. Returns false if
-// no relay can confirm reachability (genuinely down, or no relays
-// available).
-//
-// Probes run sequentially with a per-probe timeout to bound the
-// caller's heartbeat tick latency. Sequential is correct here: the
-// first success short-circuits, and a parallel implementation would
-// pay the full timeout on a fully-down target.
-func (dm *DistMemory) indirectProbeReachable(ctx context.Context, transport DistTransport, targetID cluster.NodeID) bool {
-	relays := dm.pickIndirectRelays(targetID, dm.indirectProbeK)
-	if len(relays) == 0 {
-		return false
-	}
-
-	timeout := dm.indirectProbeTimeout
-	if timeout <= 0 {
-		timeout = dm.hbInterval / 2
-	}
-
-	for _, relay := range relays {
-		probeCtx, cancel := context.WithTimeout(ctx, timeout)
-		err := transport.IndirectHealth(probeCtx, string(relay.ID), string(targetID))
-
-		cancel()
-
-		if err == nil {
-			dm.metrics.indirectProbeSuccess.Add(1)
-
-			return true
-		}
-
-		dm.metrics.indirectProbeFailure.Add(1)
-	}
-
-	return false
-}
-
-// pickIndirectRelays returns up to k random alive members other than
-// self and target. When fewer than k qualify, returns whatever is
-// available (no padding). Uses crypto/rand for selection to keep the
-// pre-existing G404-free posture in this file.
-func (dm *DistMemory) pickIndirectRelays(targetID cluster.NodeID, k int) []*cluster.Node {
-	if dm.membership == nil || k <= 0 {
-		return nil
-	}
-
-	const relayPrealloc = 8
-
-	candidates := make([]*cluster.Node, 0, relayPrealloc)
-
-	for _, n := range dm.membership.List() {
-		if n == nil {
-			continue
-		}
-
-		if n.ID == dm.localNode.ID || n.ID == targetID {
-			continue
-		}
-
-		if n.State != cluster.NodeAlive {
-			continue
-		}
-
-		candidates = append(candidates, n)
-	}
-
-	if len(candidates) <= k {
-		return candidates
-	}
-
-	// Fisher–Yates partial shuffle for the first k positions, using
-	// crypto/rand to match the rest of this file's randomness posture.
-	for i := range k {
-		span := len(candidates) - i
-
-		idxBig, err := rand.Int(rand.Reader, big.NewInt(int64(span)))
-		if err != nil {
-			continue
-		}
-
-		swap := i + int(idxBig.Int64())
-
-		candidates[i], candidates[swap] = candidates[swap], candidates[i]
-	}
-
-	return candidates[:k]
+// startBackgroundWork launches every loop the node runs for its lifetime.
+func (dm *DistMemory) startBackgroundWork(ctx context.Context) {
+	dm.startHeartbeatIfEnabled(ctx)
+	dm.startHintReplayIfEnabled(ctx)
+	dm.startGossipIfEnabled(ctx)
+	dm.startEvictionNotifier(ctx)
+	dm.startHydration(ctx)
+	dm.startAutoSyncIfEnabled(ctx)
+	dm.startTombstoneSweeper(ctx)
+	dm.startRebalancerIfEnabled(ctx)
+	dm.startRepairQueueIfEnabled(ctx)
 }

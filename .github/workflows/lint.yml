@@ -58,9 +58,33 @@ jobs:
         run:
           gofumpt -l -w $(find . -type f -name '*.go' -not -path "./pkg/api/*" -not
           -path "./vendor/*" -not -path "./.gocache/*" -not -path "./.git/*")
+      - name: Formatting check
+        # gci and gofumpt rewrite files in place and exit 0 either way;
+        # the job fails here when they had anything to rewrite.
+        run: git diff --exit-code
       - name: staticcheck
-        run: staticcheck ./...
+        run: staticcheck -tags test ./...
       - name: golangci-lint
         uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a
-        # with:
-        #   version: "${{ steps.settings.outputs.golangci_lint_version }}"
+        with:
+          version: "${{ steps.settings.outputs.golangci_lint_version }}"
+      # The ./... patterns above skip __examples, because its name starts
+      # with an underscore. The examples are what users copy: they are
+      # built, vetted and linted here, and may not import internal packages.
+      - name: Examples
+        id: examples
+        run: |
+          if grep -rn '"github.com/hyp3rd/hypercache/internal/' __examples/; then
+            echo "an example imports an internal package: code outside the module cannot do that"
+            exit 1
+          fi
+          dirs="$(ls -d __examples/*/ | sed -e 's|^|./|' -e 's|/$||' | tr '\n' ' ')"
+          echo "dirs=${dirs}" >> "$GITHUB_OUTPUT"
+          go build ${dirs}
+          go vet ${dirs}
+          staticcheck ${dirs}
+      - name: golangci-lint (examples)
+        uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a
+        with:
+          version: "${{ steps.settings.outputs.golangci_lint_version }}"
+          args: "${{ steps.examples.outputs.dirs }}"

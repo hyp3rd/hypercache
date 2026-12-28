@@ -57,7 +57,7 @@ spec:
 
       containers:
         - name: hypercache
-          image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default (.Chart.AppVersion | trimPrefix "v") }}"
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           securityContext:
             {{- toYaml .Values.containerSecurityContext | nindent 12 }}
@@ -85,13 +85,15 @@ spec:
             - name: HYPERCACHE_MGMT_ADDR
               value: ":{{ .Values.ports.mgmt }}"
             - name: HYPERCACHE_DIST_ADDR
-              value: "$(POD_NAME).{{ include "hypercache.headlessServiceName" . }}.{{ .Release.Namespace }}.svc.cluster.local:{{ .Values.ports.dist }}"
+              value: "$(POD_NAME).{{ include "hypercache.headlessServiceName" . }}.{{ .Release.Namespace }}.svc.{{ .Values.clusterDomain }}:{{ .Values.ports.dist }}"
             # The same seed list goes to every pod — the binary's
             # parseSeedSpec drops the self-entry by ID match.
             - name: HYPERCACHE_SEEDS
               value: "{{ include "hypercache.seedList" . }}"
             - name: HYPERCACHE_REPLICATION
               value: "{{ .Values.cluster.replicationFactor }}"
+            - name: HYPERCACHE_MIN_CLUSTER_SIZE
+              value: "{{ .Values.cluster.minClusterSize }}"
             - name: HYPERCACHE_CAPACITY
               value: "{{ .Values.cluster.capacity }}"
             - name: HYPERCACHE_HEARTBEAT
@@ -104,6 +106,10 @@ spec:
               value: "{{ .Values.cluster.hintReplay }}"
             - name: HYPERCACHE_REBALANCE_INTERVAL
               value: "{{ .Values.cluster.rebalanceInterval }}"
+            - name: HYPERCACHE_SYNC_INTERVAL
+              value: "{{ .Values.cluster.syncInterval }}"
+            - name: HYPERCACHE_SHUTDOWN_GRACE
+              value: "{{ .Values.cluster.shutdownGrace }}"
             - name: HYPERCACHE_LOG_LEVEL
               value: "{{ .Values.cluster.logLevel }}"
             {{- if or .Values.auth.token.value .Values.auth.token.existingSecret }}
@@ -115,10 +121,13 @@ spec:
             {{- end }}
 
           # Liveness probes the client API's /healthz (the binary
-          # itself is still up). Readiness probes the dist HTTP
-          # /health which flips to 503 on Drain — so a pod removed
-          # from rotation by an operator drain stops receiving new
-          # traffic immediately, regardless of liveness.
+          # itself is still up). Readiness probes /readyz on the same
+          # port: 503 while a pod that just started is still pulling
+          # the data it shares with its peers, and again once it
+          # drains. Both routes are public, so the probes carry no
+          # credentials. Because a rolling update waits for readiness,
+          # the next pod is not restarted until this one has its data
+          # back.
           livenessProbe:
             httpGet:
               path: /healthz
@@ -129,17 +138,8 @@ spec:
             failureThreshold: {{ .Values.probes.liveness.failureThreshold }}
           readinessProbe:
             httpGet:
-              path: /health
-              port: dist
-              {{- if or .Values.auth.token.value .Values.auth.token.existingSecret }}
-              httpHeaders:
-                # /health is auth-wrapped when a token is
-                # configured. The kubelet doesn't have a Secret
-                # ref here, so we trust the dist-token Secret is
-                # mounted; if not configured, no header is sent.
-                - name: Authorization
-                  value: "Bearer $(HYPERCACHE_AUTH_TOKEN)"
-              {{- end }}
+              path: /readyz
+              port: api
             initialDelaySeconds: {{ .Values.probes.readiness.initialDelaySeconds }}
             periodSeconds: {{ .Values.probes.readiness.periodSeconds }}
             timeoutSeconds: {{ .Values.probes.readiness.timeoutSeconds }}

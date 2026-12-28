@@ -20,8 +20,9 @@ info:
     base64-encoded form for binary safety.
 
     **Errors.** Every 4xx/5xx response carries the `ErrorResponse`
-    shape with stable `code` strings (`BAD_REQUEST`, `NOT_FOUND`,
-    `DRAINING`, `INTERNAL`, `UNAUTHORIZED`).
+    shape with stable `code` strings (`BAD_REQUEST`, `UNAUTHORIZED`,
+    `FORBIDDEN`, `NOT_FOUND`, `NO_ROUTE`, `DRAINING`, `QUORUM_FAILED`,
+    `CLUSTER_TOO_SMALL`, `INTERNAL`).
   license:
     name: LicenseRef-Hyperd
     url: https://github.com/hyp3rd/hypercache/blob/main/LICENSE
@@ -51,9 +52,9 @@ tags:
   - name: batch
     description: Bulk operations — Set/Get/Delete many keys per call.
   - name: cluster
-    description: Ring ownership inspection for client-side debugging.
+    description: Cluster topology and ring ownership.
   - name: meta
-    description: Liveness probe, OpenAPI self-description.
+    description: Liveness and readiness probes, OpenAPI self-description.
 
 paths:
   /healthz:
@@ -74,6 +75,39 @@ paths:
               schema:
                 type: string
                 example: ok
+
+  /readyz:
+    get:
+      operationId: getReadyz
+      tags: [ meta ]
+      summary: Readiness probe.
+      description: |
+        Returns `200 ready` when the node should receive traffic.
+        Returns `503 starting` while a node that just started is
+        still pulling the data it shares with its peers,
+        `503 draining` once the node has begun shutting down, and
+        `503 cluster too small` while the node sees fewer cluster
+        members than its minimum (`HYPERCACHE_MIN_CLUSTER_SIZE`) and
+        serves no cache data. Auth-free, like `/healthz`.
+        Orchestrators that wait for readiness before restarting the
+        next node never take down the copies a restarted node has yet
+        to recover.
+      security: []
+      responses:
+        "200":
+          description: The node is ready for traffic.
+          content:
+            text/plain:
+              schema:
+                type: string
+                example: ready
+        "503":
+          description: The node is starting, draining or below its minimum cluster size.
+          content:
+            text/plain:
+              schema:
+                type: string
+                enum: [ starting, draining, cluster too small ]
 
   /v1/openapi.yaml:
     get:
@@ -138,7 +172,8 @@ paths:
                     owners: [ node-1, node-2, node-3 ]
         "400": { $ref: "#/components/responses/BadRequest" }
         "401": { $ref: "#/components/responses/Unauthorized" }
-        "503": { $ref: "#/components/responses/Draining" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "503": { $ref: "#/components/responses/WriteNotCompleted" }
 
     get:
       operationId: getCacheItem
@@ -178,7 +213,9 @@ paths:
                     owners: [ node-1, node-2, node-3 ]
         "400": { $ref: "#/components/responses/BadRequest" }
         "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
         "404": { $ref: "#/components/responses/NotFound" }
+        "503": { $ref: "#/components/responses/NotServing" }
 
     head:
       operationId: headCacheItem
@@ -204,8 +241,14 @@ paths:
           description: Missing key in path.
         "401":
           description: Unauthorized.
+        "403":
+          description: Forbidden.
         "404":
           description: Not found.
+        "503":
+          description: |
+            The node is below its minimum cluster size and serves no
+            cache data. This is not a miss: ask another node.
 
     delete:
       operationId: deleteCacheItem
@@ -225,7 +268,8 @@ paths:
                 $ref: "#/components/schemas/DeleteResponse"
         "400": { $ref: "#/components/responses/BadRequest" }
         "401": { $ref: "#/components/responses/Unauthorized" }
-        "503": { $ref: "#/components/responses/Draining" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "503": { $ref: "#/components/responses/WriteNotCompleted" }
 
   /v1/owners/{key}:
     parameters:
@@ -247,6 +291,31 @@ paths:
                 $ref: "#/components/schemas/OwnersResponse"
         "400": { $ref: "#/components/responses/BadRequest" }
         "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+
+  /v1/cluster/topology:
+    get:
+      operationId: getClusterTopology
+      tags: [ cluster ]
+      summary: Cluster members and ring parameters.
+      description: |
+        Returns every member the answering node knows, with the base
+        URL of each member's client API, and the two parameters of the
+        consistent-hash ring. A client uses it to learn where the
+        other nodes are and, with the ring parameters, to send a
+        request for a key straight to a node that owns it. A node that
+        was decommissioned is not listed, by any node including itself:
+        it is no longer part of the cluster a client talks to.
+      responses:
+        "200":
+          description: The cluster as this node sees it.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TopologyResponse"
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
 
   /v1/cache/keys:
     get:
@@ -254,32 +323,42 @@ paths:
       tags: [ cluster ]
       summary: Cluster-wide key browser.
       description: |
-        Enumerates cache keys across every alive peer, deduplicates
-        replicas, sorts, and returns a paged slice. Intended for
-        operator-debug workflows (refining a search, sampling the
-        cluster) — *not* a primary data-access path.
+        Lists the cache's keys across the cluster, one page per
+        request: the keys that match `q` and sort after the cursor,
+        each once however many nodes own it, in key order. Intended
+        for operators (refining a search, sampling the cluster), not
+        as a data-access path.
 
         The `q` filter follows two modes:
         - **Prefix:** patterns with no glob metacharacters (`*`,
           `?`, `[`) match via `strings.HasPrefix`. Example: `first-`
           matches every key starting with `first-`.
-        - **Glob:** patterns containing any of `*`, `?`, `[` match
-          via Go's `path.Match`. Example: `first-*` matches every
-          key with that prefix; `first-?` matches `first-` plus one
+        - **Glob:** patterns containing any of `*`, `?`, `[` are
+          globs: `*` matches any run of characters, `?` any single
+          one, `[a-z]` a set and `[^a-z]` its complement; a backslash
+          takes the next character literally. A slash in a key is a
+          character like any other, so `user*` matches
+          `user/42/profile`. Example: `first-*` matches every key
+          with that prefix; `first-?` matches `first-` plus one
           character; `[ab]*` matches keys starting with `a` or `b`.
 
-        Caps:
-        - `max` bounds the full deduplicated result set held in
-          memory (default 10000, hard 50000). Hitting it surfaces
-          `truncated: true`.
-        - `limit` bounds the page size (default 100, hard 500).
+        **Paging.** Pass the `next_cursor` of a page, as it was
+        returned, to read the next one; the last page has none. The
+        cursor stands for the last key of the page, not for a
+        position: keys written or deleted between two requests do not
+        make the listing skip or repeat a key that stays.
 
-        Peer fan-out is best-effort: a failed peer is recorded in
-        `partial_nodes` rather than failing the whole call.
+        **Cost.** Every node is asked for its own page after the
+        cursor and the pages are merged, so a request costs each node
+        one scan of its keys and one page on the wire, however many
+        keys match. `limit` bounds the page (default 100, at most
+        500).
 
-        Returns 501 when the underlying backend isn't distributed
-        (single-node DistMemory in test fixtures included — this
-        endpoint requires a cluster).
+        A node that does not answer is named in `partial_nodes` and
+        the request still succeeds; keys only that node holds are
+        missing from the page.
+
+        Returns 501 when the backend is not distributed.
 
         Requires the `cache.read` scope.
       parameters:
@@ -289,28 +368,19 @@ paths:
           schema: { type: string }
           description: |
             Optional pattern. Prefix when no glob metacharacter is
-            present; glob via path.Match otherwise. Empty means no
-            filter.
+            present; a glob otherwise. Empty means no filter.
         - in: query
           name: cursor
           required: false
-          schema: { type: integer, minimum: 0, default: 0 }
+          schema: { type: string }
           description: |
-            Offset into the deduplicated, sorted result set returned
-            by a previous page's `next_cursor`. Past-end cursors
-            return an empty page rather than an error.
+            The `next_cursor` of the previous page, unchanged. Opaque:
+            a value the server did not issue is refused with 400.
         - in: query
           name: limit
           required: false
           schema: { type: integer, minimum: 1, maximum: 500, default: 100 }
           description: Page size. Hard-capped at 500.
-        - in: query
-          name: max
-          required: false
-          schema: { type: integer, minimum: 1, maximum: 50000, default: 10000 }
-          description: |
-            Total deduplicated result-set cap. Hard-capped at 50000.
-            Reaching it surfaces `truncated: true`.
       responses:
         "200":
           description: Page of cluster-wide matching keys.
@@ -320,6 +390,8 @@ paths:
                 $ref: "#/components/schemas/ListKeysResponse"
         "400": { $ref: "#/components/responses/BadRequest" }
         "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "503": { $ref: "#/components/responses/NotServing" }
         "501":
           description: Backend does not support cluster-wide enumeration.
           content:
@@ -352,6 +424,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/IdentityResponse"
         "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
 
   /v1/me/can:
     get:
@@ -389,6 +462,7 @@ paths:
                 $ref: "#/components/schemas/CanResponse"
         "400": { $ref: "#/components/responses/BadRequest" }
         "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
 
   /v1/cache/batch/get:
     post:
@@ -415,6 +489,8 @@ paths:
                 $ref: "#/components/schemas/BatchGetResponse"
         "400": { $ref: "#/components/responses/BadRequest" }
         "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "503": { $ref: "#/components/responses/NotServing" }
 
   /v1/cache/batch/put:
     post:
@@ -442,7 +518,8 @@ paths:
                 $ref: "#/components/schemas/BatchPutResponse"
         "400": { $ref: "#/components/responses/BadRequest" }
         "401": { $ref: "#/components/responses/Unauthorized" }
-        "503": { $ref: "#/components/responses/Draining" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "503": { $ref: "#/components/responses/WriteRefused" }
 
   /v1/cache/batch/delete:
     post:
@@ -467,7 +544,8 @@ paths:
                 $ref: "#/components/schemas/BatchDeleteResponse"
         "400": { $ref: "#/components/responses/BadRequest" }
         "401": { $ref: "#/components/responses/Unauthorized" }
-        "503": { $ref: "#/components/responses/Draining" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "503": { $ref: "#/components/responses/WriteRefused" }
 
 components:
   securitySchemes:
@@ -485,7 +563,19 @@ components:
       name: key
       in: path
       required: true
-      description: Cache key (URL-safe).
+      description: |
+        Cache key, percent-encoded as one path segment. Any key is
+        valid once encoded: `a%2Fb` is the key `a/b`, and the key a
+        batch request names as `a/b` is the same one.
+
+        Three keys cannot be carried by this route and are served by
+        the batch routes only: `keys`, which is the name of the
+        listing route (a write or delete of it is refused with 400),
+        and `.` and `..`, which HTTP resolves as path segments before
+        the route is matched.
+
+        A key is at most 1024 bytes once decoded; a longer one is
+        refused with 400 on every route.
       schema:
         type: string
         minLength: 1
@@ -497,10 +587,11 @@ components:
       required: false
       description: |
         Optional time-to-live as a Go duration string (`30s`, `5m`,
-        `2h30m`). Empty / absent stores without expiration.
+        `2h30m`, `1.5s`). Empty / absent stores without expiration; a
+        negative duration is refused with 400.
       schema:
         type: string
-        pattern: "^[0-9]+(\\\\.[0-9]+)?(ns|us|µs|ms|s|m|h)+$"
+        pattern: '^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$'
 
   responses:
     BadRequest:
@@ -516,7 +607,7 @@ components:
                 code: BAD_REQUEST
 
     Unauthorized:
-      description: Missing or invalid bearer token.
+      description: No credential the node accepts was presented.
       content:
         application/json:
           schema:
@@ -526,6 +617,18 @@ components:
               value:
                 error: unauthorized
                 code: UNAUTHORIZED
+
+    Forbidden:
+      description: The credential is valid but lacks the scope the route requires.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+          examples:
+            forbidden:
+              value:
+                error: forbidden
+                code: FORBIDDEN
 
     NotFound:
       description: Key not found.
@@ -539,10 +642,29 @@ components:
                 error: key not found
                 code: NOT_FOUND
 
-    Draining:
+    NotServing:
       description: |
-        Node is draining (Drain has been called or `/dist/drain`
-        was POSTed). Clients should redirect writes to a peer.
+        The node sees fewer cluster members than its minimum
+        (`HYPERCACHE_MIN_CLUSTER_SIZE`): it is alone or on the small
+        side of a partition, and serves no cache data until that ends.
+        What it holds may have been replaced or deleted on the other
+        side, so this is not a miss. Ask another node.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+          examples:
+            clusterTooSmall:
+              value:
+                error: node sees fewer cluster members than its minimum and is not serving; ask another node
+                code: CLUSTER_TOO_SMALL
+
+    WriteRefused:
+      description: |
+        The node took none of the batch. `DRAINING`: it is shutting
+        down. `CLUSTER_TOO_SMALL`: it sees fewer cluster members than
+        its minimum and serves no cache data. Either way, send the
+        batch to another node.
       content:
         application/json:
           schema:
@@ -552,6 +674,46 @@ components:
               value:
                 error: node is draining; redirect to a peer
                 code: DRAINING
+            clusterTooSmall:
+              value:
+                error: node sees fewer cluster members than its minimum and is not serving; ask another node
+                code: CLUSTER_TOO_SMALL
+
+    WriteNotCompleted:
+      description: |
+        The node did not complete the write or the delete. The `code`
+        says which of three things happened.
+
+        `DRAINING`: the node is shutting down and applied nothing. Send
+        the request to another node.
+
+        `CLUSTER_TOO_SMALL`: the node sees fewer cluster members than
+        its minimum and serves no cache data. It applied nothing. Send
+        the request to another node.
+
+        `QUORUM_FAILED`: fewer owners acknowledged the write than the
+        write consistency level asks for. The node is working; the
+        cluster is short of reachable owners for this key. The write is
+        not undone: it stays on the owners that took it and reaches the
+        others when they return, so a later read may or may not see it.
+        Sending the request again is safe.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+          examples:
+            draining:
+              value:
+                error: node is draining; redirect to a peer
+                code: DRAINING
+            clusterTooSmall:
+              value:
+                error: node sees fewer cluster members than its minimum and is not serving; ask another node
+                code: CLUSTER_TOO_SMALL
+            quorumFailed:
+              value:
+                error: too few owners acknowledged the write for its consistency level; it may still take effect
+                code: QUORUM_FAILED
 
   schemas:
     ErrorResponse:
@@ -563,8 +725,17 @@ components:
           description: Human-readable message.
         code:
           type: string
-          enum: [ BAD_REQUEST, NOT_FOUND, DRAINING, INTERNAL, UNAUTHORIZED ]
-          description: Stable machine-readable code.
+          enum: [ BAD_REQUEST, NOT_FOUND, NO_ROUTE, DRAINING, QUORUM_FAILED, CLUSTER_TOO_SMALL, INTERNAL, UNAUTHORIZED, FORBIDDEN ]
+          description: |
+            Stable machine-readable code. `NOT_FOUND` means the key is
+            not in the cache; `NO_ROUTE` means the path or method is
+            not part of the API. `UNAUTHORIZED` means no accepted
+            credential was presented; `FORBIDDEN` means the credential
+            lacks the scope the route requires. `QUORUM_FAILED` means
+            too few owners acknowledged a write for the write
+            consistency level. `CLUSTER_TOO_SMALL` means the node sees
+            fewer cluster members than its minimum and serves no cache
+            data. `INTERNAL` is left for failures of the node itself.
 
     PutResponse:
       type: object
@@ -610,37 +781,77 @@ components:
           items: { type: string }
         node: { type: string }
 
+    TopologyMember:
+      type: object
+      required: [ id, api_url, state ]
+      properties:
+        id:
+          type: string
+          description: The member's node ID.
+        api_url:
+          type: string
+          description: |
+            Base URL of the member's client API. Empty when the member
+            does not advertise one.
+          example: http://hypercache-1:8080
+        state:
+          type: string
+          enum: [ alive, suspect, dead ]
+          description: |
+            `alive` and `suspect` members are on the hash ring; a
+            `dead` member owns no keys and is listed until the cluster
+            forgets it.
+
+    TopologyResponse:
+      type: object
+      required: [ node_id, replication, virtual_nodes, members ]
+      properties:
+        node_id:
+          type: string
+          description: ID of the node that answered.
+        replication:
+          type: integer
+          description: Number of owners per key.
+        virtual_nodes:
+          type: integer
+          description: Virtual nodes per member on the hash ring.
+        members:
+          type: array
+          items:
+            $ref: "#/components/schemas/TopologyMember"
+
     ListKeysResponse:
       type: object
-      required: [ keys, next_cursor, total_matched, truncated, node ]
+      required: [ keys, next_cursor, total_matched, node ]
       properties:
         keys:
           type: array
-          description: Sorted, deduplicated page of matching keys.
+          description: |
+            One page of matching keys, in key order, each key once.
+            An empty page is an empty array.
           items: { type: string }
         next_cursor:
           type: string
           description: |
             Cursor for the next page, or empty string when this was
-            the final page.
+            the final page. Pass it back unchanged.
         total_matched:
           type: integer
           description: |
-            Total matching keys across the cluster (capped by `max`).
-            Use this together with `limit` to compute total pages.
-        truncated:
-          type: boolean
-          description: |
-            True when the result set was capped at `max`. The
-            operator should refine the pattern.
+            How many keys match in the whole cluster, whatever the
+            page. Each node counts the matching keys it is the
+            primary owner of and the counts are added up, so the
+            number is exact while the nodes agree on ownership and
+            close to it while a membership change settles.
         node:
           type: string
           description: The node that handled the fan-out.
         partial_nodes:
           type: array
           description: |
-            Peer IDs whose key fetch failed during fan-out. Their
-            keys may be missing from `keys`; the operator can retry.
+            IDs of the nodes that did not answer. Keys only they hold
+            are missing from `keys`, and their share from
+            `total_matched`; the operator can retry.
           items: { type: string }
 
     IdentityResponse:
@@ -722,8 +933,10 @@ components:
       properties:
         keys:
           type: array
+          description: A key over 1024 bytes is reported as not found.
           items: { type: string }
           minItems: 0
+          maxItems: 10000
 
     BatchGetResult:
       type: object
@@ -765,7 +978,9 @@ components:
       type: object
       required: [ key, value ]
       properties:
-        key: { type: string }
+        key:
+          type: string
+          description: At most 1024 bytes; a longer key is refused with `BAD_REQUEST`.
         value:
           type: string
           description: |
@@ -785,8 +1000,13 @@ components:
       properties:
         items:
           type: array
+          description: |
+            Items for different keys are applied side by side; a batch
+            that writes one key more than once is applied in order, so
+            the key ends with the value listed last.
           items: { $ref: "#/components/schemas/BatchPutItem" }
           minItems: 0
+          maxItems: 10000
 
     BatchPutResult:
       type: object
@@ -805,7 +1025,7 @@ components:
           description: Per-item error message (only when stored=false).
         code:
           type: string
-          enum: [ BAD_REQUEST, DRAINING, INTERNAL ]
+          enum: [ BAD_REQUEST, DRAINING, QUORUM_FAILED, CLUSTER_TOO_SMALL, INTERNAL ]
 
     BatchPutResponse:
       type: object
@@ -824,6 +1044,7 @@ components:
           type: array
           items: { type: string }
           minItems: 0
+          maxItems: 10000
 
     BatchDeleteResult:
       type: object
@@ -837,7 +1058,7 @@ components:
         error: { type: string }
         code:
           type: string
-          enum: [ BAD_REQUEST, DRAINING, INTERNAL ]
+          enum: [ BAD_REQUEST, DRAINING, QUORUM_FAILED, CLUSTER_TOO_SMALL, INTERNAL ]
 
     BatchDeleteResponse:
       type: object

@@ -30,6 +30,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"unicode"
 
 	fiber "github.com/gofiber/fiber/v3"
 	"github.com/hyp3rd/ewrap"
@@ -183,13 +184,24 @@ type Policy struct {
 	// request. Use for JWT, OIDC introspection, or any other
 	// auth scheme this package doesn't natively support.
 	ServerVerify func(fiber.Ctx) (Identity, error)
-	// AllowAnonymous permits requests with no credentials at
-	// all to pass — they get the empty Identity with no
-	// scopes, and only routes requiring no specific scope
-	// will accept them. Defaults to false. Used by tests and
-	// dev-mode deployments; production should always require
-	// at least one credential class.
+	// AllowAnonymous serves requests that present no credential as
+	// the identity "anonymous". Defaults to false.
+	//
+	// What that identity may do is AnonymousScopes. With no
+	// credential class configured at all — the zero-config
+	// development posture — and AnonymousScopes empty, it may do
+	// everything. Once there are credentials, it may do only what
+	// AnonymousScopes says, and nothing when that is empty: a caller
+	// without a credential is never handed the scopes the credentials
+	// exist to guard.
+	//
+	// A request that presents a credential no class accepts is
+	// refused with 401. It is not served as anonymous.
 	AllowAnonymous bool
+	// AnonymousScopes is what the anonymous identity may do, for
+	// example read on a cache that is public to read and needs a
+	// token to write.
+	AnonymousScopes []Scope
 	// AllowBasicWithoutTLS lets Basic auth verify even when the
 	// connection is plaintext. Defaults to false (fails closed:
 	// Basic over plaintext leaks the password to every network
@@ -197,6 +209,11 @@ type Policy struct {
 	// stacks where TLS termination happens elsewhere or is
 	// intentionally skipped. Production must leave this false.
 	AllowBasicWithoutTLS bool
+
+	// verified remembers Basic passwords that passed bcrypt, so that a
+	// caller is hashed once and not on every request. Copies of the
+	// policy share it. See Prepared.
+	verified *verifiedPasswords
 }
 
 // IdentityKey is the fiber.Ctx.Locals key under which the resolved
@@ -235,7 +252,51 @@ func (p Policy) IsConfigured() bool {
 // runtime-error. Loaders should call this once at startup and exit
 // non-zero on failure, never silently continue.
 func (p Policy) Validate() error {
-	for _, t := range p.Tokens {
+	err := validateTokens(p.Tokens)
+	if err != nil {
+		return err
+	}
+
+	usernames := make(map[string]struct{}, len(p.BasicIdentities))
+
+	for _, b := range p.BasicIdentities {
+		err = validateBasicIdentity(b)
+		if err != nil {
+			return err
+		}
+
+		if _, dup := usernames[b.Username]; dup {
+			return fmt.Errorf("%w: basic username %q is listed twice", sentinel.ErrInsecureAuthConfig, b.Username)
+		}
+
+		usernames[b.Username] = struct{}{}
+	}
+
+	names := make(map[string]struct{}, len(p.CertIdentities))
+
+	for _, c := range p.CertIdentities {
+		if c.SubjectCN == "" {
+			return fmt.Errorf("%w: cert identity has empty subject_cn", sentinel.ErrInsecureAuthConfig)
+		}
+
+		if _, dup := names[c.SubjectCN]; dup {
+			return fmt.Errorf("%w: cert subject_cn %q is listed twice", sentinel.ErrInsecureAuthConfig, c.SubjectCN)
+		}
+
+		names[c.SubjectCN] = struct{}{}
+	}
+
+	return p.validateAnonymous()
+}
+
+// validateTokens enforces the invariants of the bearer tokens. Two
+// tokens under one ID are fine — that is how a token is rotated — but
+// one token under two identities leaves it to the order of the list
+// which of them a caller becomes.
+func validateTokens(tokens []TokenIdentity) error {
+	seen := make(map[string]string, len(tokens))
+
+	for _, t := range tokens {
 		if t.Token == "" {
 			return fmt.Errorf("%w: token identity %q has empty token", sentinel.ErrInsecureAuthConfig, t.ID)
 		}
@@ -243,19 +304,24 @@ func (p Policy) Validate() error {
 		if t.ID == "" {
 			return fmt.Errorf("%w: token identity has empty ID (token redacted)", sentinel.ErrInsecureAuthConfig)
 		}
-	}
 
-	for _, b := range p.BasicIdentities {
-		err := validateBasicIdentity(b)
-		if err != nil {
-			return err
+		// A token travels as `Authorization: Bearer <token>`: one with
+		// a space or a control character cannot be sent as written.
+		if strings.ContainsFunc(t.Token, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }) {
+			return fmt.Errorf(
+				"%w: token of identity %q contains whitespace or a control character (token redacted)",
+				sentinel.ErrInsecureAuthConfig, t.ID,
+			)
 		}
-	}
 
-	for _, c := range p.CertIdentities {
-		if c.SubjectCN == "" {
-			return fmt.Errorf("%w: cert identity has empty subject_cn", sentinel.ErrInsecureAuthConfig)
+		if other, dup := seen[t.Token]; dup {
+			return fmt.Errorf(
+				"%w: identities %q and %q have the same token (token redacted)",
+				sentinel.ErrInsecureAuthConfig, other, t.ID,
+			)
 		}
+
+		seen[t.Token] = t.ID
 	}
 
 	return nil
@@ -269,6 +335,12 @@ func (p Policy) Validate() error {
 func validateBasicIdentity(b BasicIdentity) error {
 	if b.Username == "" {
 		return fmt.Errorf("%w: basic identity has empty username (id redacted)", sentinel.ErrInsecureAuthConfig)
+	}
+
+	// The username travels as `username:password`; one with a colon
+	// cannot be told from its password.
+	if strings.ContainsRune(b.Username, ':') {
+		return fmt.Errorf("%w: basic username %q contains a colon", sentinel.ErrInsecureAuthConfig, b.Username)
 	}
 
 	if b.ID == "" {
@@ -319,8 +391,10 @@ func validateBasicIdentity(b BasicIdentity) error {
 // the call. This shape is currently unused but reserved for routes
 // that want any-authenticated-caller semantics.
 func (p Policy) Middleware(required Scope) fiber.Handler {
+	prepared := p.Prepared()
+
 	return func(c fiber.Ctx) error {
-		err := p.Verify(c, required)
+		err := prepared.Verify(c, required)
 		if err != nil {
 			return err
 		}
@@ -352,6 +426,12 @@ func (p Policy) Middleware(required Scope) fiber.Handler {
 func (p Policy) Verify(c fiber.Ctx, required Scope) error {
 	identity, ok := p.resolve(c)
 	if !ok {
+		// HTTP requires a 401 to say how to authenticate. Only the
+		// schemes this policy accepts are named.
+		for _, challenge := range p.challenges() {
+			c.Response().Header.Add(fiber.HeaderWWWAuthenticate, challenge)
+		}
+
 		return fiber.NewError(fiber.StatusUnauthorized)
 	}
 
@@ -360,6 +440,36 @@ func (p Policy) Verify(c fiber.Ctx, required Scope) error {
 	}
 
 	c.Locals(IdentityKey, identity)
+
+	return nil
+}
+
+// validateAnonymous enforces that what anonymous callers may do is
+// stated whenever there is something to protect.
+func (p Policy) validateAnonymous() error {
+	for _, scope := range p.AnonymousScopes {
+		switch scope {
+		case ScopeRead, ScopeWrite, ScopeAdmin:
+		default:
+			return fmt.Errorf("%w: anonymous_scopes names an unknown scope %q", sentinel.ErrInsecureAuthConfig, scope)
+		}
+	}
+
+	if !p.AllowAnonymous {
+		if len(p.AnonymousScopes) > 0 {
+			return fmt.Errorf("%w: anonymous_scopes is set but allow_anonymous is not", sentinel.ErrInsecureAuthConfig)
+		}
+
+		return nil
+	}
+
+	if p.IsConfigured() && len(p.AnonymousScopes) == 0 {
+		return fmt.Errorf(
+			"%w: allow_anonymous is set next to credentials without anonymous_scopes: "+
+				"say what a caller without a credential may do (for example [read]), or remove allow_anonymous",
+			sentinel.ErrInsecureAuthConfig,
+		)
+	}
 
 	return nil
 }
@@ -390,19 +500,57 @@ func (p Policy) resolve(c fiber.Ctx) (Identity, bool) {
 		}
 	}
 
-	if p.AllowAnonymous {
-		// Anonymous identities receive every scope. AllowAnonymous
-		// is the explicit operator opt-in to permissive mode (used
-		// by the binary's zero-config dev posture); refusing scoped
-		// routes here would 403 every legacy `docker run hypercache`
-		// without a paired auth config.
-		return Identity{
-			ID:     "anonymous",
-			Scopes: []Scope{ScopeRead, ScopeWrite, ScopeAdmin},
-		}, true
+	// A caller that presented a credential and was not recognized is
+	// refused. Serving it as anonymous would turn a wrong token into a
+	// quiet downgrade instead of an error the caller can act on.
+	if p.AllowAnonymous && c.Get(fiber.HeaderAuthorization) == "" {
+		return p.anonymous(), true
 	}
 
 	return Identity{}, false
+}
+
+// anonymous is the identity of a caller that presented no credential.
+//
+// Its scopes are AnonymousScopes. When those are not stated it holds
+// every scope if the policy has no credentials at all — the zero-config
+// development posture, where refusing scoped routes would 403 every
+// `docker run` without an auth config — and none otherwise.
+func (p Policy) anonymous() Identity {
+	switch {
+	case len(p.AnonymousScopes) > 0:
+		return Identity{ID: anonymousID, Scopes: slices.Clone(p.AnonymousScopes)}
+	case p.IsConfigured():
+		return Identity{ID: anonymousID}
+	default:
+		return Identity{ID: anonymousID, Scopes: []Scope{ScopeRead, ScopeWrite, ScopeAdmin}}
+	}
+}
+
+// anonymousID is Identity.ID of a caller that presented no credential.
+const anonymousID = "anonymous"
+
+// Challenges a 401 carries, one per scheme.
+const (
+	challengeBearer = "Bearer"
+	challengeBasic  = `Basic realm="hypercache", charset="UTF-8"`
+)
+
+// challenges lists the authentication schemes this policy accepts in the
+// Authorization header. Client certificates have no challenge: they are
+// asked for by the TLS handshake.
+func (p Policy) challenges() []string {
+	var out []string
+
+	if len(p.Tokens) > 0 || p.ServerVerify != nil {
+		out = append(out, challengeBearer)
+	}
+
+	if len(p.BasicIdentities) > 0 {
+		out = append(out, challengeBasic)
+	}
+
+	return out
 }
 
 // resolveBearer matches the Authorization header against every
@@ -495,8 +643,7 @@ func (p Policy) resolveBasic(c fiber.Ctx) (Identity, bool) {
 			continue
 		}
 
-		err := bcrypt.CompareHashAndPassword(b.PasswordBcrypt, []byte(creds.Password))
-		if err != nil {
+		if !p.passwordMatches(b, creds.Password) {
 			return Identity{}, false
 		}
 
@@ -504,6 +651,26 @@ func (p Policy) resolveBasic(c fiber.Ctx) (Identity, bool) {
 	}
 
 	return Identity{}, false
+}
+
+// passwordMatches reports whether password is the one stored for b.
+// A password that passed bcrypt before is recognized without it.
+func (p Policy) passwordMatches(b BasicIdentity, password string) bool {
+	if p.verified == nil {
+		return bcrypt.CompareHashAndPassword(b.PasswordBcrypt, []byte(password)) == nil
+	}
+
+	if p.verified.recognizes(b.Username, password) {
+		return true
+	}
+
+	if !p.verified.compare(b.PasswordBcrypt, password) {
+		return false
+	}
+
+	p.verified.remember(b.Username, password)
+
+	return true
 }
 
 // basicCreds is the result of parseBasicHeader. Kept as a struct

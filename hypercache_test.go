@@ -56,7 +56,7 @@ func TestHyperCache_WithExpirationInterval(t *testing.T) {
 	// Test with default expiration interval
 	cache, err := NewInMemoryWithDefaults(context.TODO(), 10)
 	require.NoError(t, err)
-	require.Equal(t, 30*time.Minute, cache.expirationInterval)
+	require.Equal(t, 30*time.Minute, cache.ExpirationInterval())
 
 	config := &Config[backend.InMemory]{
 		BackendType: constants.InMemoryBackend,
@@ -72,7 +72,7 @@ func TestHyperCache_WithExpirationInterval(t *testing.T) {
 
 	cache, err = New(context.TODO(), hcm, config)
 	require.NoError(t, err)
-	require.Equal(t, 1*time.Hour, cache.expirationInterval)
+	require.Equal(t, 1*time.Hour, cache.ExpirationInterval())
 }
 
 func TestHyperCache_WithEvictionInterval(t *testing.T) {
@@ -81,7 +81,7 @@ func TestHyperCache_WithEvictionInterval(t *testing.T) {
 	// Test with default eviction interval
 	cache, err := NewInMemoryWithDefaults(context.TODO(), 10)
 	require.NoError(t, err)
-	require.Equal(t, 10*time.Minute, cache.evictionInterval)
+	require.Equal(t, 10*time.Minute, cache.EvictionInterval())
 
 	// Test with custom eviction interval
 	config := &Config[backend.InMemory]{
@@ -97,16 +97,17 @@ func TestHyperCache_WithEvictionInterval(t *testing.T) {
 	// Test with custom eviction interval
 	cache, err = New(context.TODO(), hcm, config)
 	require.NoError(t, err)
-	require.Equal(t, 1*time.Hour, cache.evictionInterval)
+	require.Equal(t, 1*time.Hour, cache.EvictionInterval())
 }
 
 func TestHyperCache_WithMaxEvictionCount(t *testing.T) {
 	t.Parallel()
 
-	// Test with default max eviction count
+	// By default a background pass removes as many items as it takes to
+	// get back within the capacity: there is no maximum.
 	cache, err := NewInMemoryWithDefaults(context.TODO(), 10)
 	require.NoError(t, err)
-	require.Equal(t, uint(10), cache.maxEvictionCount)
+	require.Zero(t, cache.MaxEvictionCount())
 
 	// Test with custom max eviction count
 	config := &Config[backend.InMemory]{
@@ -123,5 +124,5 @@ func TestHyperCache_WithMaxEvictionCount(t *testing.T) {
 
 	cache, err = New(context.TODO(), hcm, config)
 	require.NoError(t, err)
-	require.Equal(t, uint(5), cache.maxEvictionCount)
+	require.Equal(t, uint64(5), cache.MaxEvictionCount())
 }

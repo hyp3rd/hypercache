@@ -15,7 +15,9 @@ type algoFactory func(capacity int) (IAlgorithm, error)
 //
 // Algorithm-specific policy assertions (LRU recency order, LFU frequency
 // order, ARC ghost behavior, etc.) belong in each algorithm's own _test
-// file alongside this contract test.
+// file alongside this contract test. ARC keeps its own tests in
+// arc_test.go: which of two keys it evicts depends on its adaptive
+// target, not on the single read the contract relies on.
 func runEvictionContract(t *testing.T, name string, newAlgo algoFactory) {
 	t.Helper()
 
@@ -135,20 +137,36 @@ func assertDeleteRemovesItem(t *testing.T, newAlgo algoFactory) {
 	}
 }
 
-// The contract is run against algorithms whose recency/frequency-based policy
-// makes "Get(a) then Set(c) evicts b" deterministic — LRU and CAWOLFU. Clock
-// (clock-hand scan) and ARC (T1/T2/B1/B2 lists) have non-equivalent eviction
-// semantics; they keep their own dedicated tests below in clock_test.go,
-// arc_test.go, and lfu_test.go.
-
 // TestLRUContract runs the IAlgorithm contract against the LRU implementation.
 func TestLRUContract(t *testing.T) {
 	t.Parallel()
-	runEvictionContract(t, "lru", func(c int) (IAlgorithm, error) { return NewLRUAlgorithm(c) })
+	runEvictionContract(t, AlgorithmLRU, func(c int) (IAlgorithm, error) { return NewLRUAlgorithm(c) })
 }
 
 // TestCAWOLFUContract runs the IAlgorithm contract against the CAWOLFU implementation.
 func TestCAWOLFUContract(t *testing.T) {
 	t.Parallel()
-	runEvictionContract(t, "cawolfu", func(c int) (IAlgorithm, error) { return NewCAWOLFU(c) })
+	runEvictionContract(t, AlgorithmCAWOLFU, func(c int) (IAlgorithm, error) { return NewCAWOLFU(c) })
+}
+
+// TestLFUContract runs the IAlgorithm contract against the LFU implementation.
+func TestLFUContract(t *testing.T) {
+	t.Parallel()
+	runEvictionContract(t, AlgorithmLFU, func(c int) (IAlgorithm, error) { return NewLFUAlgorithm(c) })
+}
+
+// TestClockContract runs the IAlgorithm contract against the Clock implementation.
+func TestClockContract(t *testing.T) {
+	t.Parallel()
+	runEvictionContract(t, AlgorithmClock, func(c int) (IAlgorithm, error) { return NewClockAlgorithm(c) })
+}
+
+// TestShardedContract runs the IAlgorithm contract against the sharded
+// wrapper, once per algorithm it can be built on.
+func TestShardedContract(t *testing.T) {
+	t.Parallel()
+
+	for _, algorithm := range []string{AlgorithmLRU, AlgorithmLFU, AlgorithmClock, AlgorithmCAWOLFU} {
+		runEvictionContract(t, "sharded-"+algorithm, func(c int) (IAlgorithm, error) { return NewSharded(algorithm, c, 4) })
+	}
 }

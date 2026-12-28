@@ -1,14 +1,14 @@
-// Package client provides a high-level Go client for hypercache-server
-// clusters. It wraps the REST API with a typed surface, handles
-// authentication (bearer, Basic, OIDC client-credentials), tolerates
-// node failures via multi-endpoint failover, and optionally tracks
-// cluster membership so new nodes become reachable without redeploying
-// consumers.
+// Package client provides a Go client for hypercache-server clusters.
+// It wraps the REST API with a typed surface, authenticates (bearer,
+// Basic, OIDC client-credentials, or a caller-supplied HTTP client for
+// mutual TLS), rides out node failures by trying other endpoints, and
+// can follow the cluster's membership so that each request for a key
+// goes straight to a node that owns it.
 //
 // # Quickstart
 //
 // Construct a client with one or more seed endpoints and an auth
-// option, then dispatch commands:
+// option, then send commands:
 //
 //	c, err := client.New(
 //	    []string{"https://cache-0.example.com:8080", "https://cache-1.example.com:8080"},
@@ -25,58 +25,77 @@
 //
 // # Authentication
 //
-// Four auth modes coexist on the server. The SDK exposes three of
-// them as Option helpers (mTLS users supply a pre-configured
-// *http.Client via WithHTTPClient):
+//   - WithBearerAuth(token): a static token, e.g. from the tokens:
+//     block of HYPERCACHE_AUTH_CONFIG.
+//   - WithBasicAuth(user, password): HTTP Basic against the server's
+//     users: block.
+//   - WithOIDCClientCredentials(cfg): the OAuth2 client-credentials
+//     flow. The token is renewed ahead of its expiry in the background;
+//     a request waits for a token only when there is none it may send,
+//     and then no longer than its own context allows.
+//   - WithHTTPClient(c): your own *http.Client, for mutual TLS, a
+//     private CA or a custom transport.
 //
-//   - WithBearerAuth(token) — static token, e.g. from
-//     HYPERCACHE_AUTH_CONFIG's tokens: block.
-//   - WithBasicAuth(user, password) — HTTP Basic auth against the
-//     server's users: block.
-//   - WithOIDCClientCredentials(cfg) — full OAuth2 client-credentials
-//     flow with auto-refresh.
-//   - WithHTTPClient(c) — supply your own *http.Client (mTLS,
-//     custom transport, etc.).
+// Options do not depend on their order: an auth option applies on top
+// of the HTTP client you supply, so a client certificate combines with
+// a bearer token. Of several auth options the last one is in effect.
+// Credentials are attached only to requests for the cache; the token
+// endpoint of an identity provider never sees them, and the client
+// follows no redirect (ErrRedirect), so they are not carried to
+// wherever an endpoint points.
 //
-// Applying multiple auth options keeps the LAST one; the underlying
-// transport is replaced wholesale on each.
+// # Endpoints, failover and routing
 //
-// # Failover and topology
+// The seeds given to New are where the client starts and what it falls
+// back to for as long as it lives. WithTopologyRefresh makes it ask the
+// cluster for its members (GET /v1/cluster/topology) at once and then
+// on every interval. From then on it prefers the members reported
+// alive, then the suspect ones, then the seeds, and it sends a request
+// for a single key to the key's owners first, primary first, using the
+// same hash ring as the nodes. A refresh asks several endpoints and
+// keeps the widest answer, so one node that has lost sight of its peers
+// cannot become the client's whole view. Servers that do not serve the
+// route are fine: the client keeps working with its seeds.
 //
-// The client takes a slice of seed endpoints at construction. Each
-// command picks an endpoint at random; on transport error, 5xx, or
-// 503 draining it walks to the next. On 4xx (auth, scope,
-// not-found, bad-request) it returns immediately — those answers
-// are deterministic.
+// A call tries the endpoints in that order until one settles it:
 //
-// WithTopologyRefresh enables a background loop that pulls
-// /cluster/members on the configured interval and replaces the
-// working endpoint list with the cluster's live view. New nodes
-// become reachable without a client redeploy; the original seeds
-// remain as a fallback if the working view ever empties (e.g.
-// during a partition).
+//   - A success, or an answer every endpoint would repeat (400, 401,
+//     403, a miss), ends the call there.
+//   - An endpoint that is unreachable, draining, redirecting or not
+//     serving the API is passed over and then left alone for a while,
+//     so that a dead node does not cost every call an attempt. The pause
+//     starts at half a second and doubles up to thirty; when it is over,
+//     one request probes the endpoint, with a bounded share of its time.
+//   - When the caller's context ends, the call ends with the context's
+//     error. It does not go on to the remaining endpoints.
+//
+// Every command of this package is safe to deliver twice, which is what
+// allows a request that may have reached one endpoint to be sent to
+// another.
 //
 // # Errors
 //
-// Every command method returns an error that satisfies errors.Is
-// against the package's sentinel set:
+// Match errors with errors.Is against the sentinels:
 //
-//   - client.ErrNotFound (key missing or /v1/me on a misrouted request)
-//   - client.ErrUnauthorized (auth rejected)
-//   - client.ErrForbidden (auth resolved but missing scope)
-//   - client.ErrDraining (every endpoint reported 503)
-//   - client.ErrBadRequest (malformed request shape)
-//   - client.ErrInternal (cluster-side 5xx)
-//   - client.ErrAllEndpointsFailed (failover exhausted)
+//   - ErrNotFound: the key is not in the cache. Only the server's own
+//     NOT_FOUND answer counts; a 404 from a wrong port or path does not.
+//   - ErrUnauthorized, ErrForbidden: credentials rejected, or lacking
+//     the scope.
+//   - ErrBadRequest: the request was refused for its shape, by the
+//     server or before it was sent.
+//   - ErrInternal: a server-side failure.
+//   - ErrDraining: a node refused because it is shutting down.
+//   - ErrRedirect: an endpoint answered with a redirect.
+//   - ErrAllEndpointsFailed: no endpoint served the call. The same
+//     error still matches what each endpoint answered.
+//   - ErrTokenAcquisition: no access token could be obtained.
+//   - ErrTopologyUnsupported: the cluster does not serve its topology.
+//   - ErrClosed: the client was closed.
 //
-// Use errors.As against *client.StatusError to extract the
-// canonical Code string and Details. Sentinels are the recommended
-// path for control flow; StatusError is for surfacing details to
-// callers or logs.
+// Use errors.As with *StatusError for the server's code and message.
 //
 // # See also
 //
-// Package backend hosts the cache nodes the client talks to. The
-// wire protocol is the OpenAPI spec at /v1/openapi.yaml on every
-// node; the client implements it but is not the contract.
+// The wire protocol is the OpenAPI document every node serves at
+// /v1/openapi.yaml.
 package client

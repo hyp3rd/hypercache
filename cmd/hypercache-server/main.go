@@ -10,7 +10,7 @@
 //   - Dist HTTP on HYPERCACHE_DIST_ADDR (default :7946) — peer-to-peer
 //     replication, anti-entropy, and heartbeat.
 //
-// Wires graceful shutdown on SIGTERM/SIGINT: drain (so /health flips
+// Wires graceful shutdown on SIGTERM/SIGINT: drain (so /readyz flips
 // to 503 and writes return ErrDraining), then Stop. Configurable via
 // environment variables in the 12-factor style for k8s / docker
 // compatibility.
@@ -31,15 +31,19 @@ import (
 	"os/signal"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
 	"github.com/goccy/go-json"
 	fiber "github.com/gofiber/fiber/v3"
+	recoverer "github.com/gofiber/fiber/v3/middleware/recover"
 	"github.com/hyp3rd/ewrap"
 
 	"github.com/hyp3rd/hypercache"
 	"github.com/hyp3rd/hypercache/internal/constants"
+	"github.com/hyp3rd/hypercache/internal/freshconn"
 	"github.com/hyp3rd/hypercache/internal/sentinel"
 	"github.com/hyp3rd/hypercache/pkg/backend"
 	cache "github.com/hyp3rd/hypercache/pkg/cache/v2"
@@ -68,7 +72,12 @@ const (
 	// node invisible to the rest of the cluster forever. Default 1s
 	// matches the heartbeat cadence — gossip+heartbeat together
 	// disseminate membership changes within a couple of ticks.
-	defaultGossip         = 1 * time.Second
+	defaultGossip = 1 * time.Second
+	// Anti-entropy cadence: how often a node reconciles the keys it
+	// shares with each peer. It is what repairs a replica that missed a
+	// write for longer than hints are kept, and what merges the two
+	// sides of a healed partition.
+	defaultSync           = 30 * time.Second
 	clientAPIReadTimeout  = 5 * time.Second
 	clientAPIWriteTimeout = 5 * time.Second
 	clientAPIIdleTimeout  = 60 * time.Second
@@ -79,24 +88,60 @@ const (
 // reasonable single-node demo posture; production deployments override
 // every field via environment variables.
 type envConfig struct {
-	NodeID       string
-	APIAddr      string
-	MgmtAddr     string
-	DistAddr     string
-	Seeds        []string
-	Replication  int
-	Capacity     int
-	AuthPolicy   httpauth.Policy
-	APITLSCert   string
-	APITLSKey    string
-	APITLSCA     string
-	LogLevel     slog.Level
-	HintTTL      time.Duration
-	HintReplay   time.Duration
-	Heartbeat    time.Duration
-	IndirectK    int
-	RebalanceInt time.Duration
-	GossipInt    time.Duration
+	NodeID      string
+	APIAddr     string
+	MgmtAddr    string
+	DistAddr    string
+	Seeds       []string
+	Replication int
+	// MinClusterSize is the number of members below which the node stops
+	// serving cache data (backend.WithDistMinClusterSize). Zero is off.
+	MinClusterSize int
+	Capacity       int
+	AuthPolicy     httpauth.Policy
+	APITLSCert     string
+	APITLSKey      string
+	APITLSCA       string
+	// APITLSClientAuth is what the client API's TLS layer does with
+	// client certificates once APITLSCA is set: require one from every
+	// caller (the default), or verify one when it is presented and let
+	// the other callers through to authenticate with a token.
+	APITLSClientAuth tls.ClientAuthType
+	LogLevel         slog.Level
+	HintTTL          time.Duration
+	HintReplay       time.Duration
+	Heartbeat        time.Duration
+	IndirectK        int
+	RebalanceInt     time.Duration
+	GossipInt        time.Duration
+	SyncInt          time.Duration
+
+	// DistAdvertise is the address peers use to reach this node, when it
+	// differs from DistAddr. APIAdvertise is the base URL clients use to
+	// reach its API, announced to the cluster so any node can tell a
+	// client where the others are.
+	DistAdvertise string
+	APIAdvertise  string
+
+	// Peer-port security. DistToken is the bearer every node presents to
+	// its peers; the three TLS fields mirror the client API's. With
+	// DistAllowInsecure the node starts with an open peer port even
+	// though client auth is configured.
+	DistToken         string
+	DistTLSCert       string
+	DistTLSKey        string
+	DistTLSCA         string
+	DistAllowInsecure bool
+
+	// ReadConsistency and WriteConsistency are how many owners must
+	// answer a read and acknowledge a write.
+	ReadConsistency  backend.ConsistencyLevel
+	WriteConsistency backend.ConsistencyLevel
+
+	// ShutdownGrace is how long the node keeps serving after it starts
+	// draining, so load balancers watching /readyz stop sending traffic
+	// before the listener closes.
+	ShutdownGrace time.Duration
 
 	// Phase C OIDC. When OIDCIssuer is non-empty the binary
 	// constructs a ServerVerify closure (see oidc.go) and
@@ -110,22 +155,18 @@ type envConfig struct {
 	OIDCScopeClaim    string // "scope" (space-separated string) or a custom array claim; default "scope"
 }
 
-// loadConfig pulls every knob from the environment and applies sane
-// defaults. The error return covers auth-policy load failures —
-// either the operator set HYPERCACHE_AUTH_CONFIG to a missing/
-// malformed file or set both HYPERCACHE_AUTH_CONFIG and
-// HYPERCACHE_AUTH_TOKEN. The binary exits non-zero rather than
-// silently fall through to open mode (fail-closed by design;
-// documented in CHANGELOG as a behavioral change vs pre-v2 where
-// any token/config error mapped to permissive open mode).
-//
-// Other knobs use silent fallbacks to defaults — they are tunables,
-// not security boundaries.
+// loadConfig reads every setting from the environment and applies the
+// defaults. A setting that is present but cannot be used - a missing or
+// malformed auth policy file, a number or duration that does not parse,
+// a negative value, an address that is not host:port - is an error: the
+// binary exits rather than run on a value the operator did not choose.
 func loadConfig() (envConfig, error) {
 	policy, err := httpauth.LoadFromEnv()
 	if err != nil {
 		return envConfig{}, fmt.Errorf("load auth policy: %w", err)
 	}
+
+	var env envReader
 
 	cfg := envConfig{
 		NodeID:            envOr("HYPERCACHE_NODE_ID", hostnameOrDefault()),
@@ -133,23 +174,38 @@ func loadConfig() (envConfig, error) {
 		MgmtAddr:          envOr("HYPERCACHE_MGMT_ADDR", ":8081"),
 		DistAddr:          envOr("HYPERCACHE_DIST_ADDR", ":7946"),
 		Seeds:             splitCSV(os.Getenv("HYPERCACHE_SEEDS")),
-		Replication:       envInt("HYPERCACHE_REPLICATION", defaultReplication),
-		Capacity:          envInt("HYPERCACHE_CAPACITY", defaultCapacity),
+		Replication:       env.count("HYPERCACHE_REPLICATION", defaultReplication),
+		MinClusterSize:    env.count("HYPERCACHE_MIN_CLUSTER_SIZE", 0),
+		Capacity:          env.count("HYPERCACHE_CAPACITY", defaultCapacity),
 		AuthPolicy:        policy,
 		APITLSCert:        os.Getenv("HYPERCACHE_API_TLS_CERT"),
 		APITLSKey:         os.Getenv("HYPERCACHE_API_TLS_KEY"),
 		APITLSCA:          os.Getenv("HYPERCACHE_API_TLS_CLIENT_CA"),
 		LogLevel:          parseLogLevel(envOr("HYPERCACHE_LOG_LEVEL", "info")),
-		HintTTL:           envDuration("HYPERCACHE_HINT_TTL", defaultHintTTL),
-		HintReplay:        envDuration("HYPERCACHE_HINT_REPLAY", defaultHintReplay),
-		Heartbeat:         envDuration("HYPERCACHE_HEARTBEAT", defaultHeartbeat),
-		IndirectK:         envInt("HYPERCACHE_INDIRECT_PROBE_K", defaultIndirectK),
-		RebalanceInt:      envDuration("HYPERCACHE_REBALANCE_INTERVAL", defaultRebalance),
-		GossipInt:         envDuration("HYPERCACHE_GOSSIP_INTERVAL", defaultGossip),
+		HintTTL:           env.duration("HYPERCACHE_HINT_TTL", defaultHintTTL),
+		HintReplay:        env.duration("HYPERCACHE_HINT_REPLAY", defaultHintReplay),
+		Heartbeat:         env.duration("HYPERCACHE_HEARTBEAT", defaultHeartbeat),
+		IndirectK:         env.count("HYPERCACHE_INDIRECT_PROBE_K", defaultIndirectK),
+		RebalanceInt:      env.duration("HYPERCACHE_REBALANCE_INTERVAL", defaultRebalance),
+		GossipInt:         env.duration("HYPERCACHE_GOSSIP_INTERVAL", defaultGossip),
+		SyncInt:           env.duration("HYPERCACHE_SYNC_INTERVAL", defaultSync),
+		DistAdvertise:     os.Getenv("HYPERCACHE_DIST_ADVERTISE"),
+		APIAdvertise:      os.Getenv("HYPERCACHE_API_ADVERTISE"),
+		DistToken:         envOr("HYPERCACHE_DIST_TOKEN", os.Getenv(httpauth.EnvAuthToken)),
+		DistTLSCert:       os.Getenv("HYPERCACHE_DIST_TLS_CERT"),
+		DistTLSKey:        os.Getenv("HYPERCACHE_DIST_TLS_KEY"),
+		DistTLSCA:         os.Getenv("HYPERCACHE_DIST_TLS_CA"),
+		DistAllowInsecure: envBool("HYPERCACHE_DIST_ALLOW_INSECURE"),
+		ShutdownGrace:     env.duration("HYPERCACHE_SHUTDOWN_GRACE", 0),
 		OIDCIssuer:        os.Getenv("HYPERCACHE_OIDC_ISSUER"),
 		OIDCAudience:      os.Getenv("HYPERCACHE_OIDC_AUDIENCE"),
 		OIDCIdentityClaim: envOr("HYPERCACHE_OIDC_IDENTITY_CLAIM", "sub"),
 		OIDCScopeClaim:    envOr("HYPERCACHE_OIDC_SCOPE_CLAIM", "scope"),
+	}
+
+	err = env.err()
+	if err != nil {
+		return envConfig{}, err
 	}
 
 	// Phase C: partial OIDC config is fail-fast. Either configure
@@ -161,7 +217,116 @@ func loadConfig() (envConfig, error) {
 		return envConfig{}, err
 	}
 
+	err = validateListenAddresses(cfg)
+	if err != nil {
+		return envConfig{}, err
+	}
+
+	err = loadEnumSettings(&cfg)
+	if err != nil {
+		return envConfig{}, err
+	}
+
+	resolveAdvertisedAddresses(&cfg)
+
 	return cfg, nil
+}
+
+// loadEnumSettings reads the settings that take one of a few words. A
+// word that is not one of them stops the node: read as a default, a typo
+// would silently weaken consistency or change who may connect.
+func loadEnumSettings(cfg *envConfig) error {
+	var err error
+
+	cfg.ReadConsistency, err = envConsistency("HYPERCACHE_READ_CONSISTENCY", backend.ConsistencyOne)
+	if err != nil {
+		return err
+	}
+
+	cfg.WriteConsistency, err = envConsistency("HYPERCACHE_WRITE_CONSISTENCY", backend.ConsistencyQuorum)
+	if err != nil {
+		return err
+	}
+
+	cfg.APITLSClientAuth, err = envClientAuth("HYPERCACHE_API_TLS_CLIENT_AUTH")
+
+	return err
+}
+
+// errBadListenAddress reports a listen address that is not host:port.
+var errBadListenAddress = ewrap.New("listen address must be host:port (the host may be empty)")
+
+// validateListenAddresses rejects listen addresses the node could not
+// bind. A typo here used to leave the node running without the listener
+// in question.
+func validateListenAddresses(cfg envConfig) error {
+	addrs := []struct{ name, value string }{
+		{"HYPERCACHE_API_ADDR", cfg.APIAddr},
+		{"HYPERCACHE_MGMT_ADDR", cfg.MgmtAddr},
+		{"HYPERCACHE_DIST_ADDR", cfg.DistAddr},
+	}
+
+	for _, addr := range addrs {
+		_, port, err := net.SplitHostPort(addr.value)
+		if err != nil || port == "" {
+			return fmt.Errorf("%s=%q: %w", addr.name, addr.value, errBadListenAddress)
+		}
+	}
+
+	return nil
+}
+
+// resolveAdvertisedAddresses fills in the addresses this node announces
+// when the operator did not set them.
+//
+// The peer address defaults to the listen address. A listen address
+// without a host (":7946") cannot be dialed by anyone else, so the
+// hostname is announced in its place. The client API URL defaults to
+// that same host on the API port: in a container network or a
+// StatefulSet the name that reaches the peer port reaches the API too.
+func resolveAdvertisedAddresses(cfg *envConfig) {
+	if cfg.DistAdvertise == "" {
+		host, port, err := net.SplitHostPort(cfg.DistAddr)
+		if err == nil && unspecifiedHost(host) {
+			cfg.DistAdvertise = net.JoinHostPort(hostnameOrDefault(), port)
+		}
+	}
+
+	if cfg.APIAdvertise != "" {
+		cfg.APIAdvertise = strings.TrimRight(cfg.APIAdvertise, "/")
+
+		return
+	}
+
+	peerAddr := cfg.DistAdvertise
+	if peerAddr == "" {
+		peerAddr = cfg.DistAddr
+	}
+
+	host, _, hostErr := net.SplitHostPort(peerAddr)
+	_, apiPort, portErr := net.SplitHostPort(cfg.APIAddr)
+
+	if hostErr != nil || portErr != nil || host == "" {
+		return // nothing sensible to announce; clients fall back to their seeds
+	}
+
+	scheme := "http"
+	if cfg.APITLSCert != "" {
+		scheme = "https"
+	}
+
+	cfg.APIAdvertise = scheme + "://" + net.JoinHostPort(host, apiPort)
+}
+
+// unspecifiedHost reports whether host is empty or a wildcard address.
+func unspecifiedHost(host string) bool {
+	if host == "" {
+		return true
+	}
+
+	ip := net.ParseIP(host)
+
+	return ip != nil && ip.IsUnspecified()
 }
 
 // errOIDCMissingAudience / errOIDCMissingIssuer are the sentinel
@@ -232,35 +397,103 @@ func envOr(key, fallback string) string {
 	return fallback
 }
 
-// envInt parses an int from env, falling back when unset / invalid.
-func envInt(key string, fallback int) int {
-	v := os.Getenv(key)
-	if v == "" {
+// errBadSetting reports an environment setting that is present and
+// cannot be used.
+var errBadSetting = ewrap.New("invalid setting")
+
+// envReader parses typed settings from the environment and remembers
+// every one that could not be used, so that a startup with several
+// mistakes reports all of them at once.
+type envReader struct {
+	problems []error
+}
+
+// count parses a non-negative integer, returning fallback when the
+// variable is unset.
+func (r *envReader) count(key string, fallback int) int {
+	raw := os.Getenv(key)
+	if raw == "" {
 		return fallback
 	}
 
-	n, err := strconv.Atoi(v)
-	if err != nil {
+	n, err := strconv.Atoi(strings.TrimSpace(raw))
+	if err != nil || n < 0 {
+		r.problems = append(r.problems, fmt.Errorf("%w: %s=%q is not a non-negative integer", errBadSetting, key, raw))
+
 		return fallback
 	}
 
 	return n
 }
 
-// envDuration parses a Go time.Duration from env, falling back when
-// unset / invalid.
-func envDuration(key string, fallback time.Duration) time.Duration {
-	v := os.Getenv(key)
-	if v == "" {
+// duration parses a non-negative Go duration ("250ms", "30s"), returning
+// fallback when the variable is unset.
+func (r *envReader) duration(key string, fallback time.Duration) time.Duration {
+	raw := os.Getenv(key)
+	if raw == "" {
 		return fallback
 	}
 
-	d, err := time.ParseDuration(v)
-	if err != nil {
+	d, err := time.ParseDuration(strings.TrimSpace(raw))
+	if err != nil || d < 0 {
+		r.problems = append(r.problems, fmt.Errorf("%w: %s=%q is not a non-negative duration such as 500ms or 30s", errBadSetting, key, raw))
+
 		return fallback
 	}
 
 	return d
+}
+
+// err returns every problem met so far as one error, or nil.
+func (r *envReader) err() error { return errors.Join(r.problems...) }
+
+// errBadConsistency reports a consistency level that is not one of the
+// three the cluster knows.
+var errBadConsistency = ewrap.New("consistency level must be one, quorum or all")
+
+// envConsistency parses a consistency level from env. Unset keeps the
+// fallback; anything else than the three levels is refused, because a
+// typo silently read as a weaker level would go unnoticed.
+func envConsistency(key string, fallback backend.ConsistencyLevel) (backend.ConsistencyLevel, error) {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv(key))) {
+	case "":
+		return fallback, nil
+	case "one":
+		return backend.ConsistencyOne, nil
+	case "quorum":
+		return backend.ConsistencyQuorum, nil
+	case "all":
+		return backend.ConsistencyAll, nil
+	default:
+		return fallback, fmt.Errorf("%s=%q: %w", key, os.Getenv(key), errBadConsistency)
+	}
+}
+
+// errBadClientAuth reports a client-certificate mode that is not one of
+// the two the listener knows.
+var errBadClientAuth = ewrap.New("client certificate mode must be require or optional")
+
+// envClientAuth parses what the client API does with client certificates
+// when a client CA is configured. Unset means require, which is what a
+// client CA has always meant here; a typo is refused, because read as
+// the other mode it would either lock callers out or let them in.
+func envClientAuth(key string) (tls.ClientAuthType, error) {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv(key))) {
+	case "", "require":
+		return tls.RequireAndVerifyClientCert, nil
+	case "optional":
+		return tls.VerifyClientCertIfGiven, nil
+	default:
+		return tls.RequireAndVerifyClientCert, fmt.Errorf("%s=%q: %w", key, os.Getenv(key), errBadClientAuth)
+	}
+}
+
+// envBool reports whether an env var is set to a true value ("1", "t",
+// "true" in any case). Unset or anything else is false.
+func envBool(key string) bool {
+	value, err := strconv.ParseBool(os.Getenv(key))
+
+	return err == nil && value
 }
 
 // splitCSV trims spaces and splits a comma-separated string. Empty
@@ -322,34 +555,12 @@ func buildHyperCache(ctx context.Context, cfg envConfig, logger *slog.Logger) (*
 		return nil, fmt.Errorf("build hypercache config: %w", err)
 	}
 
-	hcCfg.DistMemoryOptions = []backend.DistMemoryOption{
-		backend.WithDistNode(cfg.NodeID, cfg.DistAddr),
-		backend.WithDistSeeds(cfg.Seeds),
-		backend.WithDistReplication(cfg.Replication),
-		backend.WithDistVirtualNodes(defaultVirtualNodes),
-		backend.WithDistReadConsistency(backend.ConsistencyOne),
-		backend.WithDistWriteConsistency(backend.ConsistencyQuorum),
-		backend.WithDistHeartbeat(cfg.Heartbeat, suspectMultiplier*cfg.Heartbeat, deadMultiplier*cfg.Heartbeat),
-		backend.WithDistIndirectProbes(cfg.IndirectK, cfg.Heartbeat/2),
-		backend.WithDistGossipInterval(cfg.GossipInt),
-		backend.WithDistHintTTL(cfg.HintTTL),
-		backend.WithDistHintReplayInterval(cfg.HintReplay),
-		backend.WithDistRebalanceInterval(cfg.RebalanceInt),
-		backend.WithDistLogger(logger),
+	distOpts, err := distOptions(cfg, logger)
+	if err != nil {
+		return nil, err
 	}
 
-	// Dist transport auth is intentionally separate from the
-	// client API's multi-token policy: the cluster is one trust
-	// domain (every node holds the same peer token), so reading
-	// HYPERCACHE_AUTH_TOKEN directly here keeps the dist symmetry
-	// invariant when operators set HYPERCACHE_AUTH_CONFIG for the
-	// client API but still want peer auth on the wire.
-	if peerToken := os.Getenv(httpauth.EnvAuthToken); peerToken != "" {
-		hcCfg.DistMemoryOptions = append(
-			hcCfg.DistMemoryOptions,
-			backend.WithDistHTTPAuth(backend.DistHTTPAuth{Token: peerToken}),
-		)
-	}
+	hcCfg.DistMemoryOptions = distOpts
 
 	// Phase C2: light up scope enforcement on the management port.
 	// /health stays public (k8s liveness probes carry no creds).
@@ -392,6 +603,97 @@ func buildHyperCache(ctx context.Context, cfg envConfig, logger *slog.Logger) (*
 	return hc, nil
 }
 
+// distOptions translates the env config into the distributed backend's
+// options.
+func distOptions(cfg envConfig, logger *slog.Logger) ([]backend.DistMemoryOption, error) {
+	peerTLS, err := buildDistTLSConfig(cfg)
+	if err != nil {
+		return nil, fmt.Errorf("build peer TLS config: %w", err)
+	}
+
+	opts := []backend.DistMemoryOption{
+		backend.WithDistNode(cfg.NodeID, cfg.DistAddr),
+		backend.WithDistAdvertiseAddr(cfg.DistAdvertise),
+		backend.WithDistAPIURL(cfg.APIAdvertise),
+		backend.WithDistSeeds(cfg.Seeds),
+		backend.WithDistReplication(cfg.Replication),
+		backend.WithDistMinClusterSize(cfg.MinClusterSize),
+		backend.WithDistCapacity(cfg.Capacity),
+		backend.WithDistVirtualNodes(defaultVirtualNodes),
+		backend.WithDistReadConsistency(cfg.ReadConsistency),
+		backend.WithDistWriteConsistency(cfg.WriteConsistency),
+		backend.WithDistHeartbeat(cfg.Heartbeat, suspectMultiplier*cfg.Heartbeat, deadMultiplier*cfg.Heartbeat),
+		backend.WithDistIndirectProbes(cfg.IndirectK, cfg.Heartbeat/2),
+		backend.WithDistGossipInterval(cfg.GossipInt),
+		backend.WithDistMerkleAutoSync(cfg.SyncInt),
+		backend.WithDistHintTTL(cfg.HintTTL),
+		backend.WithDistHintReplayInterval(cfg.HintReplay),
+		backend.WithDistRebalanceInterval(cfg.RebalanceInt),
+		backend.WithDistLogger(logger),
+	}
+
+	// The peer credential is separate from the client API's policy: the
+	// cluster is one trust domain in which every node holds the same
+	// token, whatever identities and scopes clients are given.
+	if cfg.DistToken != "" {
+		opts = append(opts, backend.WithDistHTTPAuth(backend.DistHTTPAuth{Token: cfg.DistToken}))
+	}
+
+	if peerTLS != nil {
+		opts = append(opts, backend.WithDistHTTPLimits(backend.DistHTTPLimits{TLSConfig: peerTLS}))
+	}
+
+	return opts, nil
+}
+
+// buildDistTLSConfig assembles the TLS configuration of the peer port, or
+// nil for plaintext. Cert and key enable TLS; adding a CA makes it
+// mutual: a node then only talks to peers presenting a certificate the
+// CA signed, and verifies the peers it dials against the same CA.
+func buildDistTLSConfig(cfg envConfig) (*tls.Config, error) {
+	if cfg.DistTLSCert == "" && cfg.DistTLSKey == "" {
+		if cfg.DistTLSCA != "" {
+			return nil, errDistTLSPartial
+		}
+
+		return nil, nil //nolint:nilnil // documented "no TLS" sentinel
+	}
+
+	if cfg.DistTLSCert == "" || cfg.DistTLSKey == "" {
+		return nil, errDistTLSPartial
+	}
+
+	cert, err := tls.LoadX509KeyPair(cfg.DistTLSCert, cfg.DistTLSKey)
+	if err != nil {
+		return nil, fmt.Errorf("load peer TLS keypair: %w", err)
+	}
+
+	tlsCfg := &tls.Config{
+		Certificates: []tls.Certificate{cert},
+		MinVersion:   tls.VersionTLS12,
+	}
+
+	if cfg.DistTLSCA == "" {
+		return tlsCfg, nil
+	}
+
+	caPEM, err := os.ReadFile(cfg.DistTLSCA)
+	if err != nil {
+		return nil, fmt.Errorf("read peer CA bundle %s: %w", cfg.DistTLSCA, err)
+	}
+
+	pool := x509.NewCertPool()
+	if !pool.AppendCertsFromPEM(caPEM) {
+		return nil, fmt.Errorf("%w: %s", errDistTLSNoPEMInCA, cfg.DistTLSCA)
+	}
+
+	tlsCfg.ClientAuth = tls.RequireAndVerifyClientCert
+	tlsCfg.ClientCAs = pool
+	tlsCfg.RootCAs = pool
+
+	return tlsCfg, nil
+}
+
 // nodeContext bundles the per-server values handlers need so they can
 // surface routing information (this node's ID, the ring's owners for
 // a key) in their responses without re-deriving from the raw fiber
@@ -416,99 +718,236 @@ const (
 	codeNotFound   = "NOT_FOUND"
 	codeDraining   = "DRAINING"
 	codeInternal   = "INTERNAL"
+	// codeNoRoute marks a request for a path or method the API does not
+	// serve, as opposed to codeNotFound, a key that is not in the cache.
+	codeNoRoute = "NO_ROUTE"
+	// codeUnauthorized marks a request without a credential the node
+	// accepts; codeForbidden one whose credential lacks the scope the
+	// route requires.
+	codeUnauthorized = "UNAUTHORIZED"
+	codeForbidden    = "FORBIDDEN"
+	// codeQuorumFailed marks a write or a delete that fewer owners
+	// acknowledged than the write consistency level asks for. The node
+	// that answers is working; the cluster is short of reachable owners.
+	// The write stays on the owners that took it and is hinted to the
+	// rest, so it may still take effect everywhere.
+	codeQuorumFailed = "QUORUM_FAILED"
+	// codeClusterTooSmall marks a request refused because the node sees
+	// fewer cluster members than its minimum: it is alone or on the small
+	// side of a partition. It did nothing; another node may serve.
+	codeClusterTooSmall = "CLUSTER_TOO_SMALL"
 )
+
+// Messages of the auth rejections. They say nothing about which kind of
+// credential was looked for or why it did not match.
+const (
+	msgUnauthorized = "unauthorized"
+	msgForbidden    = "forbidden"
+)
+
+// msgQuorumFailed is the message of a write that missed its consistency
+// level on a single-key route. A batch item carries the same code.
+const msgQuorumFailed = "too few owners acknowledged the write for its consistency level; it may still take effect"
+
+// msgClusterTooSmall is the message of a request refused by a node below
+// its minimum cluster size.
+const msgClusterTooSmall = "node sees fewer cluster members than its minimum and is not serving; ask another node"
 
 // TLS-config sentinel errors returned by buildAPITLSConfig. Wrapped
 // via fmt.Errorf at construction time so callers see the field
 // name + path; matched via errors.Is for control-flow.
 var (
-	errAPITLSPartial   = ewrap.New("HYPERCACHE_API_TLS_CERT and HYPERCACHE_API_TLS_KEY must both be set")
-	errAPITLSNoPEMInCA = ewrap.New("HYPERCACHE_API_TLS_CLIENT_CA: no PEM certificates parsed from file")
+	errAPITLSPartial    = ewrap.New("HYPERCACHE_API_TLS_CERT and HYPERCACHE_API_TLS_KEY must both be set")
+	errAPITLSNoPEMInCA  = ewrap.New("HYPERCACHE_API_TLS_CLIENT_CA: no PEM certificates parsed from file")
+	errDistTLSPartial   = ewrap.New("HYPERCACHE_DIST_TLS_CERT and HYPERCACHE_DIST_TLS_KEY must both be set (HYPERCACHE_DIST_TLS_CA needs both)")
+	errDistTLSNoPEMInCA = ewrap.New("HYPERCACHE_DIST_TLS_CA: no PEM certificates parsed from file")
 )
 
-// registerClientRoutes wires every client-API route onto the
-// provided fiber app. Extracted from runClientAPI so tests
-// (handlers_test.go, auth_test.go, openapi_test.go) drive the same
-// wiring without spinning up a real listener — and so the drift
-// test can introspect routes from the *exact* production
-// registration rather than a hand-maintained mirror.
+// clientRoute is one route of the client API.
+type clientRoute struct {
+	method string
+	path   string
+	// scope is what a caller must hold to use the route. Empty marks a
+	// public route: liveness and readiness probes and the API
+	// description are reachable without credentials.
+	scope   httpauth.Scope
+	handler func(c fiber.Ctx, nodeCtx *nodeContext) error
+	// data marks a route that reads or writes cache content. A node
+	// below its minimum cluster size refuses those; see servingOnly.
+	data bool
+}
+
+// clientRoutes is the client API: every route the listener serves, the
+// scope each requires and its handler. Routes exist only by being listed
+// here, so the tests that check every route is documented and every
+// protected route refuses anonymous callers read this same table and
+// cannot miss one.
 //
-// Routes are scope-tagged: read endpoints (GET/HEAD/owners-lookup,
-// batch-get) require ScopeRead; mutating endpoints (PUT/DELETE,
-// batch-put/delete) require ScopeWrite. /healthz and
-// /v1/openapi.yaml are deliberately scope-less so liveness probes
-// and spec-discovery work without credentials.
+// Order matters where a literal path and a parameterized one overlap:
+// /v1/cache/keys comes before /v1/cache/:key, which would otherwise
+// capture it with key="keys".
+func clientRoutes() []clientRoute {
+	return []clientRoute{
+		{method: fiber.MethodGet, path: "/healthz", handler: handleHealthz},
+		{method: fiber.MethodGet, path: "/readyz", handler: handleReadyz},
+		{method: fiber.MethodGet, path: "/v1/openapi.yaml", handler: handleOpenAPISpec},
+
+		{method: fiber.MethodGet, path: "/v1/cache/keys", scope: httpauth.ScopeRead, handler: handleListKeys, data: true},
+		{method: fiber.MethodPut, path: "/v1/cache/:key", scope: httpauth.ScopeWrite, handler: handlePut, data: true},
+		{method: fiber.MethodGet, path: "/v1/cache/:key", scope: httpauth.ScopeRead, handler: handleGet, data: true},
+		{method: fiber.MethodHead, path: "/v1/cache/:key", scope: httpauth.ScopeRead, handler: handleHead, data: true},
+		{method: fiber.MethodDelete, path: "/v1/cache/:key", scope: httpauth.ScopeWrite, handler: handleDelete, data: true},
+		{method: fiber.MethodGet, path: "/v1/owners/:key", scope: httpauth.ScopeRead, handler: handleOwners},
+		{method: fiber.MethodGet, path: "/v1/cluster/topology", scope: httpauth.ScopeRead, handler: handleTopology},
+		{method: fiber.MethodGet, path: "/v1/me", scope: httpauth.ScopeRead, handler: func(c fiber.Ctx, _ *nodeContext) error { return handleMe(c) }},
+		{
+			method: fiber.MethodGet, path: "/v1/me/can", scope: httpauth.ScopeRead,
+			handler: func(c fiber.Ctx, _ *nodeContext) error { return handleCan(c) },
+		},
+
+		{method: fiber.MethodPost, path: "/v1/cache/batch/get", scope: httpauth.ScopeRead, handler: handleBatchGet, data: true},
+		{method: fiber.MethodPost, path: "/v1/cache/batch/put", scope: httpauth.ScopeWrite, handler: handleBatchPut, data: true},
+		{method: fiber.MethodPost, path: "/v1/cache/batch/delete", scope: httpauth.ScopeWrite, handler: handleBatchDelete, data: true},
+	}
+}
+
+// registerClientRoutes wires the client API onto the fiber app, each
+// route behind the scope it requires.
 //
 // When the policy is unconfigured (zero Policy with AllowAnonymous
-// false), every protected route 401s — fail-closed by design. The
-// hypercache-server binary's loadConfig handles the legacy
-// "neither env var set" path by flipping AllowAnonymous on with a
-// startup warning, so the zero-config dev posture still works.
+// false), every protected route answers 401 - fail-closed by design. The
+// binary turns AllowAnonymous on only for a node started with no auth
+// settings at all (see settleAnonymousAccess).
 func registerClientRoutes(app *fiber.App, policy httpauth.Policy, nodeCtx *nodeContext) {
-	read := policy.Middleware(httpauth.ScopeRead)
-	write := policy.Middleware(httpauth.ScopeWrite)
+	for _, route := range clientRoutes() {
+		handler := func(c fiber.Ctx) error { return route.handler(c, nodeCtx) }
+		if route.data {
+			handler = servingOnly(nodeCtx, handler)
+		}
 
-	app.Get("/healthz", func(c fiber.Ctx) error { return c.SendString("ok") })
+		if route.scope == "" {
+			app.Add([]string{route.method}, route.path, handler)
 
-	// Self-describing — clients can discover the API surface
-	// without out-of-band docs. The spec is embedded at build
-	// time from cmd/hypercache-server/openapi.yaml so it stays
-	// in lockstep with whatever the binary was built against.
-	app.Get("/v1/openapi.yaml", func(c fiber.Ctx) error {
-		c.Set(fiber.HeaderContentType, "application/yaml")
+			continue
+		}
 
-		return c.Send(openapiSpec)
-	})
+		app.Add([]string{route.method}, route.path, policy.Middleware(route.scope), handler)
+	}
+}
 
-	// /v1/cache/keys must be registered BEFORE the parameterized
-	// /v1/cache/:key — Fiber matches in registration order and the
-	// literal-path route would otherwise be shadowed by the
-	// param-bound handler (handleGet would be invoked with
-	// `key="keys"` and return 404).
-	app.Get("/v1/cache/keys", read, func(c fiber.Ctx) error { return handleListKeys(c, nodeCtx) })
-	app.Put("/v1/cache/:key", write, func(c fiber.Ctx) error { return handlePut(c, nodeCtx) })
-	app.Get("/v1/cache/:key", read, func(c fiber.Ctx) error { return handleGet(c, nodeCtx) })
-	app.Head("/v1/cache/:key", read, func(c fiber.Ctx) error { return handleHead(c, nodeCtx) })
-	app.Delete("/v1/cache/:key", write, func(c fiber.Ctx) error { return handleDelete(c, nodeCtx) })
-	app.Get("/v1/owners/:key", read, func(c fiber.Ctx) error { return handleOwners(c, nodeCtx) })
-	app.Get("/v1/me", read, handleMe)
-	app.Get("/v1/me/can", read, handleCan)
+// servingOnly wraps the handler of a route that reads or writes cache
+// content. While the node sees fewer cluster members than its minimum
+// (HYPERCACHE_MIN_CLUSTER_SIZE) it is alone or on the small side of a
+// partition: a write there could diverge from the rest of the cluster and
+// a read could return what the rest has replaced or deleted. The route
+// answers 503 then, with a code that tells a client to ask another node,
+// where a plain miss would have ended its search.
+func servingOnly(nodeCtx *nodeContext, next fiber.Handler) fiber.Handler {
+	return func(c fiber.Ctx) error {
+		if nodeCtx.hc.DistClusterTooSmall() {
+			return jsonErr(c, fiber.StatusServiceUnavailable, codeClusterTooSmall, msgClusterTooSmall)
+		}
 
-	app.Post("/v1/cache/batch/get", read, func(c fiber.Ctx) error { return handleBatchGet(c, nodeCtx) })
-	app.Post("/v1/cache/batch/put", write, func(c fiber.Ctx) error { return handleBatchPut(c, nodeCtx) })
-	app.Post("/v1/cache/batch/delete", write, func(c fiber.Ctx) error { return handleBatchDelete(c, nodeCtx) })
+		return next(c)
+	}
+}
+
+// handleHealthz answers liveness probes: the process is up and serving.
+func handleHealthz(c fiber.Ctx, _ *nodeContext) error { return c.SendString("ok") }
+
+// handleReadyz answers readiness probes and load balancers. A node is not
+// ready while it is still pulling the data it shares with its peers
+// after a start, and no longer ready once it drains. Orchestrators that
+// wait for readiness before restarting the next node therefore never
+// take down the copies a restarted node has yet to recover. A node below
+// its minimum cluster size is not ready either: it serves no cache data,
+// so traffic belongs on the nodes that do.
+func handleReadyz(c fiber.Ctx, nodeCtx *nodeContext) error {
+	switch {
+	case nodeCtx.hc.DistIsDraining():
+		return c.Status(fiber.StatusServiceUnavailable).SendString("draining")
+	case !nodeCtx.hc.DistReady():
+		return c.Status(fiber.StatusServiceUnavailable).SendString("starting")
+	case nodeCtx.hc.DistClusterTooSmall():
+		return c.Status(fiber.StatusServiceUnavailable).SendString("cluster too small")
+	default:
+		return c.SendString("ready")
+	}
+}
+
+// handleOpenAPISpec serves the API description embedded at build time, so
+// it always matches the binary answering.
+func handleOpenAPISpec(c fiber.Ctx, _ *nodeContext) error {
+	c.Set(fiber.HeaderContentType, "application/yaml")
+
+	return c.Send(openapiSpec)
+}
+
+// topologyMember is one member in the response of GET /v1/cluster/topology.
+type topologyMember struct {
+	ID     string `json:"id"`
+	APIURL string `json:"api_url"`
+	State  string `json:"state"`
+}
+
+// topologyResponse is the response of GET /v1/cluster/topology: the
+// members this node knows and the two ring parameters a client needs to
+// work out which members own a key.
+type topologyResponse struct {
+	NodeID       string           `json:"node_id"`
+	Replication  int              `json:"replication"`
+	VirtualNodes int              `json:"virtual_nodes"`
+	Members      []topologyMember `json:"members"`
+}
+
+// handleTopology implements GET /v1/cluster/topology.
+func handleTopology(c fiber.Ctx, nodeCtx *nodeContext) error {
+	topology, ok := nodeCtx.hc.ClusterTopology()
+	if !ok {
+		return jsonErr(c, fiber.StatusNotFound, codeNotFound, "this node is not part of a cluster")
+	}
+
+	resp := topologyResponse{
+		NodeID:       topology.NodeID,
+		Replication:  topology.Replication,
+		VirtualNodes: topology.VirtualNodes,
+		Members:      make([]topologyMember, 0, len(topology.Members)),
+	}
+
+	for _, member := range topology.Members {
+		resp.Members = append(resp.Members, topologyMember(member))
+	}
+
+	return c.JSON(resp)
 }
 
 // runClientAPI builds and starts the client REST API. Returns the
 // fiber app so main can shut it down on signal. The provided
-// httpauth.Policy gates every protected route — see
-// registerClientRoutes for the per-route scope mapping.
+// httpauth.Policy gates every protected route — see clientRoutes for
+// the per-route scope mapping.
 //
 // TLS posture (controlled via cfg, mirroring dist's pattern):
 //
 //   - cfg.APITLSCert + cfg.APITLSKey both set → standard TLS.
-//   - Adding cfg.APITLSCA → mTLS with RequireAndVerifyClientCert.
-//     The verified peer cert's Subject CN is what
-//     httpauth.Policy.CertIdentities matches against.
-//   - Either field empty → plaintext on cfg.APIAddr (preserves
-//     today's default behavior; dev mode and ingress-terminated TLS
-//     setups keep working).
+//   - Adding cfg.APITLSCA → mTLS. Every caller must present a
+//     certificate the CA signed, unless cfg.APITLSClientAuth makes
+//     certificates optional, in which case a caller without one goes
+//     on to authenticate with a token. The verified peer cert's
+//     Subject CN is what httpauth.Policy.CertIdentities matches
+//     against.
+//   - Either field empty → plaintext on cfg.APIAddr.
 //
-// Listener-construction errors fail fast (the goroutine wouldn't
-// have surfaced them anyway via app.Listener); operators see the
-// failure at startup rather than silently bound on the wrong
-// protocol.
+// The listener is bound before this returns: an address that cannot be
+// bound is a startup failure the operator sees, not a line in the log
+// of a process that runs on without its API.
 func runClientAPI(
+	ctx context.Context,
 	cfg envConfig,
 	hc *hypercache.HyperCache[backend.DistMemory],
 	logger *slog.Logger,
-) (*fiber.App, error) {
-	app := fiber.New(fiber.Config{
-		AppName:      "hypercache-server",
-		ReadTimeout:  clientAPIReadTimeout,
-		WriteTimeout: clientAPIWriteTimeout,
-		IdleTimeout:  clientAPIIdleTimeout,
-	})
+) (*clientAPI, error) {
+	app := newClientApp(logger)
+	silent := freshconn.Attach(app)
 
 	registerClientRoutes(app, cfg.AuthPolicy, &nodeContext{hc: hc, nodeID: cfg.NodeID})
 
@@ -517,36 +956,87 @@ func runClientAPI(
 		return nil, fmt.Errorf("build client API TLS config: %w", err)
 	}
 
-	if tlsCfg == nil {
-		go runPlaintextListener(app, cfg.APIAddr, logger)
+	var listenCfg net.ListenConfig
 
-		return app, nil
-	}
-
-	ln, err := tls.Listen("tcp", cfg.APIAddr, tlsCfg)
+	ln, err := listenCfg.Listen(ctx, "tcp", cfg.APIAddr)
 	if err != nil {
-		return nil, fmt.Errorf("client API tls listen %s: %w", cfg.APIAddr, err)
+		return nil, fmt.Errorf("client API listen %s: %w", cfg.APIAddr, err)
 	}
 
-	go runWrappedListener(app, ln, logger)
+	if tlsCfg != nil {
+		ln = tls.NewListener(ln, tlsCfg)
+	}
 
-	return app, nil
+	go serveClientAPI(app, ln, logger)
+
+	return &clientAPI{app: app, silent: silent}, nil
 }
 
-// runPlaintextListener serves on the bare addr — the standard
-// non-TLS path that shipped pre-v2.
-func runPlaintextListener(app *fiber.App, addr string, logger *slog.Logger) {
-	err := app.Listen(addr)
-	if err != nil && !errors.Is(err, http.ErrServerClosed) {
-		logger.Error("client API listener exited", slog.Any("err", err))
+// clientAPI is the running client API listener.
+type clientAPI struct {
+	app *fiber.App
+	// silent follows the connections that have not sent anything.
+	silent *freshconn.Tracker
+}
+
+// Shutdown stops the listener. Requests in progress finish, within ctx.
+// A connection that never sent a request holds nothing to finish and is
+// closed after a short grace instead of being waited for: load balancers
+// and HTTP clients keep such connections open as a matter of course.
+func (a *clientAPI) Shutdown(ctx context.Context) error {
+	return a.silent.Shutdown(ctx, a.app)
+}
+
+// newClientApp creates the fiber app of the client API. A handler that
+// panics answers 500 instead of taking the node down, and every error
+// the framework raises itself - an unknown route, a body over the limit,
+// a recovered panic - is answered in the API's JSON error shape.
+func newClientApp(logger *slog.Logger) *fiber.App {
+	app := fiber.New(fiber.Config{
+		AppName:      "hypercache-server",
+		ReadTimeout:  clientAPIReadTimeout,
+		WriteTimeout: clientAPIWriteTimeout,
+		IdleTimeout:  clientAPIIdleTimeout,
+		ErrorHandler: clientErrorHandler(logger),
+	})
+
+	app.Use(recoverer.New())
+
+	return app
+}
+
+// clientErrorHandler answers errors that reach the framework.
+func clientErrorHandler(logger *slog.Logger) fiber.ErrorHandler {
+	return func(c fiber.Ctx, err error) error {
+		var raised *fiber.Error
+
+		if !errors.As(err, &raised) {
+			// Not a framework error: a handler returned it, or panicked.
+			// The cause goes to the log, not to the caller.
+			logger.Error("client API request failed", slog.String("path", c.Path()), slog.Any("err", err))
+
+			return jsonErr(c, fiber.StatusInternalServerError, codeInternal, "internal error")
+		}
+
+		switch {
+		case raised.Code == fiber.StatusUnauthorized:
+			return jsonErr(c, raised.Code, codeUnauthorized, msgUnauthorized)
+		case raised.Code == fiber.StatusForbidden:
+			return jsonErr(c, raised.Code, codeForbidden, msgForbidden)
+		case raised.Code == fiber.StatusNotFound || raised.Code == fiber.StatusMethodNotAllowed:
+			return jsonErr(c, raised.Code, codeNoRoute, raised.Message)
+		case raised.Code >= fiber.StatusInternalServerError:
+			return jsonErr(c, raised.Code, codeInternal, raised.Message)
+		default:
+			return jsonErr(c, raised.Code, codeBadRequest, raised.Message)
+		}
 	}
 }
 
-// runWrappedListener serves on a pre-built net.Listener (used by
-// the TLS path so the tls.Config — including ClientAuth and
-// ClientCAs — is fully under our control).
-func runWrappedListener(app *fiber.App, ln net.Listener, logger *slog.Logger) {
-	err := app.Listener(ln)
+// serveClientAPI serves the client API on a bound listener until the app
+// is shut down.
+func serveClientAPI(app *fiber.App, ln net.Listener, logger *slog.Logger) {
+	err := app.Listener(ln, fiber.ListenConfig{DisableStartupMessage: true})
 	if err != nil && !errors.Is(err, http.ErrServerClosed) {
 		logger.Error("client API listener exited", slog.Any("err", err))
 	}
@@ -595,7 +1085,13 @@ func buildAPITLSConfig(cfg envConfig) (*tls.Config, error) {
 		return nil, fmt.Errorf("%w: %s", errAPITLSNoPEMInCA, cfg.APITLSCA)
 	}
 
+	// A config built in code may leave the mode unset; a client CA
+	// without one keeps meaning what it always did.
 	tlsCfg.ClientAuth = tls.RequireAndVerifyClientCert
+	if cfg.APITLSClientAuth == tls.VerifyClientCertIfGiven {
+		tlsCfg.ClientAuth = tls.VerifyClientCertIfGiven
+	}
+
 	tlsCfg.ClientCAs = pool
 
 	return tlsCfg, nil
@@ -618,9 +1114,24 @@ func classifyAndRespond(c fiber.Ctx, err error) error {
 		return jsonErr(c, fiber.StatusServiceUnavailable, codeDraining, "node is draining; redirect to a peer")
 	case errors.Is(err, sentinel.ErrNotOwner):
 		return jsonErr(c, fiber.StatusServiceUnavailable, codeInternal, "no ring owners for key (cluster initializing?)")
+	case errors.Is(err, sentinel.ErrQuorumFailed):
+		return jsonErr(c, fiber.StatusServiceUnavailable, codeQuorumFailed, msgQuorumFailed)
+	case errors.Is(err, sentinel.ErrClusterTooSmall):
+		return jsonErr(c, fiber.StatusServiceUnavailable, codeClusterTooSmall, msgClusterTooSmall)
+	case callerError(err):
+		return jsonErr(c, fiber.StatusBadRequest, codeBadRequest, err.Error())
 	default:
 		return jsonErr(c, fiber.StatusInternalServerError, codeInternal, err.Error())
 	}
+}
+
+// callerError reports whether err says the request itself cannot be
+// served as written, whichever node receives it.
+func callerError(err error) bool {
+	return errors.Is(err, sentinel.ErrInvalidKey) ||
+		errors.Is(err, sentinel.ErrKeyTooLong) ||
+		errors.Is(err, sentinel.ErrNilValue) ||
+		errors.Is(err, sentinel.ErrInvalidExpiration)
 }
 
 // putResponse documents the JSON shape returned on a successful PUT.
@@ -660,28 +1171,31 @@ type ownersResponse struct {
 // and the operator should refine the pattern. `PartialNodes`
 // lists peers whose fan-out failed; their keys may be missing.
 type listKeysResponse struct {
-	Keys         []string `json:"keys"`
-	NextCursor   string   `json:"next_cursor"`
+	// Keys is one page of the listing, in key order.
+	Keys []string `json:"keys"`
+	// NextCursor continues the listing after the last key of this page.
+	// It is empty on the last page.
+	NextCursor string `json:"next_cursor"`
+	// TotalMatched is how many keys match in the whole cluster, counted
+	// by each key's primary owner.
 	TotalMatched int      `json:"total_matched"`
-	Truncated    bool     `json:"truncated"`
 	Node         string   `json:"node"`
 	PartialNodes []string `json:"partial_nodes,omitempty"`
 }
 
-// list-keys query-parameter bounds. Defaults match the operator
-// "browse / refine" workflow; the hard caps bound the worst-case
-// memory and response size — operators needing a larger sweep
-// script against the per-node /internal/keys path with their own
-// paging instead of lifting these.
+// Bounds of a page of the key listing. A page costs every node one scan
+// of its keys and one page on the wire, so the cap bounds the response,
+// not the work the listing can be asked to do.
 const (
 	listKeysDefaultLimit = 100
 	listKeysMaxLimit     = 500
-	listKeysDefaultMax   = 10000
-	listKeysHardMax      = 50000
 )
 
 // errMissingPathKey is returned when the :key path segment is empty.
 var errMissingPathKey = ewrap.New("missing key in path")
+
+// errKeyTooLong is returned for a key over the cache's limit.
+var errKeyTooLong = ewrap.New("key is longer than " + strconv.Itoa(backend.MaxDistKeyBytes) + " bytes")
 
 // pathKey returns the cache key named by the :key path segment.
 //
@@ -702,7 +1216,36 @@ func pathKey(c fiber.Ctx) (string, error) {
 		return "", ewrap.Wrap(err, "invalid key in path")
 	}
 
+	if len(key) > backend.MaxDistKeyBytes {
+		return "", errKeyTooLong
+	}
+
 	return strings.Clone(key), nil
+}
+
+// listingRouteName is the one key the single-key routes cannot carry:
+// GET /v1/cache/keys is the key listing, so a value stored under that
+// name here could never be read back here.
+const listingRouteName = "keys"
+
+var errListingRouteName = ewrap.New(
+	`the key "keys" is the name of the listing route: read, write and delete it through the batch routes`,
+)
+
+// writableKey returns the key a single-key write or delete names. It
+// refuses the name of the listing route instead of accepting a key whose
+// GET would answer with the listing.
+func writableKey(c fiber.Ctx) (string, error) {
+	key, err := pathKey(c)
+	if err != nil {
+		return "", err
+	}
+
+	if key == listingRouteName {
+		return "", errListingRouteName
+	}
+
+	return key, nil
 }
 
 // handlePut implements PUT /v1/cache/:key.
@@ -713,7 +1256,7 @@ func pathKey(c fiber.Ctx) (string, error) {
 // owners list is the operator's visibility into where the value
 // actually landed across the cluster.
 func handlePut(c fiber.Ctx, nodeCtx *nodeContext) error {
-	key, keyErr := pathKey(c)
+	key, keyErr := writableKey(c)
 	if keyErr != nil {
 		return jsonErr(c, fiber.StatusBadRequest, codeBadRequest, keyErr.Error())
 	}
@@ -835,7 +1378,14 @@ func itemRemainingTTL(it *cache.Item) (int64, string) {
 		return 0, ""
 	}
 
-	expiry := it.LastAccess.Add(it.Expiration)
+	// The deadline is counted from the write, not from the last read: a
+	// read does not extend an item's life on the distributed backend.
+	written := it.LastUpdated
+	if written.IsZero() {
+		written = it.LastAccess
+	}
+
+	expiry := written.Add(it.Expiration)
 	remaining := max(time.Until(expiry).Milliseconds(), 0)
 
 	return remaining, expiry.UTC().Format(time.RFC3339)
@@ -1004,6 +1554,61 @@ type batchDeleteResponse struct {
 	Node    string              `json:"node"`
 }
 
+const (
+	// maxBatchItems bounds the items of one batch request. The request
+	// body alone has room for more than a hundred thousand small items,
+	// each of which is a read or a replicated write.
+	maxBatchItems = 10_000
+	// batchWorkers is how many items of one batch are in flight at
+	// once. An item is a round trip to its owners; side by side they
+	// take the time of the slowest handful instead of the sum of all.
+	batchWorkers = 16
+	// batchTimeout bounds the work one batch request causes. An item
+	// not reached within it is reported as failed and not attempted.
+	batchTimeout = 30 * time.Second
+)
+
+// errBatchTooLarge reports a batch with more items than maxBatchItems.
+var errBatchTooLarge = ewrap.New("a batch holds at most " + strconv.Itoa(maxBatchItems) + " items")
+
+// errBatchDeadline is the failure of an item its batch had no time for.
+var errBatchDeadline = ewrap.New("the batch ran out of time before this item")
+
+// forEachItem calls work once for every index below count, on up to
+// batchWorkers goroutines, and returns when every call has returned.
+// work writes its outcome into a slot of its own, so the results keep
+// the order of the request whatever order the calls finish in.
+func forEachItem(count int, work func(index int)) {
+	workers := min(batchWorkers, count)
+	if workers <= 1 {
+		for index := range count {
+			work(index)
+		}
+
+		return
+	}
+
+	var (
+		next atomic.Int64
+		wg   sync.WaitGroup
+	)
+
+	for range workers {
+		wg.Go(func() {
+			for {
+				index := int(next.Add(1) - 1)
+				if index >= count {
+					return
+				}
+
+				work(index)
+			}
+		})
+	}
+
+	wg.Wait()
+}
+
 // handleBatchGet implements POST /v1/cache/batch/get — fetches
 // many keys in one round-trip with the same metadata envelope as
 // the single-key Accept:json GET. Each key's lookup is
@@ -1017,27 +1622,36 @@ func handleBatchGet(c fiber.Ctx, nodeCtx *nodeContext) error {
 		return jsonErr(c, fiber.StatusBadRequest, codeBadRequest, "invalid JSON: "+err.Error())
 	}
 
-	results := make([]batchGetResult, 0, len(req.Keys))
-	ctx := c.Context()
-
-	for _, key := range req.Keys {
-		if key == "" {
-			results = append(results, batchGetResult{Key: key, Found: false})
-
-			continue
-		}
-
-		it, ok := nodeCtx.hc.GetWithInfo(ctx, key)
-		if !ok {
-			results = append(results, batchGetResult{Key: key, Found: false})
-
-			continue
-		}
-
-		results = append(results, batchGetResultFromItem(key, it, nodeCtx))
+	if len(req.Keys) > maxBatchItems {
+		return jsonErr(c, fiber.StatusBadRequest, codeBadRequest, errBatchTooLarge.Error())
 	}
 
+	ctx, cancel := context.WithTimeout(c.Context(), batchTimeout)
+	defer cancel()
+
+	results := make([]batchGetResult, len(req.Keys))
+
+	forEachItem(len(req.Keys), func(index int) {
+		results[index] = readBatchGetItem(ctx, nodeCtx, req.Keys[index])
+	})
+
 	return c.JSON(batchGetResponse{Results: results, Node: nodeCtx.nodeID})
+}
+
+// readBatchGetItem looks up one key of a batch read. A key the cache
+// cannot hold, or one the batch had no time for, is reported as not
+// found.
+func readBatchGetItem(ctx context.Context, nodeCtx *nodeContext, key string) batchGetResult {
+	if key == "" || len(key) > backend.MaxDistKeyBytes || ctx.Err() != nil {
+		return batchGetResult{Key: key, Found: false}
+	}
+
+	it, ok := nodeCtx.hc.GetWithInfo(ctx, key)
+	if !ok {
+		return batchGetResult{Key: key, Found: false}
+	}
+
+	return batchGetResultFromItem(key, it, nodeCtx)
 }
 
 // batchGetResultFromItem mirrors buildEnvelope's projection —
@@ -1080,14 +1694,50 @@ func handleBatchPut(c fiber.Ctx, nodeCtx *nodeContext) error {
 		return jsonErr(c, fiber.StatusBadRequest, codeBadRequest, "invalid JSON: "+err.Error())
 	}
 
-	results := make([]batchPutResult, 0, len(req.Items))
-	ctx := c.Context()
+	// A draining node refuses the whole batch, as it refuses a single
+	// write, so the client sends it to another node instead of receiving
+	// a success status wrapped around a list of failures.
+	if nodeCtx.hc.DistIsDraining() {
+		return classifyAndRespond(c, sentinel.ErrDraining)
+	}
 
-	for _, item := range req.Items {
-		results = append(results, applyBatchPutItem(ctx, nodeCtx, item))
+	if len(req.Items) > maxBatchItems {
+		return jsonErr(c, fiber.StatusBadRequest, codeBadRequest, errBatchTooLarge.Error())
+	}
+
+	ctx, cancel := context.WithTimeout(c.Context(), batchTimeout)
+	defer cancel()
+
+	results := make([]batchPutResult, len(req.Items))
+	apply := func(index int) { results[index] = applyBatchPutItem(ctx, nodeCtx, req.Items[index]) }
+
+	// Items for different keys do not depend on each other and run side
+	// by side. A batch that writes one key more than once is applied in
+	// order, so the key ends with the value the request put last.
+	if repeatsAKey(req.Items) {
+		for index := range req.Items {
+			apply(index)
+		}
+	} else {
+		forEachItem(len(req.Items), apply)
 	}
 
 	return c.JSON(batchPutResponse{Results: results, Node: nodeCtx.nodeID})
+}
+
+// repeatsAKey reports whether two items of a batch write the same key.
+func repeatsAKey(items []batchPutItem) bool {
+	seen := make(map[string]struct{}, len(items))
+
+	for _, item := range items {
+		if _, dup := seen[item.Key]; dup {
+			return true
+		}
+
+		seen[item.Key] = struct{}{}
+	}
+
+	return false
 }
 
 // applyBatchPutItem decodes a single batch-put item and forwards
@@ -1096,6 +1746,14 @@ func handleBatchPut(c fiber.Ctx, nodeCtx *nodeContext) error {
 func applyBatchPutItem(ctx context.Context, nodeCtx *nodeContext, item batchPutItem) batchPutResult {
 	if item.Key == "" {
 		return batchPutResult{Key: item.Key, Stored: false, Error: "missing key", Code: codeBadRequest}
+	}
+
+	if len(item.Key) > backend.MaxDistKeyBytes {
+		return batchPutResult{Key: item.Key, Stored: false, Error: errKeyTooLong.Error(), Code: codeBadRequest}
+	}
+
+	if ctx.Err() != nil {
+		return batchPutResult{Key: item.Key, Stored: false, Error: errBatchDeadline.Error(), Code: codeInternal}
 	}
 
 	value, decodeErr := decodeBatchPutValue(item)
@@ -1149,34 +1807,45 @@ func handleBatchDelete(c fiber.Ctx, nodeCtx *nodeContext) error {
 		return jsonErr(c, fiber.StatusBadRequest, codeBadRequest, "invalid JSON: "+err.Error())
 	}
 
-	results := make([]batchDeleteResult, 0, len(req.Keys))
-	ctx := c.Context()
-
-	for _, key := range req.Keys {
-		if key == "" {
-			results = append(results, batchDeleteResult{Key: key, Deleted: false, Error: "missing key", Code: codeBadRequest})
-
-			continue
-		}
-
-		owners := nodeCtx.hc.ClusterOwners(key)
-
-		removeErr := nodeCtx.hc.Remove(ctx, key)
-		if removeErr != nil {
-			results = append(results, batchDeleteResult{
-				Key:    key,
-				Owners: owners,
-				Error:  removeErr.Error(),
-				Code:   classifyErrCode(removeErr),
-			})
-
-			continue
-		}
-
-		results = append(results, batchDeleteResult{Key: key, Deleted: true, Owners: owners})
+	if nodeCtx.hc.DistIsDraining() {
+		return classifyAndRespond(c, sentinel.ErrDraining)
 	}
 
+	if len(req.Keys) > maxBatchItems {
+		return jsonErr(c, fiber.StatusBadRequest, codeBadRequest, errBatchTooLarge.Error())
+	}
+
+	ctx, cancel := context.WithTimeout(c.Context(), batchTimeout)
+	defer cancel()
+
+	results := make([]batchDeleteResult, len(req.Keys))
+
+	forEachItem(len(req.Keys), func(index int) {
+		results[index] = applyBatchDeleteItem(ctx, nodeCtx, req.Keys[index])
+	})
+
 	return c.JSON(batchDeleteResponse{Results: results, Node: nodeCtx.nodeID})
+}
+
+// applyBatchDeleteItem removes one key of a batch delete. Deleting a key
+// twice in one batch is harmless, so the items always run side by side.
+func applyBatchDeleteItem(ctx context.Context, nodeCtx *nodeContext, key string) batchDeleteResult {
+	if key == "" {
+		return batchDeleteResult{Key: key, Deleted: false, Error: "missing key", Code: codeBadRequest}
+	}
+
+	if ctx.Err() != nil {
+		return batchDeleteResult{Key: key, Deleted: false, Error: errBatchDeadline.Error(), Code: codeInternal}
+	}
+
+	owners := nodeCtx.hc.ClusterOwners(key)
+
+	removeErr := nodeCtx.hc.Remove(ctx, key)
+	if removeErr != nil {
+		return batchDeleteResult{Key: key, Owners: owners, Error: removeErr.Error(), Code: classifyErrCode(removeErr)}
+	}
+
+	return batchDeleteResult{Key: key, Deleted: true, Owners: owners}
 }
 
 // classifyErrCode maps a service-level error to the canonical
@@ -1188,8 +1857,12 @@ func classifyErrCode(err error) string {
 	switch {
 	case errors.Is(err, sentinel.ErrDraining):
 		return codeDraining
-	case errors.Is(err, sentinel.ErrNotOwner):
-		return codeInternal
+	case errors.Is(err, sentinel.ErrQuorumFailed):
+		return codeQuorumFailed
+	case errors.Is(err, sentinel.ErrClusterTooSmall):
+		return codeClusterTooSmall
+	case callerError(err):
+		return codeBadRequest
 	default:
 		return codeInternal
 	}
@@ -1314,7 +1987,7 @@ func decodeBase64Bytes(s string) ([]byte, bool) {
 // supposed to live — useful for follow-up retries against a
 // peer.
 func handleDelete(c fiber.Ctx, nodeCtx *nodeContext) error {
-	key, keyErr := pathKey(c)
+	key, keyErr := writableKey(c)
 	if keyErr != nil {
 		return jsonErr(c, fiber.StatusBadRequest, codeBadRequest, keyErr.Error())
 	}
@@ -1352,14 +2025,41 @@ func handleOwners(c fiber.Ctx, nodeCtx *nodeContext) error {
 }
 
 // listKeysParams is the parsed-and-validated form of the
-// /v1/cache/keys query string. Returned as a struct so
-// parseListKeysQuery stays under the function-result-limit and
-// the call site reads fields by name rather than position.
+// /v1/cache/keys query string.
 type listKeysParams struct {
-	Pattern    string
-	Cursor     int
-	Limit      int
-	MaxResults int
+	Pattern string
+	// After is the key the page continues after; empty for the first
+	// page.
+	After string
+	Limit int
+}
+
+// keyCursorPrefix marks a cursor of the key listing. What follows is the
+// last key of the page before, in URL-safe base64. The prefix keeps the
+// positions that cursors used to be from reading as keys.
+const keyCursorPrefix = "k."
+
+// errBadKeyCursor reports a cursor this server did not issue.
+var errBadKeyCursor = ewrap.New("invalid cursor: pass the next_cursor of the previous page as it was returned")
+
+// encodeKeyCursor returns the cursor that continues a listing after key.
+func encodeKeyCursor(key string) string {
+	return keyCursorPrefix + base64.RawURLEncoding.EncodeToString([]byte(key))
+}
+
+// decodeKeyCursor returns the key a cursor continues after.
+func decodeKeyCursor(cursor string) (string, error) {
+	encoded, issued := strings.CutPrefix(cursor, keyCursorPrefix)
+	if !issued || encoded == "" {
+		return "", errBadKeyCursor
+	}
+
+	key, err := base64.RawURLEncoding.DecodeString(encoded)
+	if err != nil || len(key) == 0 || len(key) > backend.MaxDistKeyBytes {
+		return "", errBadKeyCursor
+	}
+
+	return string(key), nil
 }
 
 // parseBoundedPositiveInt reads a query parameter as a positive int
@@ -1385,18 +2085,19 @@ func parseBoundedPositiveInt(c fiber.Ctx, name string, def, hardMax int) (int, e
 }
 
 // parseListKeysQuery extracts and validates the query parameters
-// for GET /v1/cache/keys. Defaults and hard caps are applied here
-// so handleListKeys keeps a single response-shape concern.
+// for GET /v1/cache/keys. The `max` parameter of earlier versions is
+// accepted and has no effect: a page no longer depends on how many keys
+// match in all.
 func parseListKeysQuery(c fiber.Ctx) (listKeysParams, error) {
 	out := listKeysParams{Pattern: c.Query("q")}
 
-	if cursorStr := c.Query("cursor"); cursorStr != "" {
-		n, err := strconv.Atoi(cursorStr)
-		if err != nil || n < 0 {
-			return listKeysParams{}, ewrap.New("invalid cursor: must be a non-negative integer")
+	if cursor := c.Query("cursor"); cursor != "" {
+		after, err := decodeKeyCursor(cursor)
+		if err != nil {
+			return listKeysParams{}, err
 		}
 
-		out.Cursor = n
+		out.After = after
 	}
 
 	limit, err := parseBoundedPositiveInt(c, "limit", listKeysDefaultLimit, listKeysMaxLimit)
@@ -1406,34 +2107,28 @@ func parseListKeysQuery(c fiber.Ctx) (listKeysParams, error) {
 
 	out.Limit = limit
 
-	maxResults, err := parseBoundedPositiveInt(c, "max", listKeysDefaultMax, listKeysHardMax)
-	if err != nil {
-		return listKeysParams{}, err
-	}
-
-	out.MaxResults = maxResults
-
 	return out, nil
 }
 
-// handleListKeys implements GET /v1/cache/keys — operator-facing
-// cluster-wide key browser. Fans out across every alive peer,
-// merges + dedupes + sorts the result, then slices the page via
-// cursor/limit. The full deduplicated set is held in memory for
-// one request (bounded by `max`); paging re-fans out — fine for
-// the operator-debug workflow this endpoint serves.
+// handleListKeys implements GET /v1/cache/keys, the cluster-wide key
+// browser. A request returns one page: the keys that match `q` and sort
+// after the cursor, at most `limit` of them, each once and in key order.
 //
-// Returns 501 when the underlying backend isn't a DistMemory
-// (in-memory / Redis): the surface only makes sense in cluster
-// mode and surfacing that explicitly is friendlier than a
-// silently empty page.
+// Every node is asked for its own page after the cursor and the pages
+// are merged, so a request costs each node one scan of its keys and one
+// page on the wire, however many keys match. The cursor is the last key
+// of the page before: keys written or deleted between two requests do
+// not make the listing skip or repeat a key that stays.
+//
+// Returns 501 when the backend is not distributed: the route only makes
+// sense for a cluster, and saying so is friendlier than an empty page.
 func handleListKeys(c fiber.Ctx, nodeCtx *nodeContext) error {
 	params, err := parseListKeysQuery(c)
 	if err != nil {
 		return jsonErr(c, fiber.StatusBadRequest, codeBadRequest, err.Error())
 	}
 
-	res, err := nodeCtx.hc.ClusterKeys(c.Context(), params.Pattern, params.MaxResults)
+	res, err := nodeCtx.hc.ClusterKeysPage(c.Context(), params.Pattern, params.After, params.Limit)
 	if err != nil {
 		return jsonErr(c, fiber.StatusBadRequest, codeBadRequest, err.Error())
 	}
@@ -1447,28 +2142,22 @@ func handleListKeys(c fiber.Ctx, nodeCtx *nodeContext) error {
 		)
 	}
 
-	total := len(res.Keys)
-
-	// Cursor past the end is a valid terminal state (last page +
-	// 1): respond with an empty page rather than 400. Mirrors how
-	// SQL OFFSET past the row count returns an empty result set.
-	start := min(params.Cursor, total)
-	end := min(start+params.Limit, total)
-	page := res.Keys[start:end]
-
-	nextCursor := ""
-	if end < total {
-		nextCursor = strconv.Itoa(end)
-	}
-
-	return c.JSON(listKeysResponse{
-		Keys:         page,
-		NextCursor:   nextCursor,
-		TotalMatched: total,
-		Truncated:    res.Truncated,
+	page := listKeysResponse{
+		Keys:         res.Keys,
+		TotalMatched: res.Total,
 		Node:         nodeCtx.nodeID,
 		PartialNodes: res.PartialNodes,
-	})
+	}
+
+	if page.Keys == nil {
+		page.Keys = []string{} // an empty page is an empty list, not null
+	}
+
+	if res.Truncated && len(res.Keys) > 0 {
+		page.NextCursor = encodeKeyCursor(res.Keys[len(res.Keys)-1])
+	}
+
+	return c.JSON(page)
 }
 
 // meResponse is the body of GET /v1/me — the resolved caller identity
@@ -1595,9 +2284,11 @@ func main() { os.Exit(run()) }
 // at all — the zero-config development posture, kept so a bare
 // `docker run` still works, with a loud warning. Once the operator asked
 // for any form of auth (a policy file, a token, OIDC) the node never
-// falls back to anonymous by itself: anonymous callers receive every
-// scope, so a configuration that ends up without a usable credential is
-// refused at boot rather than served to everyone as an administrator.
+// falls back to anonymous by itself: with no credential defined, an
+// anonymous caller holds every scope, so a configuration that ends up
+// without a usable credential is refused at boot rather than served to
+// everyone as an administrator. A policy that does define credentials
+// states what anonymous callers may do, or the loader refuses it.
 func settleAnonymousAccess(cfg *envConfig, logger *slog.Logger) bool {
 	if cfg.AuthPolicy.IsConfigured() || cfg.AuthPolicy.AllowAnonymous {
 		return true
@@ -1621,6 +2312,48 @@ func settleAnonymousAccess(cfg *envConfig, logger *slog.Logger) bool {
 	)
 
 	cfg.AuthPolicy.AllowAnonymous = true
+
+	return true
+}
+
+// settlePeerAccess decides whether the node may start with the peer port
+// as configured.
+//
+// The peer port carries every read, write and membership change between
+// nodes; whoever can reach it unauthenticated can read and rewrite the
+// whole cache and add members to the cluster. It is authenticated by a
+// shared token (HYPERCACHE_DIST_TOKEN, or HYPERCACHE_AUTH_TOKEN when that
+// is all that is set) or by mutual TLS.
+//
+// A node started with no auth settings at all keeps an open peer port,
+// like its open client API: the development posture, with a warning. A
+// node whose client API is protected but whose peer port would be open
+// is refused: the operator asked for a protected cache and would not
+// have one. HYPERCACHE_DIST_ALLOW_INSECURE=true states that the peer
+// port is protected by other means (a private network, a mesh).
+func settlePeerAccess(cfg envConfig, logger *slog.Logger) bool {
+	if cfg.DistToken != "" || cfg.DistTLSCA != "" {
+		return true
+	}
+
+	clientAuthRequested := os.Getenv(httpauth.EnvAuthConfig) != "" || cfg.OIDCIssuer != ""
+
+	switch {
+	case clientAuthRequested && !cfg.DistAllowInsecure:
+		logger.Error(
+			"client API auth is configured but the peer port has no credential; refusing to start with it open. " +
+				"Set HYPERCACHE_DIST_TOKEN (the same value on every node) or peer mTLS, " +
+				"or HYPERCACHE_DIST_ALLOW_INSECURE=true if the peer port is protected by other means",
+		)
+
+		return false
+
+	case clientAuthRequested:
+		logger.Warn("peer port is unauthenticated by explicit choice (HYPERCACHE_DIST_ALLOW_INSECURE)")
+
+	default:
+		logger.Warn("peer port is unauthenticated; set HYPERCACHE_DIST_TOKEN or peer mTLS for production")
+	}
 
 	return true
 }
@@ -1655,17 +2388,22 @@ func run() int {
 	// Decided only now, with every credential source attached: deciding
 	// before the OIDC verifier exists would see "nothing configured" on
 	// an OIDC-only node and open it to everyone.
-	if !settleAnonymousAccess(&cfg, logger) {
+	if !settleAnonymousAccess(&cfg, logger) || !settlePeerAccess(cfg, logger) {
 		return 1
 	}
 
 	logger.Info(
 		"hypercache-server starting",
 		slog.String("api_addr", cfg.APIAddr),
+		slog.String("api_advertise", cfg.APIAdvertise),
 		slog.String("mgmt_addr", cfg.MgmtAddr),
 		slog.String("dist_addr", cfg.DistAddr),
+		slog.String("dist_advertise", cfg.DistAdvertise),
+		slog.Bool("peer_token", cfg.DistToken != ""),
+		slog.Bool("peer_tls", cfg.DistTLSCert != ""),
 		slog.Any("seeds", cfg.Seeds),
 		slog.Int("replication", cfg.Replication),
+		slog.Int("min_cluster_size", cfg.MinClusterSize),
 		slog.Int("auth_token_identities", len(cfg.AuthPolicy.Tokens)),
 		slog.Int("auth_cert_identities", len(cfg.AuthPolicy.CertIdentities)),
 		slog.Bool("oidc_enabled", cfg.AuthPolicy.ServerVerify != nil),
@@ -1678,7 +2416,7 @@ func run() int {
 		return 1
 	}
 
-	apiApp, err := runClientAPI(cfg, hc, logger)
+	api, err := runClientAPI(ctx, cfg, hc, logger)
 	if err != nil {
 		logger.Error("client API construction failed", slog.Any("err", err))
 
@@ -1687,18 +2425,25 @@ func run() int {
 		return 1
 	}
 
-	awaitShutdown(ctx, hc, apiApp, logger)
+	awaitShutdown(ctx, hc, api, cfg.ShutdownGrace, logger)
 
 	return 0
 }
 
-// awaitShutdown blocks until SIGTERM/SIGINT, then runs the graceful
-// drain sequence: drain dist (so /health 503s and writes return
-// ErrDraining), shut down client API, then stop the cache (which
-// also stops the management HTTP server). A 30s timeout caps the
-// whole sequence so a misbehaving listener can't block forever.
-func awaitShutdown(ctx context.Context, hc *hypercache.HyperCache[backend.DistMemory], apiApp *fiber.App, logger *slog.Logger) {
-	sigs := make(chan os.Signal, 1)
+// awaitShutdown blocks until SIGTERM/SIGINT, then shuts the node down in
+// order: drain (so /readyz answers 503 and writes are refused), keep
+// serving for the grace period so load balancers notice, close the
+// client API, then stop the cache, which also stops the management and
+// peer listeners. A 30s timeout caps the whole sequence so a misbehaving
+// listener can't block forever. A second signal skips the grace period.
+func awaitShutdown(
+	ctx context.Context,
+	hc *hypercache.HyperCache[backend.DistMemory],
+	api *clientAPI,
+	grace time.Duration,
+	logger *slog.Logger,
+) {
+	sigs := make(chan os.Signal, 2)
 	signal.Notify(sigs, syscall.SIGTERM, syscall.SIGINT)
 
 	sig := <-sigs
@@ -1712,7 +2457,16 @@ func awaitShutdown(ctx context.Context, hc *hypercache.HyperCache[backend.DistMe
 		logger.Warn("drain returned error", slog.Any("err", drainErr))
 	}
 
-	err := apiApp.ShutdownWithContext(shutdownCtx)
+	if grace > 0 {
+		select {
+		case <-time.After(grace):
+		case <-sigs:
+			logger.Info("second signal received; skipping the rest of the grace period")
+		case <-shutdownCtx.Done():
+		}
+	}
+
+	err := api.Shutdown(shutdownCtx)
 	if err != nil {
 		logger.Warn("client API shutdown returned error", slog.Any("err", err))
 	}

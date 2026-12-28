@@ -7,15 +7,20 @@ import (
 	"testing"
 
 	"github.com/hyp3rd/hypercache/internal/sentinel"
-	cachev2 "github.com/hyp3rd/hypercache/pkg/cache/v2"
 )
+
+// tieSlack is how far the order of evictions may deviate from the order
+// of writes in tests that go through the wall clock. Keys of different
+// shards written within one clock tick may leave in either order, so a
+// test that writes in a tight loop allows a few positions either way.
+const tieSlack = 16
 
 func TestSharded_ConstructorRejectsBadShardCount(t *testing.T) {
 	t.Parallel()
 
 	cases := []int{0, -1, 3, 5, 7, 17}
 	for _, n := range cases {
-		_, err := NewSharded("lru", 100, n)
+		_, err := NewSharded(AlgorithmLRU, 100, n)
 		if err == nil {
 			t.Errorf("shardCount=%d: expected error, got nil", n)
 		}
@@ -23,7 +28,7 @@ func TestSharded_ConstructorRejectsBadShardCount(t *testing.T) {
 
 	// Valid power-of-two sizes succeed.
 	for _, n := range []int{1, 2, 4, 8, 16, 32, 64} {
-		s, err := NewSharded("lru", 100, n)
+		s, err := NewSharded(AlgorithmLRU, 100, n)
 		if err != nil {
 			t.Errorf("shardCount=%d: unexpected error: %v", n, err)
 		}
@@ -37,7 +42,7 @@ func TestSharded_ConstructorRejectsBadShardCount(t *testing.T) {
 func TestSharded_RejectsNegativeCapacity(t *testing.T) {
 	t.Parallel()
 
-	_, err := NewSharded("lru", -1, 4)
+	_, err := NewSharded(AlgorithmLRU, -1, 4)
 	if !errors.Is(err, sentinel.ErrInvalidCapacity) {
 		t.Errorf("expected ErrInvalidCapacity, got %v", err)
 	}
@@ -47,40 +52,8 @@ func TestSharded_RejectsUnknownAlgorithm(t *testing.T) {
 	t.Parallel()
 
 	_, err := NewSharded("nonexistent_algo", 100, 4)
-	if err == nil {
-		t.Errorf("expected error for unknown algorithm name")
-	}
-}
-
-// TestSharded_RoutesByConcurrentMapHash verifies the cache-locality invariant:
-// keys hash to the same shard via cachev2.Hash, so a key's data shard and
-// eviction shard align under matching shardCount.
-func TestSharded_RoutesByConcurrentMapHash(t *testing.T) {
-	t.Parallel()
-
-	const shardCount = 32
-
-	s, err := NewSharded("lru", 320, shardCount)
-	if err != nil {
-		t.Fatalf("NewSharded: %v", err)
-	}
-
-	// For each test key, verify the routed shard index matches what
-	// cachev2.Hash would route to.
-	for i := range 1000 {
-		key := "key-" + strconv.Itoa(i)
-		expected := cachev2.Hash(key) & (uint32(shardCount) - 1)
-
-		// Inspect via the hash directly — no public accessor on Sharded
-		// for shard index, so we recompute and trust mask consistency.
-		if s.mask != uint32(shardCount-1) {
-			t.Fatalf("Sharded.mask = %d, want %d", s.mask, shardCount-1)
-		}
-
-		got := cachev2.Hash(key) & s.mask
-		if got != expected {
-			t.Errorf("key=%q: routed to shard %d, ConcurrentMap would route to %d", key, got, expected)
-		}
+	if !errors.Is(err, sentinel.ErrAlgorithmNotFound) {
+		t.Errorf("expected ErrAlgorithmNotFound, got %v", err)
 	}
 }
 
@@ -88,22 +61,20 @@ func TestSharded_RoutesByConcurrentMapHash(t *testing.T) {
 func TestSharded_BasicSetGetDelete(t *testing.T) {
 	t.Parallel()
 
-	s, err := NewSharded("lru", 64, 8)
+	s, err := NewSharded(AlgorithmLRU, 256, 8)
 	if err != nil {
 		t.Fatalf("NewSharded: %v", err)
 	}
 
-	// Set across many keys; keys should distribute across shards.
 	for i := range 200 {
 		s.Set("k"+strconv.Itoa(i), i)
 	}
 
-	// Get a recently-set key should succeed.
-	if _, ok := s.Get("k199"); !ok {
-		t.Errorf("Get(k199) missing")
+	value, ok := s.Get("k199")
+	if !ok || value != 199 {
+		t.Errorf("Get(k199) = (%v, %v), want (199, true)", value, ok)
 	}
 
-	// Delete should remove.
 	s.Delete("k199")
 
 	if _, ok := s.Get("k199"); ok {
@@ -111,50 +82,121 @@ func TestSharded_BasicSetGetDelete(t *testing.T) {
 	}
 }
 
-// TestSharded_EvictDistributesAcrossShards verifies the round-robin Evict
-// touches multiple shards rather than draining a single one.
-func TestSharded_EvictDistributesAcrossShards(t *testing.T) {
+// TestSharded_HoldsItsWholeCapacity writes exactly as many keys as the
+// wrapper has room for. None may be dropped: the capacity belongs to the
+// whole, not to each shard in equal parts, and keys never hash evenly.
+func TestSharded_HoldsItsWholeCapacity(t *testing.T) {
 	t.Parallel()
 
-	const shardCount = 4
+	for _, capacity := range []int{10, 100, 1000} {
+		s, err := NewSharded(AlgorithmLRU, capacity, 32)
+		if err != nil {
+			t.Fatalf("NewSharded: %v", err)
+		}
 
-	s, err := NewSharded("lru", 32, shardCount)
+		for i := range capacity {
+			s.Set("key-"+strconv.Itoa(i), i)
+		}
+
+		missing := 0
+
+		for i := range capacity {
+			if _, ok := s.Get("key-" + strconv.Itoa(i)); !ok {
+				missing++
+			}
+		}
+
+		if missing > 0 {
+			t.Errorf("capacity %d: %d of %d keys were dropped although the wrapper was never over capacity", capacity, missing, capacity)
+		}
+	}
+}
+
+// TestSharded_NeverExceedsCapacity writes far more keys than fit and
+// counts what is left.
+func TestSharded_NeverExceedsCapacity(t *testing.T) {
+	t.Parallel()
+
+	const (
+		capacity = 1000
+		writes   = 20 * capacity
+	)
+
+	s, err := NewSharded(AlgorithmLRU, capacity, 32)
 	if err != nil {
 		t.Fatalf("NewSharded: %v", err)
 	}
 
-	// Insert one key per shard (use deterministic keys we can verify routing for).
-	keysPerShard := make(map[uint32][]string)
+	for i := range writes {
+		s.Set("key-"+strconv.Itoa(i), i)
 
-	for i := range 64 {
-		key := "k" + strconv.Itoa(i)
-		shardIdx := cachev2.Hash(key) & uint32(shardCount-1)
-
-		keysPerShard[shardIdx] = append(keysPerShard[shardIdx], key)
-
-		s.Set(key, i)
+		if held := s.tracker.Len(); held > capacity {
+			t.Fatalf("after %d writes the wrapper holds %d keys, capacity is %d", i+1, held, capacity)
+		}
 	}
 
-	// Sanity: all 4 shards received at least one key (deterministic for these keys).
-	if len(keysPerShard) != shardCount {
-		t.Fatalf("test setup: keys hashed to %d shards, want %d", len(keysPerShard), shardCount)
+	if held := s.tracker.Len(); held != capacity {
+		t.Fatalf("after %d writes the wrapper holds %d keys, want exactly %d", writes, held, capacity)
 	}
 
-	// Evict 4 times; we should observe evictions from at least 2 distinct shards
-	// (round-robin should not always drain the same shard).
-	evictedShards := make(map[uint32]struct{})
+	// What survives is the most recently written keys, whichever shard
+	// they landed in.
+	for i := range writes - capacity - tieSlack {
+		if _, ok := s.Get("key-" + strconv.Itoa(i)); ok {
+			t.Fatalf("key %d of %d is still held; only the last %d writes fit", i, writes, capacity)
+		}
+	}
+}
 
-	for range 4 {
-		key, ok := s.Evict()
-		if !ok {
-			break
+// TestSharded_EvictTakesTheOldestKeyOfAnyShard trims the wrapper from
+// outside, the way a cache at capacity does, and measures how many
+// writes old each victim is. With one ordering across all shards every
+// victim is as old as the number of keys held. Picking shards in turn
+// instead evicts keys a handful of writes old from small shards while
+// keys many times older sit in large ones.
+func TestSharded_EvictTakesTheOldestKeyOfAnyShard(t *testing.T) {
+	t.Parallel()
+
+	const (
+		held   = 1000
+		writes = 100 * held
+	)
+
+	// Room for four times the keys the test keeps, so Set never has to
+	// make room itself.
+	s, err := NewSharded(AlgorithmLRU, 4*held, 32)
+	if err != nil {
+		t.Fatalf("NewSharded: %v", err)
+	}
+
+	minAge, maxAge := writes, 0
+
+	for i := range writes {
+		s.Set(strconv.Itoa(i), nil)
+
+		if i < held {
+			continue
 		}
 
-		evictedShards[cachev2.Hash(key)&uint32(shardCount-1)] = struct{}{}
+		key, ok := s.Evict()
+		if !ok {
+			t.Fatalf("write %d: Evict found nothing with %d keys held", i, held+1)
+		}
+
+		written, convErr := strconv.Atoi(key)
+		if convErr != nil {
+			t.Fatalf("unexpected victim %q", key)
+		}
+
+		age := i - written
+
+		minAge = min(minAge, age)
+		maxAge = max(maxAge, age)
 	}
 
-	if len(evictedShards) < 2 {
-		t.Errorf("Evict drained only %d shards in 4 calls; round-robin not distributing", len(evictedShards))
+	if minAge < held-tieSlack || maxAge > held+tieSlack {
+		t.Fatalf("age of evicted keys ranges from %d to %d writes; with %d keys held every victim should be %d writes old",
+			minAge, maxAge, held, held)
 	}
 }
 
@@ -162,7 +204,7 @@ func TestSharded_EvictDistributesAcrossShards(t *testing.T) {
 func TestSharded_EvictReturnsFalseWhenAllEmpty(t *testing.T) {
 	t.Parallel()
 
-	s, err := NewSharded("lru", 32, 8)
+	s, err := NewSharded(AlgorithmLRU, 32, 8)
 	if err != nil {
 		t.Fatalf("NewSharded: %v", err)
 	}
@@ -172,11 +214,63 @@ func TestSharded_EvictReturnsFalseWhenAllEmpty(t *testing.T) {
 	}
 }
 
+// TestSharded_EvictEmptiesEveryAlgorithm fills a wrapper and evicts
+// until it reports empty. Every key written must come back exactly once,
+// whatever the algorithm.
+func TestSharded_EvictEmptiesEveryAlgorithm(t *testing.T) {
+	t.Parallel()
+
+	const keys = 64
+
+	for _, algorithm := range []string{AlgorithmLRU, AlgorithmLFU, AlgorithmClock, AlgorithmCAWOLFU} {
+		t.Run(algorithm, func(t *testing.T) {
+			t.Parallel()
+
+			s, err := NewSharded(algorithm, keys, 8)
+			if err != nil {
+				t.Fatalf("NewSharded: %v", err)
+			}
+
+			for i := range keys {
+				s.Set("key-"+strconv.Itoa(i), i)
+			}
+
+			evicted := drain(t, s)
+			if len(evicted) != keys {
+				t.Fatalf("evicted %d keys before Evict reported empty, want %d", len(evicted), keys)
+			}
+		})
+	}
+}
+
+// drain evicts until the algorithm reports empty and returns the
+// victims. It fails the test when a key is evicted twice.
+func drain(t *testing.T, algorithm IAlgorithm) map[string]struct{} {
+	t.Helper()
+
+	evicted := make(map[string]struct{})
+
+	for {
+		key, ok := algorithm.Evict()
+		if !ok {
+			return evicted
+		}
+
+		if _, twice := evicted[key]; twice {
+			t.Fatalf("key %q was evicted twice", key)
+		}
+
+		evicted[key] = struct{}{}
+	}
+}
+
 // TestSharded_ConcurrentSetAndEvict is the race-safety smoke test.
 func TestSharded_ConcurrentSetAndEvict(t *testing.T) {
 	t.Parallel()
 
-	s, err := NewSharded("lru", 1024, 32)
+	const capacity = 1024
+
+	s, err := NewSharded(AlgorithmLRU, capacity, 32)
 	if err != nil {
 		t.Fatalf("NewSharded: %v", err)
 	}
@@ -202,4 +296,17 @@ func TestSharded_ConcurrentSetAndEvict(t *testing.T) {
 	}
 
 	wg.Wait()
+
+	if held := s.tracker.Len(); held > capacity {
+		t.Fatalf("the wrapper holds %d keys after concurrent writes, capacity is %d", held, capacity)
+	}
+
+	stored := 0
+	for _, values := range s.values {
+		stored += len(values)
+	}
+
+	if stored != s.tracker.Len() {
+		t.Fatalf("%d values are stored for %d tracked keys", stored, s.tracker.Len())
+	}
 }

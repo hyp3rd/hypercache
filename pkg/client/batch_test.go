@@ -2,41 +2,32 @@ package client_test
 
 import (
 	"context"
-	"encoding/base64"
-	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
-	"net/http/httptest"
+	"slices"
 	"testing"
 	"time"
+
+	"github.com/hyp3rd/ewrap"
 
 	"github.com/hyp3rd/hypercache/pkg/client"
 )
 
-// batchStubNode is the canonical node ID the batch fixtures
-// report back. Mirrors the single-key stubNode constant in
-// client_test.go but kept distinct so we can grep batch failures
-// in isolation.
-const batchStubNode = "batch-stub-node"
+// errItemRefused reports a batch item that did not go through.
+var errItemRefused = ewrap.New("batch item refused")
 
-// --- BatchSet ---
-
-// TestClient_BatchSet_Success drives BatchSet's happy path: every
-// item is stored, each per-item result has Err nil and a populated
-// Owners list, and the order of returned results matches the order
-// of input items.
-func TestClient_BatchSet_Success(t *testing.T) {
+// TestBatchSet_Success drives the happy path: every item is stored,
+// results come back in input order with the stored size and owners.
+func TestBatchSet_Success(t *testing.T) {
 	t.Parallel()
 
-	srv := httptest.NewServer(http.HandlerFunc(batchSetSuccessHandler))
-	t.Cleanup(srv.Close)
-
-	c, _ := client.New([]string{srv.URL})
-	t.Cleanup(func() { _ = c.Close() })
+	sc := newStubCluster(t, nodeOne)
+	c := newClient(t, sc.urls())
 
 	results, err := c.BatchSet(context.Background(), []client.BatchSetItem{
 		{Key: "k1", Value: []byte("one"), TTL: time.Minute},
-		{Key: "k2", Value: []byte("two"), TTL: time.Minute},
+		{Key: "k2", Value: []byte("binary\x00two"), TTL: time.Minute},
 		{Key: "k3", Value: []byte("three")},
 	})
 	if err != nil {
@@ -47,111 +38,145 @@ func TestClient_BatchSet_Success(t *testing.T) {
 		t.Fatalf("results length: got %d, want 3", len(results))
 	}
 
-	for i, r := range results {
-		if !r.Stored {
-			t.Errorf("results[%d] (%s): not stored", i, r.Key)
-		}
-
-		if r.Err != nil {
-			t.Errorf("results[%d] (%s): unexpected err %v", i, r.Key, r.Err)
+	for i, want := range []string{"k1", "k2", "k3"} {
+		got := results[i]
+		if got.Key != want || !got.Stored || got.Err != nil || !slices.Equal(got.Owners, []string{nodeOne}) {
+			t.Errorf("results[%d] = %+v, want %s stored on node-1 without an error", i, got, want)
 		}
 	}
 
 	if results[0].Bytes != len("one") {
 		t.Errorf("results[0].Bytes: got %d, want 3", results[0].Bytes)
 	}
+
+	if stored, _ := sc.value("k2"); string(stored) != "binary\x00two" {
+		t.Errorf("the server stored %q for k2", stored)
+	}
 }
 
-// TestClient_BatchSet_PerItemFailure pins that per-item failures
-// surface via the result's Err field (a *StatusError matching the
-// canonical sentinels), while the overall call returns nil error
-// because the HTTP request itself succeeded.
-func TestClient_BatchSet_PerItemFailure(t *testing.T) {
+// TestBatch_SuccessfulItemHasANilError pins that a stored or deleted
+// item's Err is a nil error value. Callers assign it to an error and
+// compare with nil; a nil pointer of a concrete type would make that
+// comparison report a failure for every successful item.
+func TestBatch_SuccessfulItemHasANilError(t *testing.T) {
 	t.Parallel()
 
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
+	sc := newStubCluster(t, nodeOne)
+	c := newClient(t, sc.urls())
+	ctx := context.Background()
 
-		err := json.NewEncoder(w).Encode(map[string]any{
-			jsonResults: []map[string]any{
-				{jsonKey: "ok", jsonStored: true, "bytes": 4, jsonOwners: []string{batchStubNode}},
-				{jsonKey: "drain", jsonStored: false, "code": "DRAINING", "error": "node draining"},
-			},
-			jsonNode: batchStubNode,
-		})
-		if err != nil {
-			t.Fatalf("encode batch response: %v", err)
-		}
-	}))
+	puts, err := c.BatchSet(ctx, []client.BatchSetItem{{Key: "k", Value: []byte("v")}})
+	if err != nil || len(puts) != 1 {
+		t.Fatalf("BatchSet: %v, %+v", err, puts)
+	}
 
-	t.Cleanup(srv.Close)
+	itemErr := asError(puts[0].Err)
+	if itemErr != nil {
+		t.Errorf("BatchSet: the error of a stored item is not nil: %#v", itemErr)
+	}
 
-	c, _ := client.New([]string{srv.URL})
-	t.Cleanup(func() { _ = c.Close() })
+	deletes, err := c.BatchDelete(ctx, []string{"k"})
+	if err != nil || len(deletes) != 1 {
+		t.Fatalf("BatchDelete: %v, %+v", err, deletes)
+	}
 
-	results, err := c.BatchSet(context.Background(), []client.BatchSetItem{
-		{Key: "ok", Value: []byte("good")},
-		{Key: "drain", Value: []byte("bad")},
+	itemErr = asError(deletes[0].Err)
+	if itemErr != nil {
+		t.Errorf("BatchDelete: the error of a deleted item is not nil: %#v", itemErr)
+	}
+}
+
+// asError is what callers do with a per-item Err: hand it on as an
+// error.
+func asError(err error) error { return err }
+
+// TestBatch_PerItemFailure pins that an item the server refused carries
+// its own error, matching the same sentinels a single-key call would,
+// while the call itself succeeds and the other items go through.
+func TestBatch_PerItemFailure(t *testing.T) {
+	t.Parallel()
+
+	sc := newStubCluster(t, nodeOne)
+	c := newClient(t, sc.urls())
+	ctx := context.Background()
+
+	puts, err := c.BatchSet(ctx, []client.BatchSetItem{{Key: "ok", Value: []byte("good")}, {Key: "", Value: []byte("bad")}})
+	if err != nil {
+		t.Fatalf("BatchSet: %v (a refused item must not fail the call)", err)
+	}
+
+	if !puts[0].Stored || puts[0].Err != nil {
+		t.Errorf("puts[0]: want stored, got %+v", puts[0])
+	}
+
+	if puts[1].Stored || !errors.Is(puts[1].Err, client.ErrBadRequest) {
+		t.Errorf("puts[1]: want a bad-request failure, got %+v", puts[1])
+	}
+
+	se, ok := errors.AsType[*client.StatusError](puts[1].Err)
+	if !ok || se.Code != codeBadRequest || se.Message != "missing key" {
+		t.Errorf("puts[1].Err: want the server's code and message as a *StatusError, got %v", puts[1].Err)
+	}
+
+	deletes, err := c.BatchDelete(ctx, []string{"ok", ""})
+	if err != nil {
+		t.Fatalf("BatchDelete: %v", err)
+	}
+
+	if !deletes[0].Deleted || deletes[0].Err != nil {
+		t.Errorf("deletes[0]: want deleted, got %+v", deletes[0])
+	}
+
+	if deletes[1].Deleted || !errors.Is(deletes[1].Err, client.ErrBadRequest) {
+		t.Errorf("deletes[1]: want a bad-request failure, got %+v", deletes[1])
+	}
+}
+
+// TestBatch_EmptyInputSendsNothing pins the no-op contract: an empty
+// input returns an empty result without a request.
+func TestBatch_EmptyInputSendsNothing(t *testing.T) {
+	t.Parallel()
+
+	sc := newStubCluster(t, nodeOne)
+	c := newClient(t, sc.urls())
+	ctx := context.Background()
+
+	puts, putErr := c.BatchSet(ctx, nil)
+	gets, getErr := c.BatchGet(ctx, nil)
+	deletes, deleteErr := c.BatchDelete(ctx, []string{})
+
+	if putErr != nil || getErr != nil || deleteErr != nil {
+		t.Errorf("errors on empty input: %v, %v, %v", putErr, getErr, deleteErr)
+	}
+
+	if puts == nil || gets == nil || deletes == nil || len(puts)+len(gets)+len(deletes) != 0 {
+		t.Errorf("results on empty input: %v, %v, %v; want empty, non-nil slices", puts, gets, deletes)
+	}
+
+	if got := len(sc.nodes[0].requests()); got != 0 {
+		t.Errorf("%d requests were sent for empty batches", got)
+	}
+}
+
+// TestBatchGet_MixedFoundAndMissing covers the usual shape of a bulk
+// read: some keys exist, some do not, and a miss is a result, not an
+// error.
+func TestBatchGet_MixedFoundAndMissing(t *testing.T) {
+	t.Parallel()
+
+	sc := newStubCluster(t, nodeOne)
+	c := newClient(t, sc.urls())
+	ctx := context.Background()
+
+	_, err := c.BatchSet(ctx, []client.BatchSetItem{
+		{Key: "a", Value: []byte("value-a")},
+		{Key: "b", Value: []byte("value-b")},
 	})
 	if err != nil {
-		t.Fatalf("BatchSet: %v (HTTP-level call must not fail)", err)
+		t.Fatalf("BatchSet: %v", err)
 	}
 
-	if !results[0].Stored || results[0].Err != nil {
-		t.Errorf("results[0]: want stored, got %+v", results[0])
-	}
-
-	if results[1].Stored {
-		t.Errorf("results[1]: want stored=false; got true")
-	}
-
-	if !errors.Is(results[1].Err, client.ErrDraining) {
-		t.Errorf("results[1].Err: want errors.Is(_, ErrDraining); got %v", results[1].Err)
-	}
-}
-
-// TestClient_BatchSet_Empty pins the no-op contract: an empty
-// input slice returns an empty result slice and nil error WITHOUT
-// dispatching an HTTP request (the server's batch handler would
-// 400 on an empty items array, but we short-circuit client-side).
-func TestClient_BatchSet_Empty(t *testing.T) {
-	t.Parallel()
-
-	srv := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, _ *http.Request) {
-		t.Fatal("server should not be hit on empty BatchSet input")
-	}))
-
-	t.Cleanup(srv.Close)
-
-	c, _ := client.New([]string{srv.URL})
-	t.Cleanup(func() { _ = c.Close() })
-
-	results, err := c.BatchSet(context.Background(), nil)
-	if err != nil {
-		t.Fatalf("BatchSet nil: %v", err)
-	}
-
-	if len(results) != 0 {
-		t.Errorf("BatchSet nil: want empty slice, got %v", results)
-	}
-}
-
-// --- BatchGet ---
-
-// TestClient_BatchGet_MixedFoundMissing covers the canonical case:
-// some keys exist, some don't. Each result carries the Found flag;
-// Item is populated only when Found=true and carries the value
-// decoded from base64 back to raw bytes.
-func TestClient_BatchGet_MixedFoundMissing(t *testing.T) {
-	t.Parallel()
-
-	srv := httptest.NewServer(http.HandlerFunc(batchGetMixedHandler))
-	t.Cleanup(srv.Close)
-
-	c, _ := client.New([]string{srv.URL})
-	t.Cleanup(func() { _ = c.Close() })
-
-	results, err := c.BatchGet(context.Background(), []string{"a", "missing", "b"})
+	results, err := c.BatchGet(ctx, []string{"a", "missing", "b"})
 	if err != nil {
 		t.Fatalf("BatchGet: %v", err)
 	}
@@ -160,102 +185,38 @@ func TestClient_BatchGet_MixedFoundMissing(t *testing.T) {
 		t.Fatalf("results length: got %d, want 3", len(results))
 	}
 
-	// "a" found
-	if !results[0].Found || results[0].Item == nil {
-		t.Fatalf("results[0] (a): want found, got %+v", results[0])
+	if !results[0].Found || results[0].Item == nil || string(results[0].Item.Value) != "value-a" {
+		t.Fatalf("results[0] (a): want found with value-a, got %+v", results[0])
 	}
 
-	if string(results[0].Item.Value) != "value-a" {
-		t.Errorf("results[0].Item.Value: got %q, want value-a", results[0].Item.Value)
+	if results[0].Item.Version != 1 || results[0].Item.Node != nodeOne || results[0].Item.Key != "a" {
+		t.Errorf("results[0].Item = %+v, want version 1 served by node-1", results[0].Item)
 	}
 
-	if results[0].Item.Version != 7 {
-		t.Errorf("results[0].Item.Version: got %d, want 7", results[0].Item.Version)
+	if results[1].Key != "missing" || results[1].Found || results[1].Item != nil {
+		t.Errorf("results[1] (missing): want not found, got %+v", results[1])
 	}
 
-	if results[0].Item.Node != batchStubNode {
-		t.Errorf("results[0].Item.Node: got %q, want %s", results[0].Item.Node, batchStubNode)
-	}
-
-	// "missing" not found
-	if results[1].Found || results[1].Item != nil {
-		t.Errorf("results[1] (missing): want !found, got %+v", results[1])
-	}
-
-	// "b" found
 	if !results[2].Found || string(results[2].Item.Value) != "value-b" {
 		t.Errorf("results[2] (b): want found with value-b, got %+v", results[2])
 	}
 }
 
-// TestClient_BatchGet_Empty pins the empty-input no-op shape.
-func TestClient_BatchGet_Empty(t *testing.T) {
+// TestBatchDelete_Success drives the happy path; deleting a key that is
+// not there is reported as deleted, like the single-key call.
+func TestBatchDelete_Success(t *testing.T) {
 	t.Parallel()
 
-	srv := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, _ *http.Request) {
-		t.Fatal("server should not be hit on empty BatchGet input")
-	}))
+	sc := newStubCluster(t, nodeOne)
+	c := newClient(t, sc.urls())
+	ctx := context.Background()
 
-	t.Cleanup(srv.Close)
-
-	c, _ := client.New([]string{srv.URL})
-	t.Cleanup(func() { _ = c.Close() })
-
-	results, err := c.BatchGet(context.Background(), nil)
+	err := c.Set(ctx, "a", []byte("v"), 0)
 	if err != nil {
-		t.Fatalf("BatchGet nil: %v", err)
+		t.Fatalf("Set: %v", err)
 	}
 
-	if len(results) != 0 {
-		t.Errorf("BatchGet nil: want empty slice, got %v", results)
-	}
-}
-
-// --- BatchDelete ---
-
-// TestClient_BatchDelete_Success drives the happy path; every key
-// is deleted idempotently. Per-item Err must stay nil.
-func TestClient_BatchDelete_Success(t *testing.T) {
-	t.Parallel()
-
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/v1/cache/batch/delete" {
-			http.Error(w, "wrong route", http.StatusNotFound)
-
-			return
-		}
-
-		var req struct {
-			Keys []string `json:"keys"`
-		}
-
-		_ = json.NewDecoder(r.Body).Decode(&req)
-
-		results := make([]map[string]any, 0, len(req.Keys))
-		for _, k := range req.Keys {
-			results = append(results, map[string]any{
-				jsonKey: k, "deleted": true,
-				jsonOwners: []string{batchStubNode},
-			})
-		}
-
-		w.Header().Set("Content-Type", "application/json")
-
-		err := json.NewEncoder(w).Encode(map[string]any{
-			jsonResults: results,
-			jsonNode:    batchStubNode,
-		})
-		if err != nil {
-			t.Fatalf("encode batch delete response: %v", err)
-		}
-	}))
-
-	t.Cleanup(srv.Close)
-
-	c, _ := client.New([]string{srv.URL})
-	t.Cleanup(func() { _ = c.Close() })
-
-	results, err := c.BatchDelete(context.Background(), []string{"a", "b", "c"})
+	results, err := c.BatchDelete(ctx, []string{"a", "never-existed"})
 	if err != nil {
 		t.Fatalf("BatchDelete: %v", err)
 	}
@@ -265,192 +226,160 @@ func TestClient_BatchDelete_Success(t *testing.T) {
 			t.Errorf("results[%d] (%s): not deleted: %+v", i, r.Key, r)
 		}
 	}
+
+	if _, ok := sc.value("a"); ok {
+		t.Error("the key is still stored after BatchDelete")
+	}
 }
 
-// TestClient_BatchDelete_PerItemFailure pins the cluster-draining
-// case mid-batch: the call still returns nil error, but the
-// affected items carry an Err matching ErrDraining.
-func TestClient_BatchDelete_PerItemFailure(t *testing.T) {
+// TestBatch_RequestLevelFailure pins what happens when the batch route
+// itself fails: the call returns an error and no per-item results.
+func TestBatch_RequestLevelFailure(t *testing.T) {
 	t.Parallel()
 
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
+	srv := handlerServer(t, func(w http.ResponseWriter, _ *http.Request) {
+		writeError(w, http.StatusInternalServerError, codeInternal, "the world is on fire")
+	})
 
-		err := json.NewEncoder(w).Encode(map[string]any{
-			jsonResults: []map[string]any{
-				{jsonKey: "ok", "deleted": true, jsonOwners: []string{batchStubNode}},
-				{jsonKey: "drain", "deleted": false, "code": "DRAINING", "error": "node draining"},
+	c := newClient(t, []string{srv.URL})
+
+	results, err := c.BatchSet(context.Background(), []client.BatchSetItem{{Key: "k", Value: []byte("v")}})
+	if !errors.Is(err, client.ErrAllEndpointsFailed) || !errors.Is(err, client.ErrInternal) {
+		t.Errorf("want ErrAllEndpointsFailed wrapping ErrInternal, got %v", err)
+	}
+
+	if results != nil {
+		t.Errorf("results on a failed call: %+v", results)
+	}
+}
+
+// drainingPair returns a two-node cluster whose first node is draining.
+// With perItem set that node answers a batch write with 200 and
+// DRAINING on every item, instead of failing the batch as a whole.
+func drainingPair(t *testing.T, perItem bool) *stubCluster {
+	t.Helper()
+
+	sc := newStubCluster(t, "draining", "healthy")
+	node := sc.node(t, "draining")
+	node.draining.Store(true)
+	node.perItemDraining.Store(perItem)
+
+	return sc
+}
+
+// TestBatch_DrainingNodeIsRoutedAround pins that a batch write is
+// served by another node when the first one is draining, for both ways
+// a node can say so: failing the batch with 503 DRAINING, or answering
+// 200 with DRAINING on every item.
+func TestBatch_DrainingNodeIsRoutedAround(t *testing.T) {
+	t.Parallel()
+
+	for _, perItem := range []bool{false, true} {
+		c := newClient(t, drainingPair(t, perItem).urls())
+
+		// Several rounds, so the draining node is met first at least once.
+		for round := range 4 {
+			err := writeAndDeleteBatch(c)
+			if err != nil {
+				t.Errorf("per-item=%v round %d: %v", perItem, round, err)
+			}
+		}
+	}
+}
+
+// writeAndDeleteBatch runs one batch set and one batch delete and
+// reports the first item, or call, that did not go through.
+func writeAndDeleteBatch(c *client.Client) error {
+	ctx := context.Background()
+
+	puts, err := c.BatchSet(ctx, []client.BatchSetItem{{Key: "a", Value: []byte("1")}, {Key: "b", Value: []byte("2")}})
+	if err != nil {
+		return fmt.Errorf("BatchSet: %w", err)
+	}
+
+	for _, r := range puts {
+		if !r.Stored || r.Err != nil {
+			return fmt.Errorf("%w: %s: %+v", errItemRefused, r.Key, r)
+		}
+	}
+
+	deletes, err := c.BatchDelete(ctx, []string{"a", "b"})
+	if err != nil {
+		return fmt.Errorf("BatchDelete: %w", err)
+	}
+
+	for _, r := range deletes {
+		if !r.Deleted || r.Err != nil {
+			return fmt.Errorf("%w: %s: %+v", errItemRefused, r.Key, r)
+		}
+	}
+
+	return nil
+}
+
+// TestBatch_EveryNodeDraining pins the outcome when no node takes the
+// write: the call fails as draining instead of returning a slice in
+// which every item failed.
+func TestBatch_EveryNodeDraining(t *testing.T) {
+	t.Parallel()
+
+	for _, perItem := range []bool{false, true} {
+		sc := drainingPair(t, perItem)
+		healthy := sc.node(t, "healthy")
+		healthy.draining.Store(true)
+		healthy.perItemDraining.Store(perItem)
+
+		c := newClient(t, sc.urls())
+		ctx := context.Background()
+
+		puts, err := c.BatchSet(ctx, []client.BatchSetItem{{Key: "a", Value: []byte("1")}})
+		if !errors.Is(err, client.ErrDraining) || !errors.Is(err, client.ErrAllEndpointsFailed) || puts != nil {
+			t.Errorf("per-item=%v: BatchSet = %+v, %v; want a draining failure of every endpoint", perItem, puts, err)
+		}
+
+		deletes, err := c.BatchDelete(ctx, []string{"a"})
+		if !errors.Is(err, client.ErrDraining) || !errors.Is(err, client.ErrAllEndpointsFailed) || deletes != nil {
+			t.Errorf("per-item=%v: BatchDelete = %+v, %v; want a draining failure of every endpoint", perItem, deletes, err)
+		}
+
+		// Reads are served by a draining node.
+		_, err = c.BatchGet(ctx, []string{"a"})
+		if err != nil {
+			t.Errorf("per-item=%v: BatchGet on draining nodes: %v", perItem, err)
+		}
+	}
+}
+
+// TestBatch_PartlyDrainingAnswerIsReturned pins the boundary: when only
+// some items report DRAINING the node did take part of the batch, so
+// the answer is returned with its per-item errors.
+func TestBatch_PartlyDrainingAnswerIsReturned(t *testing.T) {
+	t.Parallel()
+
+	srv := handlerServer(t, func(w http.ResponseWriter, _ *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]any{
+			jsonResults: []stubBatchPutResult{
+				{Key: "ok", Stored: true, Bytes: 4, Owners: []string{nodeOne}},
+				{Key: "late", Error: msgDraining, Code: codeDraining},
 			},
-			jsonNode: batchStubNode,
+			jsonNode: nodeOne,
 		})
-		if err != nil {
-			t.Fatalf("encode batch delete response: %v", err)
-		}
-	}))
-
-	t.Cleanup(srv.Close)
-
-	c, _ := client.New([]string{srv.URL})
-	t.Cleanup(func() { _ = c.Close() })
-
-	results, err := c.BatchDelete(context.Background(), []string{"ok", "drain"})
-	if err != nil {
-		t.Fatalf("BatchDelete: %v", err)
-	}
-
-	if !errors.Is(results[1].Err, client.ErrDraining) {
-		t.Errorf("results[1].Err: want errors.Is(_, ErrDraining); got %v", results[1].Err)
-	}
-}
-
-// --- HTTP-level failure ---
-
-// TestClient_Batch_HTTPLevelFailureSurfacesError pins what happens
-// when the batch endpoint itself returns 5xx (vs the per-item
-// failure mode above). The method returns a non-nil error
-// satisfying errors.Is(err, client.ErrInternal); no per-item
-// results come back.
-func TestClient_Batch_HTTPLevelFailureSurfacesError(t *testing.T) {
-	t.Parallel()
-
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		body, err := json.Marshal(map[string]string{
-			"code": "INTERNAL", "error": "the world is on fire",
-		})
-		if err != nil {
-			t.Fatalf("marshal HTTP-level failure response: %v", err)
-		}
-
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusInternalServerError)
-
-		_, _ = w.Write(body)
-	}))
-
-	t.Cleanup(srv.Close)
-
-	c, _ := client.New([]string{srv.URL})
-	t.Cleanup(func() { _ = c.Close() })
-
-	_, err := c.BatchSet(context.Background(), []client.BatchSetItem{
-		{Key: "k", Value: []byte("v")},
 	})
 
-	// 5xx + only one endpoint configured → wrapped with ErrAllEndpointsFailed.
-	if !errors.Is(err, client.ErrAllEndpointsFailed) {
-		t.Errorf("want ErrAllEndpointsFailed, got %v", err)
-	}
+	c := newClient(t, []string{srv.URL})
 
-	if !errors.Is(err, client.ErrInternal) {
-		t.Errorf("want errors.Is(_, ErrInternal); got %v", err)
-	}
-}
-
-// --- fixture helpers ---
-
-// batchSetSuccessHandler answers POST /v1/cache/batch/put with one
-// stored=true result per input item, base64-decoding the wire value
-// to verify the SDK is sending the right shape. Extracted from the
-// test body so the test function stays under the cognitive-
-// complexity cap.
-func batchSetSuccessHandler(w http.ResponseWriter, r *http.Request) {
-	if r.URL.Path != "/v1/cache/batch/put" || r.Method != http.MethodPost {
-		http.Error(w, "wrong route", http.StatusNotFound)
-
-		return
-	}
-
-	var req struct {
-		Items []struct {
-			Key           string `json:"key"`
-			Value         string `json:"value"`
-			ValueEncoding string `json:"value_encoding"`
-			TTLMs         int64  `json:"ttl_ms"`
-		} `json:"items"`
-	}
-
-	_ = json.NewDecoder(r.Body).Decode(&req)
-
-	results := make([]map[string]any, 0, len(req.Items))
-	for _, it := range req.Items {
-		decoded, decodeErr := base64.StdEncoding.DecodeString(it.Value)
-		if decodeErr != nil {
-			results = append(results, map[string]any{
-				jsonKey: it.Key, jsonStored: false,
-				"code": "BAD_REQUEST", "error": "value not base64",
-			})
-
-			continue
-		}
-
-		results = append(results, map[string]any{
-			jsonKey: it.Key, jsonStored: true,
-			"bytes":    len(decoded),
-			jsonOwners: []string{batchStubNode},
-		})
-	}
-
-	w.Header().Set("Content-Type", "application/json")
-
-	body, err := json.Marshal(map[string]any{
-		jsonResults: results,
-		jsonNode:    batchStubNode,
+	results, err := c.BatchSet(context.Background(), []client.BatchSetItem{
+		{Key: "ok", Value: []byte("good")}, {Key: "late", Value: []byte("bad")},
 	})
-	if err != nil {
-		http.Error(w, "marshal: "+err.Error(), http.StatusInternalServerError)
-
-		return
+	if err != nil || len(results) != 2 {
+		t.Fatalf("BatchSet = %+v, %v; want both results", results, err)
 	}
 
-	_, _ = w.Write(body)
-}
-
-// batchGetMixedHandler answers POST /v1/cache/batch/get with
-// per-key results. Keys named "missing" return found=false; all
-// other keys return a base64-encoded "value-<key>" with version=7.
-func batchGetMixedHandler(w http.ResponseWriter, r *http.Request) {
-	if r.URL.Path != "/v1/cache/batch/get" {
-		http.Error(w, "wrong route", http.StatusNotFound)
-
-		return
+	if !results[0].Stored || results[0].Err != nil {
+		t.Errorf("results[0]: want stored, got %+v", results[0])
 	}
 
-	var req struct {
-		Keys []string `json:"keys"`
+	if results[1].Stored || !errors.Is(results[1].Err, client.ErrDraining) {
+		t.Errorf("results[1]: want a draining failure, got %+v", results[1])
 	}
-
-	_ = json.NewDecoder(r.Body).Decode(&req)
-
-	results := make([]map[string]any, 0, len(req.Keys))
-
-	for _, k := range req.Keys {
-		if k == "missing" {
-			results = append(results, map[string]any{jsonKey: k, "found": false})
-
-			continue
-		}
-
-		results = append(results, map[string]any{
-			jsonKey:          k,
-			"found":          true,
-			"value":          base64.StdEncoding.EncodeToString([]byte("value-" + k)),
-			"value_encoding": "base64",
-			"version":        7,
-			jsonOwners:       []string{batchStubNode},
-		})
-	}
-
-	w.Header().Set("Content-Type", "application/json")
-
-	body, err := json.Marshal(map[string]any{
-		jsonResults: results,
-		jsonNode:    batchStubNode,
-	})
-	if err != nil {
-		http.Error(w, "marshal: "+err.Error(), http.StatusInternalServerError)
-
-		return
-	}
-
-	_, _ = w.Write(body)
 }

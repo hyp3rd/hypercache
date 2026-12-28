@@ -34,8 +34,9 @@ inject the header for live "Try it out" calls.
   and a base64-encoded value.
 * Batch endpoints always emit base64 values for binary safety.
 * Errors carry the canonical `ErrorResponse` shape with stable
-  machine-readable `code` strings (`BAD_REQUEST`, `NOT_FOUND`,
-  `DRAINING`, `INTERNAL`, `UNAUTHORIZED`).
+  machine-readable `code` strings (`BAD_REQUEST`, `UNAUTHORIZED`,
+  `FORBIDDEN`, `NOT_FOUND`, `NO_ROUTE`, `DRAINING`, `QUORUM_FAILED`,
+  `CLUSTER_TOO_SMALL`, `INTERNAL`).
 
 ## Interactive reference
 

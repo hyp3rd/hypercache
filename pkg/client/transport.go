@@ -1,275 +1,534 @@
 package client
 
 import (
+	"bytes"
 	"context"
-	"crypto/rand"
-	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
-	mathrand "math/rand/v2"
+	"net"
 	"net/http"
-	"sync"
+	"time"
 )
 
-// httpErrorStatusFloor is the HTTP status threshold at and above
-// which a response counts as an error and gets routed through
-// classifyResponse. Standard "4xx and 5xx are errors" convention.
-const httpErrorStatusFloor = 400
+const (
+	// defaultHTTPTimeout bounds one attempt against one endpoint when
+	// the client owns its HTTP client. It is long for a cache command
+	// on purpose: the caller's context is what bounds a call, and this
+	// only keeps a goroutine from waiting on a silent node forever.
+	defaultHTTPTimeout = 10 * time.Second
 
-// errBodyTruncateLen caps how much of a non-canonical error body
-// we surface in StatusError.Message. Long enough to capture a
-// meaningful prefix from an LB's HTML error page; short enough to
-// keep logs sane.
-const errBodyTruncateLen = 256
+	// Connection pool of the client's own transport. The client talks
+	// to a handful of nodes and its callers overlap, so each node gets
+	// room for one idle connection per concurrent caller: with the
+	// net/http default of two per host, every burst above two callers
+	// dials and then discards a connection per request.
+	poolIdleConnsPerHost = 256
+	poolIdleConns        = 1024
+	// poolIdleTimeout is shorter than the server's keep-alive timeout
+	// (60 s), so the client retires an idle connection before the
+	// server can close it under a request that is being written.
+	poolIdleTimeout = 45 * time.Second
+	// poolDialTimeout bounds a connection attempt. Nodes sit on the
+	// same network as their clients; one that has not accepted within
+	// this is better skipped than waited for.
+	poolDialTimeout   = 5 * time.Second
+	poolDialKeepAlive = 30 * time.Second
 
-// contentTypeJSON is the Content-Type / Accept value the SDK uses
-// for JSON request bodies. Kept as a const so a typo can't drift
-// individual call sites apart.
-const contentTypeJSON = "application/json"
+	// errBodyLimit caps how much of a non-2xx body is read. The
+	// server's envelope is a few hundred bytes; anything longer is some
+	// other system's error page.
+	errBodyLimit = 64 << 10
+	// errMessageLimit caps how much of a body that is not the envelope
+	// ends up in StatusError.Message.
+	errMessageLimit = 256
+	// drainLimit is how much unread response the client swallows to
+	// hand a connection back to the pool instead of closing it.
+	drainLimit = 256 << 10
+	// preallocLimit is the largest response the client sizes a buffer
+	// for from the Content-Length alone. Past it the buffer grows with
+	// the bytes that actually arrive, so a wrong or hostile length
+	// cannot reserve memory by itself.
+	preallocLimit = 16 << 20
+	// readWindow is how much of a preallocated buffer one read fills.
+	readWindow = 32 << 10
+	// inlinePlan is the number of endpoints a call can line up without
+	// allocating.
+	inlinePlan = 16
 
-// failoverShuffler is the pluggable random source the do() path uses
-// to randomize endpoint order. Wrapped in a struct so tests can
-// inject a deterministic sequence (see useStaticOrder in tests).
-type failoverShuffler struct {
-	mu  sync.Mutex
-	rng *mathrand.Rand
+	contentTypeJSON  = "application/json"
+	contentTypeBytes = "application/octet-stream"
+
+	headerAuthorization = "Authorization"
+	headerContentType   = "Content-Type"
+	headerAccept        = "Accept"
+	headerLocation      = "Location"
+	// headerIdempotent marks a request net/http may resend by itself
+	// when a reused connection turns out to be dead. Set to an empty
+	// value list, it is honored without being written on the wire.
+	headerIdempotent = "X-Idempotency-Key"
+)
+
+// request describes one API call, independent of the endpoint that ends
+// up serving it.
+type request struct {
+	method string
+	// path is the route with its query string, starting with a slash.
+	path string
+	// body is sent when hasBody is set; an empty body is still a body.
+	body        []byte
+	hasBody     bool
+	contentType string
+	accept      string
+	// key, when set, sends the request to the nodes that own it first.
+	key string
+	// idempotent says that delivering the request twice leaves the
+	// cluster as delivering it once does. Only such a request goes to
+	// another endpoint after a failure that may have reached the first.
+	idempotent bool
+	// discard drops the response body instead of returning it.
+	discard bool
+	// maxBody caps the response body; zero means no cap.
+	maxBody int64
+	// inspect, when set, vets the body of a 2xx answer. An error it
+	// returns is treated as that endpoint's answer.
+	inspect func(body []byte) error
 }
 
-// newFailoverShuffler seeds a per-Client PCG so different Client
-// instances in the same process don't all pick the same endpoint
-// order. Crypto-seeded once at construction — fast and avoids the
-// time-based seeding collisions clients sometimes fall into.
-func newFailoverShuffler() *failoverShuffler {
-	var seed [16]byte
+// newTransport returns the transport of a client that owns its HTTP
+// client: net/http's defaults with a pool sized for this workload.
+func newTransport() *http.Transport {
+	dialer := &net.Dialer{Timeout: poolDialTimeout, KeepAlive: poolDialKeepAlive}
 
-	_, err := rand.Read(seed[:])
+	return &http.Transport{
+		Proxy:                 http.ProxyFromEnvironment,
+		DialContext:           dialer.DialContext,
+		ForceAttemptHTTP2:     true,
+		MaxIdleConns:          poolIdleConns,
+		MaxIdleConnsPerHost:   poolIdleConnsPerHost,
+		IdleConnTimeout:       poolIdleTimeout,
+		TLSHandshakeTimeout:   poolDialTimeout,
+		ExpectContinueTimeout: time.Second,
+	}
+}
+
+// refuseRedirect makes the HTTP client hand a redirect back as the
+// response instead of following it.
+func refuseRedirect(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+
+// do sends req to the cluster and returns the body of the answer.
+//
+// It walks the endpoints in the order plan gives, skipping the ones
+// that failed recently while others remain, and stops at the first
+// answer that settles the call: a success, or a failure every endpoint
+// would repeat. When the caller's context ends, the call ends with it.
+func (c *Client) do(ctx context.Context, req *request) ([]byte, error) {
+	err := c.ready(ctx)
 	if err != nil {
-		// Should be impossible — crypto/rand failing means the
-		// system is in deep trouble. Fall back to a sensible
-		// non-zero seed so the client still works.
-		seed = [16]byte{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}
+		return nil, err
 	}
 
-	src := mathrand.NewPCG(
-		binary.LittleEndian.Uint64(seed[:8]),
-		binary.LittleEndian.Uint64(seed[8:]),
+	auth, err := c.authorization(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	var (
+		planBuf, lateBuf [inlinePlan]*endpoint
+		failures         []error
 	)
 
-	// Crypto-seeded math/rand is exactly the standard recipe for a
-	// non-security-critical shuffle: we want unpredictable initial
-	// state across processes (so a fleet of clients doesn't all
-	// pick endpoint 0 first) without paying crypto/rand's per-call
-	// cost on the hot path. The seed comes from crypto/rand;
-	// downstream randomness has no security property attached.
-	// #nosec G404 -- failover shuffle, not security-critical; seeded from crypto/rand
-	return &failoverShuffler{rng: mathrand.New(src)}
-}
+	plan := c.view.Load().plan(req.key, c.nextRotation(), planBuf[:0])
+	resting := lateBuf[:0]
 
-// order returns a randomized index permutation of length n. The
-// permutation is fresh per call so two concurrent goroutines don't
-// share the same order and synchronize on the same endpoint.
-func (s *failoverShuffler) order(n int) []int {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	for i, ep := range plan {
+		verdict := ep.admit(&c.clock)
+		if verdict == admitDown {
+			resting = append(resting, ep)
 
-	out := make([]int, n)
-	for i := range out {
-		out[i] = i
+			continue
+		}
+
+		// A probe may not take the whole call with it while another
+		// endpoint could still serve it.
+		limited := verdict == admitProbe && (i < len(plan)-1 || len(resting) > 0)
+
+		body, settled, attemptErr := c.attempt(ctx, ep, req, auth, limited)
+		if settled {
+			return body, attemptErr
+		}
+
+		failures = append(failures, attemptErr)
 	}
 
-	s.rng.Shuffle(n, func(i, j int) { out[i], out[j] = out[j], out[i] })
+	// Nothing in good standing served the call. The endpoints that
+	// were skipped are the last resort: the reason they were skipped
+	// may be over.
+	for i, ep := range resting {
+		body, settled, attemptErr := c.attempt(ctx, ep, req, auth, i < len(resting)-1)
+		if settled {
+			return body, attemptErr
+		}
+
+		failures = append(failures, attemptErr)
+	}
+
+	return nil, &allEndpointsError{failures: failures}
+}
+
+// ready reports why a call cannot start, if it cannot.
+func (c *Client) ready(ctx context.Context) error {
+	if ctx == nil {
+		return fmt.Errorf("%w: %w", ErrBadRequest, errNilContext)
+	}
+
+	if c.closed.Load() {
+		return ErrClosed
+	}
+
+	err := ctx.Err()
+	if err != nil {
+		return fmt.Errorf("hypercache: %w", err)
+	}
+
+	return nil
+}
+
+// authorization returns the Authorization value the auth option in
+// effect supplies, or the empty string when there is none.
+func (c *Client) authorization(ctx context.Context) (string, error) {
+	if c.tokens == nil {
+		return c.authHeader, nil
+	}
+
+	return c.tokens.authorization(ctx)
+}
+
+// tokenAfterRefusal returns the Authorization value to repeat a request
+// with after the cache refused the one it was sent with, or the empty
+// string when the request should not be repeated: the answer was not a
+// 401, the client's credential is not a token it can renew, or the
+// refused token was fresh.
+func (c *Client) tokenAfterRefusal(ctx context.Context, sent string, err error) string {
+	if c.tokens == nil || err == nil {
+		return ""
+	}
+
+	answer, answered := errors.AsType[*StatusError](err)
+	if !answered || answer.HTTPStatus != http.StatusUnauthorized || !c.tokens.reject(sent) {
+		return ""
+	}
+
+	fresh, tokenErr := c.tokens.authorization(ctx)
+	if tokenErr != nil || fresh == sent {
+		return ""
+	}
+
+	return fresh
+}
+
+// attempt sends req to one endpoint. settled reports that the call is
+// over, with body and err as its result; otherwise err is this
+// endpoint's failure and the call moves on.
+func (c *Client) attempt(
+	ctx context.Context,
+	ep *endpoint,
+	req *request,
+	auth string,
+	limited bool,
+) ([]byte, bool, error) {
+	attemptCtx, cancel := probeContext(ctx, limited)
+	body, err := c.roundTrip(attemptCtx, ep, req, auth)
+
+	// A token the cache has stopped accepting is replaced and the same
+	// endpoint asked once more: nothing is wrong with the endpoint.
+	if fresh := c.tokenAfterRefusal(attemptCtx, auth, err); fresh != "" {
+		body, err = c.roundTrip(attemptCtx, ep, req, fresh)
+	}
+
+	cancel()
+
+	if err == nil {
+		ep.markHealthy()
+
+		return body, true, nil
+	}
+
+	ctxErr := ctx.Err()
+
+	retry := c.learn(ep, ctxErr, err)
+	if retry == retryNever {
+		return nil, true, err
+	}
+
+	failure := &endpointError{endpoint: ep.url, err: err}
+
+	if ctxErr != nil {
+		return nil, true, callerGone(ctxErr, failure)
+	}
+
+	if retry == retryIfIdempotent && !req.idempotent {
+		return nil, true, failure
+	}
+
+	c.logger.Debug(
+		"client failover",
+		slog.String("endpoint", ep.url),
+		slog.String("method", req.method),
+		slog.Any("err", failure),
+	)
+
+	return nil, false, failure
+}
+
+// learn records what a failed attempt says about its endpoint and
+// returns how the call may continue. ctxErr is the state of the
+// caller's context after the attempt.
+//
+// An endpoint that answered is judged by its answer. One that had not
+// answered when the caller's context ended is not blamed for a caller
+// that cancelled, and is blamed for an expired deadline only when that
+// repeats.
+func (c *Client) learn(ep *endpoint, ctxErr, err error) retryClass {
+	retry, health := classify(err)
+	_, answered := errors.AsType[*StatusError](err)
+
+	switch {
+	case ctxErr != nil && !answered:
+		if retry != retryNever && errors.Is(ctxErr, context.DeadlineExceeded) {
+			ep.markSlow(c.clock.now())
+		}
+
+	case health == healthGood:
+		ep.markHealthy()
+	case health == healthBad:
+		ep.markFailed(c.clock.now())
+	default:
+	}
+
+	return retry
+}
+
+// callerGone builds the result of a call whose context ended during an
+// attempt: the context's error, with the attempt it interrupted.
+func callerGone(ctxErr error, failure *endpointError) error {
+	if errors.Is(failure, ctxErr) {
+		return fmt.Errorf("hypercache: %w", failure)
+	}
+
+	return fmt.Errorf("hypercache: %w: %w", ctxErr, failure)
+}
+
+// probeContext returns the context for one attempt. A limited attempt
+// gets at most half of the time the call has left, and no more than
+// probeTimeout, so that what remains can go to another endpoint.
+func probeContext(ctx context.Context, limited bool) (context.Context, context.CancelFunc) {
+	if !limited {
+		return ctx, func() {}
+	}
+
+	budget := probeTimeout
+
+	deadline, ok := ctx.Deadline()
+	if ok {
+		budget = min(budget, time.Until(deadline)/2)
+	}
+
+	return context.WithTimeout(ctx, budget)
+}
+
+// roundTrip performs one HTTP exchange with ep and returns the body of
+// a 2xx answer. Any other outcome is an error: a *StatusError for an
+// answer, the transport's error otherwise.
+func (c *Client) roundTrip(ctx context.Context, ep *endpoint, req *request, auth string) ([]byte, error) {
+	httpReq, err := newHTTPRequest(ctx, ep, req, auth)
+	if err != nil {
+		return nil, &terminalError{err: err}
+	}
+
+	resp, err := c.http.Do(httpReq)
+	if err != nil {
+		return nil, fmt.Errorf("send request: %w", err)
+	}
+
+	defer drainAndClose(resp)
+
+	if resp.StatusCode < http.StatusOK || resp.StatusCode >= statusRedirectFloor {
+		return nil, statusErrorFrom(resp)
+	}
+
+	body, err := readBody(resp, req)
+	if err != nil {
+		return nil, fmt.Errorf("read response: %w", err)
+	}
+
+	if req.inspect != nil {
+		err = req.inspect(body)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	return body, nil
+}
+
+// newHTTPRequest builds the request for one endpoint. The body is a
+// bytes.Reader, which gives the request a known Content-Length and lets
+// net/http rewind it when it has to resend.
+func newHTTPRequest(ctx context.Context, ep *endpoint, req *request, auth string) (*http.Request, error) {
+	var body io.Reader
+
+	if req.hasBody {
+		body = bytes.NewReader(req.body)
+	}
+
+	httpReq, err := http.NewRequestWithContext(ctx, req.method, ep.url+req.path, body)
+	if err != nil {
+		return nil, fmt.Errorf("build %s request for %s: %w", req.method, ep.url, err)
+	}
+
+	if req.contentType != "" {
+		httpReq.Header.Set(headerContentType, req.contentType)
+	}
+
+	if req.accept != "" {
+		httpReq.Header.Set(headerAccept, req.accept)
+	}
+
+	// Credentials from a seed URL belong to that seed and are used only
+	// when no auth option speaks for the whole cluster.
+	if auth == "" {
+		auth = ep.auth
+	}
+
+	if auth != "" {
+		httpReq.Header.Set(headerAuthorization, auth)
+	}
+
+	if req.idempotent && req.method != http.MethodGet {
+		httpReq.Header[headerIdempotent] = nil
+	}
+
+	return httpReq, nil
+}
+
+// readBody reads the body of a 2xx answer as req asks for it.
+func readBody(resp *http.Response, req *request) ([]byte, error) {
+	if req.discard {
+		return nil, nil
+	}
+
+	source := io.Reader(resp.Body)
+
+	if req.maxBody > 0 {
+		if resp.ContentLength > req.maxBody {
+			return nil, errBodyTooLarge
+		}
+
+		source = io.LimitReader(resp.Body, req.maxBody+1)
+	}
+
+	body, err := readAll(source, resp.ContentLength)
+	if err != nil {
+		return nil, err
+	}
+
+	if req.maxBody > 0 && int64(len(body)) > req.maxBody {
+		return nil, errBodyTooLarge
+	}
+
+	return body, nil
+}
+
+// readAll reads source to its end. When the announced length is known
+// and plausible it reads into one buffer of that size instead of
+// growing one by doubling: for a large value that is the difference
+// between one copy of it and several.
+//
+// The buffer is filled readWindow bytes at a time. Handing the whole of
+// a large buffer to one read is slower than reading it in windows: in
+// the benchmarks a 1 MiB value took about a third longer that way.
+func readAll(source io.Reader, announced int64) ([]byte, error) {
+	if announced < 0 || announced > preallocLimit {
+		body, err := io.ReadAll(source)
+		if err != nil {
+			return nil, fmt.Errorf("read body: %w", err)
+		}
+
+		return body, nil
+	}
+
+	body := make([]byte, announced)
+
+	for filled := 0; filled < len(body); {
+		n, err := io.ReadFull(source, body[filled:min(filled+readWindow, len(body))])
+		if err != nil {
+			return nil, fmt.Errorf("read body of %d bytes: %w", announced, err)
+		}
+
+		filled += n
+	}
+
+	return body, nil
+}
+
+// drainAndClose reads what is left of a response body, within reason,
+// and closes it. A body read to its end lets the connection go back to
+// the pool.
+func drainAndClose(resp *http.Response) {
+	_, _ = io.CopyN(io.Discard, resp.Body, drainLimit)
+	_ = resp.Body.Close()
+}
+
+// statusErrorFrom turns a non-2xx answer into a *StatusError. The code
+// is taken from the body only when the body is the server's envelope;
+// what a proxy or another service answered keeps an empty code.
+func statusErrorFrom(resp *http.Response) *StatusError {
+	out := &StatusError{HTTPStatus: resp.StatusCode}
+
+	if resp.StatusCode < statusClientErrorFloor {
+		out.Message = "redirect to " + redirectTarget(resp) + " not followed"
+
+		return out
+	}
+
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, errBodyLimit))
+
+	var envelope errorEnvelope
+
+	err := json.Unmarshal(body, &envelope)
+	if err != nil || envelope.Code == "" {
+		out.Message = truncate(string(body), errMessageLimit)
+
+		return out
+	}
+
+	out.Code = envelope.Code
+	out.Message = envelope.Error
+	out.Details = envelope.Details
 
 	return out
 }
 
-// do dispatches a request against the cluster with random-pick
-// failover (F2 from RFC 0003). On transport failure or retryable
-// status code (5xx / 503 draining) it walks to the next endpoint.
-// On 4xx (auth, scope, not-found, bad-request) it returns
-// immediately — those answers are deterministic and won't change
-// on another endpoint.
-//
-// Returns an *http.Response on success; the caller is responsible
-// for draining + closing the body. On exhaustive failure returns
-// an error wrapping ErrAllEndpointsFailed with the last status seen.
-func (c *Client) do(
-	ctx context.Context,
-	method, path string,
-	body io.Reader,
-	headers map[string]string,
-) (*http.Response, error) {
-	endpoints := c.currentEndpoints()
-	if len(endpoints) == 0 {
-		return nil, ErrNoEndpoints
-	}
-
-	// Cache the body bytes once if there is one — http.NewRequest
-	// consumes the io.Reader, so retries against the next endpoint
-	// need a fresh reader. We only buffer if there's a body; nil
-	// reader stays nil.
-	var bodyBytes []byte
-
-	if body != nil {
-		buffered, err := io.ReadAll(body)
-		if err != nil {
-			return nil, fmt.Errorf("buffer request body: %w", err)
-		}
-
-		bodyBytes = buffered
-	}
-
-	c.failoverRandMu.Lock()
-
-	order := c.failoverRand.order(len(endpoints))
-	c.failoverRandMu.Unlock()
-
-	var lastErr error
-
-	for _, i := range order {
-		endpoint := endpoints[i]
-
-		resp, err := c.tryOnce(ctx, endpoint, method, path, bodyBytes, headers)
-		if err == nil {
-			return resp, nil
-		}
-
-		if !isRetryable(err) {
-			return nil, err
-		}
-
-		c.logger.Debug(
-			"client failover",
-			slog.String("endpoint", endpoint),
-			slog.String("method", method),
-			slog.String("path", path),
-			slog.Any("err", err),
-		)
-
-		lastErr = err
-	}
-
-	return nil, fmt.Errorf("%w (%d endpoints tried): %w", ErrAllEndpointsFailed, len(endpoints), lastErr)
-}
-
-// tryOnce dispatches a single request against the given endpoint.
-// Errors here are either *StatusError (4xx/5xx response) or a raw
-// transport error (connection refused, TLS failure, etc.). The
-// caller's failover policy (isRetryable) decides whether to move on.
-func (c *Client) tryOnce(
-	ctx context.Context,
-	endpoint, method, path string,
-	bodyBytes []byte,
-	headers map[string]string,
-) (*http.Response, error) {
-	var body io.Reader
-
-	if bodyBytes != nil {
-		body = newRepeatableReader(bodyBytes)
-	}
-
-	req, err := http.NewRequestWithContext(ctx, method, endpoint+path, body)
+// redirectTarget names where a redirect points, without anything that
+// could be a secret: credentials, query string and fragment are left
+// out.
+func redirectTarget(resp *http.Response) string {
+	target, err := resp.Location()
 	if err != nil {
-		return nil, fmt.Errorf("build %s %s: %w", method, path, err)
+		return "an unreadable location"
 	}
 
-	for k, v := range headers {
-		req.Header.Set(k, v)
-	}
-
-	resp, err := c.http.Do(req)
-	if err != nil {
-		return nil, fmt.Errorf("dispatch %s %s to %s: %w", method, path, endpoint, err)
-	}
-
-	// 4xx and 5xx need classification; pass them up through the
-	// classify path on the caller's side. Successful responses
-	// (200, 204) flow through unchanged so the caller can decode
-	// the body.
-	if resp.StatusCode >= httpErrorStatusFloor {
-		return nil, classifyResponse(resp)
-	}
-
-	return resp, nil
+	return target.Scheme + "://" + target.Host + target.EscapedPath()
 }
 
-// currentEndpoints returns the working endpoint list, falling back
-// to seeds when the refresh loop has produced an empty view. The
-// fallback covers the partition-during-refresh case from RFC 0003
-// open question 5: if all known endpoints are unreachable, the
-// seeds remain as a permanent recovery anchor.
-func (c *Client) currentEndpoints() []string {
-	snap := c.endpoints.Load()
-	if snap == nil || len(*snap) == 0 {
-		return c.seeds
-	}
-
-	return *snap
-}
-
-// classifyResponse parses the cache's error envelope and returns a
-// typed *StatusError. Consumes the response body. Falls back to a
-// status-line-only StatusError when the body doesn't parse — that
-// should only happen if a load balancer returns its own non-JSON
-// 5xx ahead of the cache.
-func classifyResponse(resp *http.Response) error {
-	body, _ := io.ReadAll(resp.Body)
-	defer closeBody(resp)
-
-	var env errorEnvelope
-
-	parseErr := json.Unmarshal(body, &env)
-	if parseErr != nil || env.Code == "" {
-		// Body wasn't a canonical error envelope — keep the raw
-		// status and message as a best-effort StatusError.
-		return &StatusError{
-			HTTPStatus: resp.StatusCode,
-			Code:       "",
-			Message:    truncate(string(body), errBodyTruncateLen),
-		}
-	}
-
-	return &StatusError{
-		HTTPStatus: resp.StatusCode,
-		Code:       env.Code,
-		Message:    env.Error,
-		Details:    env.Details,
-	}
-}
-
-// truncate caps a string for safe inclusion in error messages — we
-// don't want a 5MB body crashing logs. 256 chars is enough to
-// capture the meaningful prefix of a structured error and most
-// stack-trace summaries.
+// truncate caps a string taken from a response for use in an error.
 func truncate(s string, n int) string {
 	if len(s) <= n {
 		return s
 	}
 
 	return s[:n] + "..."
-}
-
-// newRepeatableReader returns an io.Reader over a byte slice. Used
-// for failover retries since http.NewRequest consumes the original
-// reader; we need a fresh reader for each attempt.
-func newRepeatableReader(b []byte) io.Reader {
-	return &repeatableReader{data: b}
-}
-
-type repeatableReader struct {
-	data []byte
-	pos  int
-}
-
-func (r *repeatableReader) Read(p []byte) (int, error) {
-	if r.pos >= len(r.data) {
-		return 0, io.EOF
-	}
-
-	n := copy(p, r.data[r.pos:])
-
-	r.pos += n
-
-	return n, nil
 }

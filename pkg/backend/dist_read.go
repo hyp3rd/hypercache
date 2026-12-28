@@ -25,9 +25,29 @@ type ownerRead struct {
 // getImpl is the business logic for Get, separated so the public Get
 // stays a thin tracing/latency wrapper.
 func (dm *DistMemory) getImpl(ctx context.Context, key string) (*cache.Item, bool) {
+	if len(key) > MaxDistKeyBytes {
+		return nil, false // no such key can have been stored
+	}
+
+	// Below its minimum cluster size a node cannot know that what it
+	// holds is current: the other side of a partition may have replaced
+	// or deleted it. A miss is always a correct answer from a cache.
+	if dm.refuseBelowMinimum() {
+		return nil, false
+	}
+
 	if dm.readConsistency == ConsistencyOne { // fast local path
 		if item, ok := dm.loadLocal(key); ok {
 			return item, true
+		}
+
+		// An owner that has caught up with its peers answers for itself:
+		// ONE asks one owner, and this is one. Walking the other owners
+		// on every miss would make the commonest read of a cache, a
+		// miss, the most expensive one. While the node is still pulling
+		// its data after a start, the walk below finds what it lacks.
+		if dm.hydrated.Load() && dm.ring != nil && dm.ring.Owns(key, dm.localNode.ID) {
+			return nil, false
 		}
 	}
 
@@ -44,9 +64,18 @@ func (dm *DistMemory) getImpl(ctx context.Context, key string) (*cache.Item, boo
 }
 
 // readOwner asks one owner — this node or a remote one — what it holds
-// for key.
+// for key, for a read that counts answers toward a consistency level.
+//
+// An owner still pulling its data back after a start does not answer: it
+// has forgotten the writes it acknowledged before, and counting it would
+// let a read reach its level without reaching any node that still holds
+// them. That goes for this node as much as for a peer.
 func (dm *DistMemory) readOwner(ctx context.Context, key string, owner cluster.NodeID) ownerRead {
 	if owner == dm.localNode.ID {
+		if !dm.hydrated.Load() {
+			return ownerRead{owner: owner}
+		}
+
 		if item, ok := dm.loadLocal(key); ok {
 			return ownerRead{owner: owner, state: item, reached: true}
 		}
@@ -73,14 +102,16 @@ func (dm *DistMemory) readOwner(ctx context.Context, key string, owner cluster.N
 	return ownerRead{owner: owner, state: item, deleted: !found && item != nil, reached: true}
 }
 
-// getOne serves a ConsistencyOne read that missed locally by asking the
-// other owners in ring order until one of them has an answer.
+// getOne serves a ConsistencyOne read this node cannot answer by itself:
+// it is not an owner of the key, or it is an owner still pulling its
+// data after a start. It asks the owners in ring order until one of them
+// has an answer.
 //
-// A clean miss on one owner is not final: the walk continues, which is
-// what lets a node that restarted empty serve — and re-learn — keys its
-// peers still hold. A tombstone is final. An item older than a tombstone
-// this node holds is a stale copy: that owner is sent the tombstone and
-// the walk moves on.
+// A clean miss on one owner is not final here: the walk continues, which
+// is what lets a node that restarted empty serve - and re-learn - keys
+// its peers still hold. A tombstone is final. An item older than a
+// tombstone this node holds is a stale copy: that owner is sent the
+// tombstone and the walk moves on.
 func (dm *DistMemory) getOne(ctx context.Context, key string, owners []cluster.NodeID) (*cache.Item, bool) {
 	isOwner := slices.Contains(owners, dm.localNode.ID)
 	primaryReached := owners[0] == dm.localNode.ID
@@ -224,23 +255,40 @@ func (dm *DistMemory) getWithConsistency(ctx context.Context, key string, owners
 	return newest.state, true
 }
 
-// readOwnersInOrder asks owners one at a time, in ring order, and stops
-// as soon as enough of them have answered.
+// readOwnersInOrder asks owners one at a time and stops as soon as
+// enough of them have answered. This node goes first when it is an
+// owner, because its answer costs no round trip; the others follow in
+// ring order.
 func (dm *DistMemory) readOwnersInOrder(ctx context.Context, key string, owners []cluster.NodeID, needed int) []ownerRead {
 	reads := make([]ownerRead, 0, len(owners))
 	reached := 0
 
-	for _, owner := range owners {
-		read := dm.readOwner(ctx, key, owner)
+	local := slices.Index(owners, dm.localNode.ID)
+	if local >= 0 {
+		read := dm.readOwner(ctx, key, owners[local])
 
 		reads = append(reads, read)
 
 		if read.reached {
 			reached++
 		}
+	}
 
+	for idx, owner := range owners {
 		if reached >= needed {
 			break
+		}
+
+		if idx == local {
+			continue
+		}
+
+		read := dm.readOwner(ctx, key, owner)
+
+		reads = append(reads, read)
+
+		if read.reached {
+			reached++
 		}
 	}
 
@@ -323,6 +371,10 @@ func (dm *DistMemory) repairBehind(ctx context.Context, reads []ownerRead, newes
 
 		if read.state == nil && newest.deleted {
 			continue // nothing there to delete
+		}
+
+		if read.state == nil {
+			dm.metrics.replicaGetMiss.Add(1) // an owner without a key another owner holds
 		}
 
 		if read.state != nil && !newestStamp.supersedes(stampOf(read.state)) {

@@ -10,31 +10,32 @@ HyperCache is a **thread-safe** **high-performance** cache implementation in `Go
 
 It is optimized for performance and flexibility:
 
-- Tunable expiration and eviction intervals (or fully proactive eviction when the eviction interval is set to `0`).
+- Tunable expiration and eviction intervals (or eviction on the write path when the eviction interval is set to `0`).
 - Debounced & coalesced expiration trigger channel to avoid thrashing.
 - Non-blocking manual `TriggerEviction(context.Context)` signal.
-- Serializer‑aware memory accounting (item size reflects the backend serialization format when available).
+- A capacity that is honored: the in-memory cache never stays above it, and what it evicts is what the selected algorithm ranks lowest.
+- Exact byte accounting for the in-memory backend when a maximum cache size is set.
 - Multiple eviction algorithms with the ability to register custom ones.
 - Multiple stats collectors (default histogram) and middleware hooks.
 
-It ships with a default [histogram stats collector](./stats/stats.go) and several eviction algorithms. You can register new ones by implementing the [Eviction Algorithm interface](./eviction/eviction.go):
+It ships with a default [histogram stats collector](./pkg/stats/histogramcollector.go) and several eviction algorithms. You can register new ones by implementing the [Eviction Algorithm interface](./pkg/eviction/eviction.go) and passing a registry to `WithEvictionAlgorithmRegistry` (see [Eviction algorithms](#eviction-algorithms)):
 
-- [Recently Used (LRU) eviction algorithm](./eviction/lru.go)
-- [The Least Frequently Used (LFU) algorithm](./eviction/lfu.go)
-- [Cache-Aware Write-Optimized LFU (CAWOLFU)](./eviction/cawolfu.go)
-- [The Adaptive Replacement Cache (ARC) algorithm](./eviction/arc.go) — Experimental (not enabled by default)
-- [The clock eviction algorithm](./eviction/clock.go)
+- [Least recently written (`lru`)](./pkg/eviction/policy_lru.go)
+- [Least frequently written (`lfu`)](./pkg/eviction/policy_lfu.go)
+- [Second chance (`clock`)](./pkg/eviction/policy_clock.go)
+- [Cache-Aware Write-Optimized LFU (`cawolfu`)](./pkg/eviction/cawolfu.go) — currently evicts in the same order as `lru`
+- [Adaptive Replacement Cache (ARC)](./pkg/eviction/arc.go) — experimental and not selectable by name
 
 ### Features
 
 - Thread-safe & lock‑optimized (sharded map + worker pool)
-- High-performance (low allocations on hot paths, pooled items, serializer‑aware sizing)
+- High-performance (low allocations on hot paths, pooled items, values sized only when a size limit asks for it)
 - Multiple backends (extensible): 1. [In-memory](./pkg/backend/inmemory.go) 1. [Redis](./pkg/backend/redis.go) 1. [Redis Cluster](./pkg/backend/redis_cluster.go)
 - Item expiration & proactive expiration triggering (debounced/coalesced)
-- Background or proactive (interval = 0) eviction using pluggable algorithms
+- Background or write-path (interval = 0) eviction using pluggable algorithms
 - Manual, non-blocking eviction triggering (`TriggerEviction()`)
-- Maximum cache size (bytes) & capacity (item count) controls
-- Serializer‑aware size accounting for consistent memory tracking across backends
+- Maximum cache size (bytes) & capacity (item count) controls for the in-memory backend
+- Backends that manage their own capacity (Redis, Redis Cluster, the distributed backend) are left to do so
 - Stats collection (histogram by default) + pluggable collectors
 - Middleware-friendly service wrapper (logging, metrics, tracing, custom)
 - Zero-cost if an interval is disabled (tickers are only created when > 0)
@@ -46,11 +47,19 @@ You can enable a lightweight management HTTP server to inspect and control a run
 Add the option when creating the config:
 
 ```go
-cfg := hypercache.NewConfig[backend.InMemory](constants.InMemoryBackend)
+cfg, err := hypercache.NewConfig[backend.InMemory](hypercache.InMemoryBackend)
+if err != nil {
+    log.Fatal(err)
+}
+
 cfg.HyperCacheOptions = append(cfg.HyperCacheOptions,
     hypercache.WithManagementHTTP[backend.InMemory]("127.0.0.1:9090"),
 )
-hc, _ := hypercache.New(context.Background(), hypercache.GetDefaultManager(), cfg)
+
+hc, err := hypercache.New(context.Background(), hypercache.GetDefaultManager(), cfg)
+if err != nil {
+    log.Fatal(err)
+}
 ```
 
 Endpoints (subject to change):
@@ -60,13 +69,13 @@ Endpoints (subject to change):
 - GET /config – sanitized runtime config (now includes replication + virtual node settings when using DistMemory)
 - GET /dist/metrics – distributed backend forwarding / replication counters (DistMemory only)
 - GET /dist/owners?key=K – current ring owners (IDs) for key K (DistMemory only, debug)
-- GET /internal/merkle – Merkle tree snapshot (DistMemory experimental anti-entropy)
-- GET /internal/keys – Full key enumeration (debug / anti-entropy fallback; expensive)
+- GET /internal/keys/after – one page of a node's keys, on the peer port (behind the cluster-wide key listing)
 - GET /cluster/members – membership snapshot (id, address, state, incarnation, replication factor, virtual nodes)
 - GET /cluster/ring – ring vnode hashes (debug / diagnostics)
 - POST /evict – trigger eviction cycle
 - POST /trigger-expiration – trigger expiration scan
-- POST /clear – clear all items
+- POST /clear – clear all items (on the distributed backend: on every node of the cluster)
+- POST /cluster/decommission – take this node out of the cluster for good, handing its keys over first (DistMemory only)
 
 Bind to 127.0.0.1 by default and wrap with an auth function via `WithMgmtAuth` for production use.
 
@@ -108,10 +117,18 @@ For a complete list of examples, refer to the [examples](./examples/README.md) d
 
 ### Observability (OpenTelemetry)
 
-HyperCache provides optional OpenTelemetry middleware for tracing and metrics.
+HyperCache provides optional middleware for tracing, metrics and logging.
 
-- Tracing: wrap the service with `middleware.NewOTelTracingMiddleware` using a `trace.Tracer`.
-- Metrics: wrap with `middleware.NewOTelMetricsMiddleware` using a `metric.Meter`.
+- Tracing: wrap the service with `middleware.NewOTelTracingMiddleware` using a `trace.Tracer`. A failed call
+  ends its span with status Error.
+- Metrics: wrap with `middleware.NewOTelMetricsMiddleware` using a `metric.Meter`. It records
+  `hypercache.operation.duration` (seconds), with the attributes `cache.operation` and `cache.outcome`
+  (`hit`, `miss`, `partial`, `ok`, `error`), and the histograms `hypercache.operation.keys`,
+  `hypercache.operation.items`, `hypercache.operation.failed_keys` and `hypercache.key.size`. Keys and values
+  are never attributes, so the number of series does not grow with the data.
+- Logging: `middleware.NewSlogLoggingMiddleware` (or `NewLoggingMiddleware` for a `Printf`-style logger)
+  writes one record per call: the operation, the key length or count, the outcome and the elapsed time, at
+  Error level when the call failed. Values are never logged; keys only with `middleware.WithKeyLogging()`.
 
 Example wiring:
 
@@ -126,21 +143,58 @@ Use your preferred OpenTelemetry SDK setup for exporters and processors in produ
 
 ### Eviction algorithms
 
-Available algorithm names you can pass to `WithEvictionAlgorithm`:
+Algorithm names you can pass to `WithEvictionAlgorithm` (matched without regard to case):
 
-- "lru" — Least Recently Used (default)
-- "lfu" — Least Frequently Used (with LRU tie-breaker for equal frequencies)
-- "clock" — Second-chance clock
-- "cawolfu" — Cache-Aware Write-Optimized LFU
-- "arc" — Adaptive Replacement Cache (experimental; not registered by default)
+- "lru" — evicts the item that was written longest ago (default of `NewInMemoryWithDefaults`)
+- "lfu" — evicts the item that was written the fewest times, the oldest among equals (default of `NewConfig`)
+- "clock" — second chance: first in, first out, sparing once an item that was written again while it waited
+- "cawolfu" — Cache-Aware Write-Optimized LFU; currently evicts in the same order as "lru"
 
-Note: ARC is experimental and isn’t included in the default registry. If you choose to use it, register it manually or enable it explicitly in your build.
+`New` returns an error for a name that is not registered. ARC (`pkg/eviction/arc.go`) is experimental and not registered.
+
+**The algorithms see writes, not reads.** Reading an item with `Get` does not protect it from eviction: "lru" is least recently *written*, and "lfu" counts writes. Reads are kept off the eviction path on purpose, so that a `Get` never takes the eviction lock; see [RFC 0001](docs/rfcs/0001-backend-owned-eviction.md) for the measurements behind that choice.
+
+#### Capacity
+
+The capacity is the number of items the cache holds (`backend.WithCapacity`, `SetCapacity`). A capacity of `0` means unlimited: nothing is evicted and nothing is tracked.
+
+- With an eviction interval of `0` the cache evicts as part of the write that takes it over its capacity: after a `Set` it holds at most `capacity` items. Goroutines that write at the same moment evict exactly as many items as they added, never more; while such writes are in flight the count can be above the capacity by their number.
+- With an interval the cache may hold more than its capacity between two passes; after each pass it is back within it. `WithMaxEvictionCount` bounds the work of one pass, in which case getting back within capacity can take several passes.
+- `SetCapacity` evicts down to a smaller capacity before it returns.
+
+What is evicted is what the algorithm ranks lowest in the whole cache. The cache tracks every key it stores and removes a key from the tracker exactly when the item leaves the cache, so no item can escape eviction and no evicted key lingers in the tracker.
+
+Capacity and eviction apply to the in-memory backend. The Redis, Redis Cluster and distributed backends decide for themselves what to drop (`backend.EvictionOwner`); the cache neither tracks their keys nor evicts from them.
+
+#### Size limit
+
+`WithMaxCacheSize` limits the cache by the size of its values in bytes. While it is set, every value is sized when it is stored, `Allocation()` reports the exact total, and a write that would exceed the limit is rejected with `hypercache.ErrCacheFull` (nothing is evicted to make room). Replacing a value counts only the difference in size. Strings and byte slices count their length, values implementing `encoding.BinaryMarshaler` or `SizeBytes() int` report their own size, and everything else is measured by its CBOR encoding.
+
+Without a size limit values are not sized at all: `Allocation()` and `Item.Size` stay `0`, and storing a value costs no encoding.
 
 #### Sharded eviction (default since v0.5.0)
 
-The configured algorithm is wrapped by a 32-shard router (`pkg/eviction/sharded.go`) that uses the same key hash as `ConcurrentMap` — so a key's data shard and eviction shard line up. This eliminates the global mutex contention single-instance algorithms (LRU/LFU/Clock/CAWOLFU) suffer from. Total capacity is honored within ±32 (one slot of slack per shard), and items evict per-shard rather than in strict global LRU/LFU order.
+Eviction state is spread over 32 shards, each with its own lock, using the same key hash as `ConcurrentMap`, so writers of different keys do not queue up behind one eviction lock. Sharding does not change what the capacity means: it is the capacity of the whole cache, not of each shard, and the victim is the lowest-ranked key of all shards.
 
-Use `WithEvictionShardCount(1)` to disable sharding when you need strict-global ordering at the cost of single-mutex contention. Pass any other positive power of two to tune (e.g. `WithEvictionShardCount(64)`).
+The order of writes across shards is taken from the clock, so two keys in different shards written within one clock tick may be evicted in either order, and concurrent writers that evict at the same moment each take one of the lowest-ranked keys rather than queue for the very lowest. Use `WithEvictionShardCount(1)` when you need the exact order at the cost of a single lock. Pass any other positive power of two to tune (e.g. `WithEvictionShardCount(64)`).
+
+#### Custom eviction algorithms
+
+Implement `eviction.IAlgorithm`, register it with a registry and hand the registry to the cache:
+
+```go
+registry := eviction.NewAlgorithmRegistry() // comes with lru, lfu, clock, cawolfu
+registry.Register("mine", func(capacity int) (eviction.IAlgorithm, error) {
+    return newMine(capacity), nil
+})
+
+config.HyperCacheOptions = append(config.HyperCacheOptions,
+    hypercache.WithEvictionAlgorithmRegistry[backend.InMemory](registry),
+    hypercache.WithEvictionAlgorithm[backend.InMemory]("mine"),
+)
+```
+
+The cache tracks keys only: it passes a `nil` value to `Set` and never calls `Get`. A registered algorithm runs as a single instance (it is not sharded) and is built for the capacity of the cache. It is never asked to hold more keys than that: once it is full, a write of a new key evicts first, also when an eviction interval is set.
 
 ## API
 
@@ -156,13 +210,18 @@ if err != nil {
 For fine‑grained control use `NewConfig` + `New`:
 
 ```golang
-config := hypercache.NewConfig[backend.InMemory](constants.InMemoryBackend)
+config, err := hypercache.NewConfig[backend.InMemory](hypercache.InMemoryBackend)
+if err != nil {
+    fmt.Fprintln(os.Stderr, err)
+    return
+}
+
 config.HyperCacheOptions = []hypercache.Option[backend.InMemory]{
     hypercache.WithEvictionInterval[backend.InMemory](time.Minute * 5),
-    hypercache.WithEvictionAlgorithm[backend.InMemory]("cawolfu"),
+    hypercache.WithEvictionAlgorithm[backend.InMemory]("lfu"),
     hypercache.WithExpirationTriggerDebounce[backend.InMemory](250 * time.Millisecond),
     hypercache.WithMaxEvictionCount[backend.InMemory](100),
-    hypercache.WithMaxCacheSize[backend.InMemory](64 * 1024 * 1024), // 64 MiB logical cap
+    hypercache.WithMaxCacheSize[backend.InMemory](64 * 1024 * 1024), // 64 MiB of values
 }
 config.InMemoryOptions = []backend.Option[backend.InMemory]{ backend.WithCapacity[backend.InMemory](10) }
 
@@ -171,25 +230,36 @@ if err != nil {
     fmt.Fprintln(os.Stderr, err)
     return
 }
+defer cache.Stop(context.Background())
+
+err = cache.Set(context.Background(), "key", "value", time.Hour)
+if errors.Is(err, hypercache.ErrCacheFull) {
+    // the value does not fit under the size limit
+}
 ```
+
+The backend names (`hypercache.InMemoryBackend`, `RedisBackend`, `RedisClusterBackend`, `DistMemoryBackend`), the errors (`hypercache.ErrKeyNotFound`, `ErrCacheFull`, …) and the sort fields (`hypercache.SortByKey`, …) are exported by the root package; code outside this module does not need, and cannot import, the `internal` packages.
 
 ### Advanced options quick reference
 
 | Option                          | Purpose                                                                                           |
 | ------------------------------- | ------------------------------------------------------------------------------------------------- |
-| `WithEvictionInterval`          | Periodic eviction loop; set to `0` for proactive per-write eviction.                              |
+| `WithEvictionInterval`          | Periodic eviction loop; set to `0` to evict as part of the write that exceeds the capacity.       |
 | `WithExpirationInterval`        | Periodic scan for expired items.                                                                  |
-| `WithExpirationTriggerBuffer`   | Buffer size for coalesced expiration trigger channel.                                             |
+| `WithExpirationTriggerBuffer`   | Kept for compatibility; no effect (at most one expiration request is ever pending).               |
 | `WithExpirationTriggerDebounce` | Drop rapid-fire triggers within a window.                                                         |
-| `WithEvictionAlgorithm`         | Select eviction algorithm (lru, lfu, clock, cawolfu, arc\*).                                      |
+| `WithEvictionAlgorithm`         | Select eviction algorithm (lru, lfu, clock, cawolfu, or one you registered).                      |
+| `WithEvictionAlgorithmRegistry` | Registry the algorithm name is looked up in; use it to add algorithms of your own.                |
 | `WithEvictionShardCount`        | Number of eviction-algorithm shards (default 32; 1 disables sharding).                            |
-| `WithMaxEvictionCount`          | Cap number of items evicted per cycle.                                                            |
-| `WithMaxCacheSize`              | Max cumulative serialized item size (bytes).                                                      |
+| `WithMaxEvictionCount`          | Cap number of items evicted per background pass (default `0`: as many as needed).                 |
+| `WithMaxCacheSize`              | Max total size of the stored values in bytes (in-memory backend); also turns on size accounting.  |
 | `WithStatsCollector`            | Choose stats collector implementation.                                                            |
 | `WithManagementHTTP`            | Start optional management HTTP server.                                                            |
 | `WithDistReplication`           | (DistMemory) Set replication factor (owners per key).                                             |
 | `WithDistVirtualNodes`          | (DistMemory) Virtual nodes per physical node for consistent hashing.                              |
-| `WithDistMerkleChunkSize`       | (DistMemory) Keys per Merkle leaf chunk (power-of-two recommended).                               |
+| `WithDistMerkleLeaves`          | (DistMemory) Slices the key space is cut into for anti-entropy (default 4096).                    |
+| `WithDistCapacity`              | (DistMemory) Items a node holds at most, primaries and replicas together (0 = no bound).          |
+| `WithDistHydration`             | (DistMemory) Whether a starting node pulls its data from peers before reporting ready.            |
 | `WithDistMerkleAutoSync`        | (DistMemory) Interval for background Merkle sync (<=0 disables).                                  |
 | `WithDistMerkleAutoSyncPeers`   | (DistMemory) Limit peers synced per auto-sync tick (0=all).                                       |
 | `WithDistListKeysCap`           | (DistMemory) Cap number of keys fetched via fallback enumeration.                                 |
@@ -199,8 +269,6 @@ if err != nil {
 | `WithDistTombstoneSweep`        | (DistMemory) Interval to run tombstone compaction (<=0 disables).                                 |
 | `WithDistHTTPLimits`            | (DistMemory) Body / response / timeout / concurrency caps for the dist HTTP server + auto-client. |
 | `WithDistHTTPAuth`              | (DistMemory) Bearer-token auth (`Token`) plus optional `ServerVerify` / `ClientSign` hooks.       |
-
-\*ARC is experimental (not registered by default).
 
 ### Type-safe access (`Typed[V]`)
 
@@ -226,199 +294,161 @@ for the design and the v3 deep-generics roadmap.
 
 ### Redis / Redis Cluster notes
 
-When using Redis or Redis Cluster, item size accounting uses the configured serializer (e.g. msgpack) to align in-memory and remote representations. Provide the serializer via backend options (`WithSerializer` / `WithClusterSerializer`).
+Redis and Redis Cluster manage their own memory: the cache does not track their keys, evict from them, or account for the size of their values, so `WithMaxCacheSize`, the capacity and the eviction options have no effect with these backends. Configure `maxmemory` and an eviction policy on the server instead.
+
+Both backends need Redis 6.0 or later and store each item as one Redis string named `<namespace>:<key>`, with the item's expiration as the key's own TTL. Nothing else is written: there is no index of keys to fall out of step when Redis expires or evicts an item.
+
+```go
+store, err := redis.New( // pkg/backend/redis; pkg/backend/rediscluster for a cluster
+    redis.WithAddr("cache.internal:6379"),
+    redis.WithPassword(password),
+    redis.WithTLSConfig(&tls.Config{MinVersion: tls.VersionTLS12}), // without it the connection is plaintext
+)
+
+hc, err := hypercache.New(ctx, hypercache.GetDefaultManager(), &hypercache.Config[backend.Redis]{
+    BackendType: "redis",
+    RedisOptions: []backend.Option[backend.Redis]{
+        backend.WithRedisClient(store.Client),
+        backend.WithRedisNamespace("sessions"), // default: "hypercache"
+    },
+})
+```
+
+**Namespace.** `WithRedisNamespace` / `WithRedisClusterNamespace` name the cache. `Count`, `List` and `Clear` only see the string keys under `<namespace>:`, so a database can be shared with other applications and with other caches. Give every cache its own namespace, and do not let one namespace be the start of another up to a colon (`app` also owns the keys of `app:sessions`).
+
+**Expiration.** The TTL has millisecond resolution and is rounded up; `0` means no expiry. Writing an item replaces the TTL of the item it overwrites. Expiry and eviction are left to Redis (`maxmemory-policy`).
+
+**Cost.** `Set`, `Get` and `Remove` are one command and one round trip. `Count`, `List` and `Clear` scan the database for the namespace, so their cost grows with the number of keys in the database, not in the cache: keep them off hot paths.
+
+| Operation          | Redis                                   | Redis Cluster                                                      |
+| ------------------ | --------------------------------------- | ------------------------------------------------------------------ |
+| `Set`, `Get`       | 1 command                               | 1 command                                                          |
+| `Remove` of n keys | 1 command per 1000 keys, 1 round trip   | n commands, 1 pipeline per master                                  |
+| `Count`            | 1 scan step per ~1000 keys in the DB    | the same on every master, in parallel                              |
+| `List`             | scan, then 1 read per 1000 items        | scan of every master, then n reads, 1 pipeline per master          |
+| `Clear`            | scan, with 1 delete per scan step       | scan of every master, with 1 pipeline of deletes per scan step     |
+
+**Redis Cluster.** No command or transaction of the backend addresses more than one hash slot, so the keys of a cache spread over all masters. A hash tag in a key (`{user42}:profile`) places it as usual; a hash tag in the namespace confines the whole cache to one slot.
+
+**Values.** A read returns what was written for these types, whatever the serializer: `[]byte`, `string`, `bool`, `int`, `int8`…`int64`, `uint`, `uint8`…`uint64`, `float32`, `float64`. Every other value goes through the serializer (`WithSerializer` / `WithClusterSerializer`):
+
+| Serializer                                  | A struct or map comes back as                    | Numbers inside it      |
+| ------------------------------------------- | ------------------------------------------------ | ---------------------- |
+| `backend.NewJSONSerializer()` (the default) | `map[string]any`, slices as `[]any`              | `float64`              |
+| `backend.NewTypedJSONSerializer[V]()`       | `V` — use it with `hypercache.NewTyped[T, V]`    | as declared in `V`     |
+| your own `backend.Serializer`               | whatever it decodes into the `*any` it is given  | up to the serializer   |
+
+A named type such as `time.Duration` is not one of the listed types and goes through the serializer too. The cache measures the size of every value with the configured serializer.
+
+**Errors.** `Set`, `Remove`, `List` and `Clear` return the go-redis error, wrapped. `Get` and `Count` cannot return one and report a miss and zero. Code that uses a backend directly can call `GetE` and `CountE` on `*backend.Redis` / `*backend.RedisCluster` for the reason; `backend.ErrInvalidRedisRecord` in that error marks a key holding something this backend did not write.
 
 **Refer to [config.go](./config.go) for complete option definitions and the GoDoc on pkg.go.dev for an exhaustive API reference.**
 
 ## Usage
 
-### Distributed In‑Process Backend (Experimental)
+### Distributed backend (DistMemory)
 
-The experimental in‑process distributed backend `DistMemory` (feature branch: `feat/distributed-backend`) simulates a small cluster inside a single process using a consistent hash ring with virtual nodes, replication, quorum consistency, forwarding, replica fan‑out, rebalancing, hinted handoff, tombstones and Merkle-based anti‑entropy.
+`DistMemory` is the distributed in-memory backend: one instance per node, keys placed on a consistent-hash ring
+with virtual nodes and kept on several nodes. Nodes talk over HTTP between processes, or in process for tests.
+The [`hypercache-server`](./cmd/hypercache-server/README.md) binary runs one node with a REST API in front;
+the same backend can be embedded in any Go program.
 
-A detailed deep dive lives in [docs/distributed.md](./docs/distributed.md). Below is a concise summary.
+How it behaves is described in [docs/distributed.md](./docs/distributed.md). In short:
 
-Current capabilities (implemented):
+- **Replication.** Any node coordinates a write or delete and sends it to the key's owners in parallel.
+  Replicas keep the newest `(version, origin)` stamp, so re-delivery and reordering are harmless.
+- **Consistency.** `ONE`, `QUORUM` or `ALL`, set independently for reads and writes. Quorum reads repair the
+  owners that were behind.
+- **Repair.** Hinted handoff covers short outages. Anti-entropy reconciles the keys two nodes share and costs
+  in proportion to what differs. A node that starts pulls its data from its peers before it reports ready, so
+  a rolling restart keeps the cache's content.
+- **Membership.** Nodes find each other from seeds, detect failures with direct and indirect probes, and
+  spread membership by gossip. A node cut off by a partition rejoins when the partition heals.
+- **Partitions.** By default every side of a partition keeps serving and the newer write wins when it heals.
+  With a minimum cluster size, the side that is too small stops serving instead.
+- **Leaving.** A node taken out for good is decommissioned: it tells its peers and hands its keys over before
+  it goes. `Clear` empties the cache on every node, and what was cleared stays cleared.
+- **Capacity.** A node can bound the items it holds and evicts least recently used items to stay within it.
+- **Rebalancing.** When ownership changes, keys are handed to their new owners and released only once
+  delivered.
+- **Security.** Shared-token or custom authentication and TLS or mutual TLS on the peer port.
 
-- Static membership + ring with configurable replication factor & virtual nodes.
-- Ownership enforcement (non‑owners forward to primary; promotion if primary unreachable).
-- Replica fan‑out on writes + replica removals.
-- Quorum reads & writes (ONE / QUORUM / ALL) with read repair.
-- Hinted handoff (TTL, replay, per-node + global caps, metrics).
-- Delete semantics with versioned tombstones (TTL + compaction, anti‑resurrection guard).
-- Merkle tree anti‑entropy (build/diff/pull) + metrics.
-- Periodic auto Merkle sync (peer cap optional).
-- Heartbeat-based failure detection (alive→suspect→dead) + metrics.
-- Lightweight gossip snapshot exchange (in-process only).
-- Rebalancing (primary change & lost ownership migrations) with batching and concurrency throttling metrics.
-- Latency histograms for Get/Set/Remove.
-- HTTP transport hardening: bounded request/response bodies, idle-connection timeout, concurrency cap, bearer-token auth, TLS / mTLS via `*tls.Config`, lifecycle-context cancellation on `Stop`, and surfaced listener errors. See "Transport hardening" below.
+Data lives in memory only: a cluster that loses every owner of a key at once loses the key.
 
-Limitations / not yet implemented:
-
-- Full gossip-based dynamic membership & indirect probing.
-- Advanced versioning (HLC / vector clocks).
-- Tracing spans for distributed operations.
-- Compression on the wire.
-- Persistence / durability (out of scope presently).
-
-#### Transport hardening (since v0.5.0)
-
-The dist HTTP server and the auto-created HTTP client share a single configuration surface — apply the same option to every node in the cluster.
+Minimal setup, three nodes that find each other from seeds:
 
 ```go
-// 1) Limits: body caps, timeouts, concurrency, optional TLS.
+cfg, err := hypercache.NewConfig[backend.DistMemory](hypercache.DistMemoryBackend)
+if err != nil { log.Fatal(err) }
+
+cfg.DistMemoryOptions = []backend.DistMemoryOption{
+    backend.WithDistNode("node-a", "10.0.0.1:7946"),
+    backend.WithDistSeeds([]string{"node-b@10.0.0.2:7946", "node-c@10.0.0.3:7946"}),
+    backend.WithDistReplication(3),
+    backend.WithDistWriteConsistency(backend.ConsistencyQuorum),
+    backend.WithDistHeartbeat(time.Second, 3*time.Second, 6*time.Second),
+    backend.WithDistGossipInterval(time.Second),
+    backend.WithDistMerkleAutoSync(30*time.Second),
+    backend.WithDistHintTTL(30*time.Second),
+    backend.WithDistHintReplayInterval(200*time.Millisecond),
+    backend.WithDistRebalanceInterval(250*time.Millisecond),
+    backend.WithDistHTTPAuth(backend.DistHTTPAuth{Token: os.Getenv("CLUSTER_TOKEN")}),
+}
+
+hc, err := hypercache.New(context.Background(), hypercache.GetDefaultManager(), cfg)
+if err != nil { log.Fatal(err) }
+defer hc.Stop(context.Background())
+```
+
+A seed is `id@host:port` or a bare `host:port`; with a bare address the node listening there is asked who it
+is. A node address that is not `host:port` labels the node without opening a listener, for nodes that share a
+process.
+
+#### Peer transport
+
+The peer listener and the client each node creates for it share one configuration; apply the same options to
+every node.
+
+```go
 limits := backend.DistHTTPLimits{
-    BodyLimit:     16 * 1024 * 1024, // server inbound cap
-    ResponseLimit: 16 * 1024 * 1024, // client inbound cap
+    BodyLimit:     16 * 1024 * 1024, // largest request a node accepts
+    ResponseLimit: 16 * 1024 * 1024, // largest response a node reads
     IdleTimeout:   60 * time.Second,
     TLSConfig:     tlsConfig,        // non-nil enables HTTPS on both sides
 }
 
-// 2) Auth: a shared bearer token covers most clusters; ServerVerify /
-//    ClientSign hooks are escape hatches for JWT, mTLS-derived
-//    identity, HMAC, etc. The hypercache-server binary uses the
-//    ServerVerify hook to plug in an OIDC verifier
-//    (cmd/hypercache-server/oidc.go) when HYPERCACHE_OIDC_ISSUER is
-//    set; static-bearer logins coexist with IdP-issued JWTs.
 auth := backend.DistHTTPAuth{Token: "shared-cluster-secret"}
 
-bi, _ := backend.NewDistMemory(ctx,
-    backend.WithDistNode("nodeA", "127.0.0.1:7001"),
+bi, err := backend.NewDistMemory(ctx,
+    backend.WithDistNode("node-a", "127.0.0.1:7001"),
     backend.WithDistReplication(3),
     backend.WithDistHTTPLimits(limits),
     backend.WithDistHTTPAuth(auth),
 )
 ```
 
-Operational helpers:
+`ServerVerify` and `ClientSign` on `DistHTTPAuth` replace the token check with custom logic (JWT, HMAC,
+identities derived from client certificates). Without `WithDistHTTPLimits` the defaults are a 16 MiB body cap,
+5 s read, write and client timeouts and a 60 s idle timeout. Authentication is off unless configured: protect
+the peer port, because whoever reaches it can read and rewrite the cache.
 
-- `DistMemory.LifecycleContext()` — context derived from the constructor's; canceled on `Stop()`. In-flight handlers and replica forwards observe `Done()`.
-- `LastServeError()` on both `distHTTPServer` and `ManagementHTTPServer` — replaces the prior silent-swallow of listener-loop crashes.
+`NewDistMemory` returns an error when the peer address cannot be bound. `DistMemory.Stop` waits for the node's
+background work to end.
 
-Defaults if `WithDistHTTPLimits` is not supplied: 16 MiB body cap, 5 s read/write/client timeouts, 60 s idle, fiber's 256 KiB concurrency cap. Auth is disabled by default.
+#### Metrics
 
-#### Rebalancing & Ownership Migration (Experimental Phase 3)
+`DistMemory.Metrics()`, the management endpoint `/dist/metrics` and, with `WithDistMeterProvider`,
+OpenTelemetry instruments under the `dist.` prefix expose replication, repair, anti-entropy, membership,
+capacity and rebalancing counters. The list is in [docs/distributed.md](./docs/distributed.md#metrics).
 
-The DistMemory backend includes an experimental periodic rebalancer that:
+#### Build tags
 
-- Scans local shards each tick (interval configurable via `WithDistRebalanceInterval`).
-- Collects candidate keys when this node either (a) is no longer an owner (primary or replica) or (b) was the recorded primary and the current primary changed.
-- Migrates candidates in batches (`WithDistRebalanceBatchSize`) with bounded parallelism (`WithDistRebalanceMaxConcurrent`).
-- Uses a semaphore; saturation increments the `RebalanceThrottle` metric.
-
-Migration is best‑effort (fire‑and‑forget forward of the item to the new primary); failures are not yet retried or queued. Owner set diffing now covers:
-
-- Primary change & full ownership loss (migrate off this node).
-- Replica-only additions (push current value to newly added replicas; capped by `WithDistReplicaDiffMaxPerTick`).
-
-Replica removal cleanup (actively dropping data from nodes no longer replicas) is pending.
-
-Metrics (via management or `Metrics()`):
-
-| Metric                       | Description                                                                              |
-| ---------------------------- | ---------------------------------------------------------------------------------------- |
-| RebalancedKeys               | Count of all rebalance-related migrations (primary changes + replica diff replications). |
-| RebalancedPrimary            | Count of primary ownership change migrations (subset of RebalancedKeys).                 |
-| RebalanceBatches             | Number of migration batches executed.                                                    |
-| RebalanceThrottle            | Times migration concurrency limiter saturated.                                           |
-| RebalanceLastNanos           | Duration (ns) of last rebalance scan.                                                    |
-| RebalancedReplicaDiff        | Count of replica-only diff replications (new replicas seeded).                           |
-| RebalanceReplicaDiffThrottle | Times replica-only diff processing hit per-tick cap.                                     |
-
-Test helpers `AddPeer` and `RemovePeer` simulate join / leave events that trigger redistribution in integration tests (`dist_rebalance_*.go`).
-
-### Roadmap / PRD Progress Snapshot
-
-| Area                                                               | Status                                                    |
-| ------------------------------------------------------------------ | --------------------------------------------------------- |
-| Core in-process sharding                                           | Done                                                      |
-| Replication fan-out                                                | Done                                                      |
-| Read-repair                                                        | Done                                                      |
-| Quorum consistency (R/W)                                           | Done                                                      |
-| Hinted handoff (TTL, replay, caps)                                 | Done                                                      |
-| Tombstones (TTL + compaction)                                      | Done                                                      |
-| Merkle anti-entropy (pull)                                         | Done                                                      |
-| Merkle phase metrics                                               | Done                                                      |
-| Auto Merkle background sync                                        | Done                                                      |
-| Rebalancing (primary/lost ownership + replica-add diff + shedding) | Partial (shedding grace delete added; future retry/queue) |
-| Failure detection (heartbeat)                                      | Partial (basic)                                           |
-| Lightweight gossip snapshot                                        | Partial                                                   |
-| Replica-only migration diff                                        | Planned                                                   |
-| Adaptive Merkle scheduling                                         | Planned                                                   |
-| Advanced versioning (HLC/vector)                                   | Planned                                                   |
-| Client SDK (direct routing)                                        | Planned                                                   |
-| Tracing spans                                                      | Planned                                                   |
-| Security (TLS/auth)                                                | Done (since v0.5.0; see "Transport hardening")            |
-| Compression                                                        | Planned                                                   |
-| Persistence                                                        | Out of scope (current phase)                              |
-| Chaos / fault injection                                            | Planned                                                   |
-| Benchmarks & tests                                                 | Ongoing (broad coverage)                                  |
-
-Example minimal setup:
-
-```go
-cfg := hypercache.NewConfig[backend.DistMemory](constants.DistMemoryBackend)
-cfg.HyperCacheOptions = append(cfg.HyperCacheOptions,
-    hypercache.WithManagementHTTP[backend.DistMemory]("127.0.0.1:9090"),
-)
-cfg.DistMemoryOptions = []backend.Option[backend.DistMemory]{
-    backend.WithDistReplication(3),
-    backend.WithDistVirtualNodes(64),
-    backend.WithDistNode("node-a", "127.0.0.1:7000"),
-    backend.WithDistSeeds([]string{"127.0.0.1:7001", "127.0.0.1:7002"}),
-}
-hc, err := hypercache.New(context.Background(), hypercache.GetDefaultManager(), cfg)
-if err != nil { log.Fatal(err) }
-defer hc.Stop(context.Background())
-```
-
-Note: DistMemory is not a production distributed cache; it is a stepping stone towards a networked, failure‑aware implementation.
-
-#### Consistency & Quorum Semantics
-
-DistMemory currently supports three consistency levels configurable independently for reads and writes:
-
-- ONE: Return after the primary (or first reachable owner) succeeds.
-- QUORUM: Majority of owners (floor(R/2)+1) must acknowledge.
-- ALL: Every owner must acknowledge; any unreachable replica causes failure.
-
-Required acknowledgements are computed at runtime from the ring's current replication factor. For writes, the primary applies locally then synchronously fans out to remaining owners; for reads, it queries owners until the required number of successful responses is achieved (promoting next owner if a primary is unreachable). Read‑repair occurs when a later owner returns a newer version than the local primary copy.
-
-#### Hinted Handoff
-
-When a replica is unreachable during a write, a hint (deferred write) is enqueued locally keyed by the target node ID. Hints have a TTL (`WithDistHintTTL`) and are replayed on an interval (`WithDistHintReplayInterval`). Limits can be applied per node (`WithDistHintMaxPerNode`) as well as globally across all nodes (`WithDistHintMaxTotal` total entries, `WithDistHintMaxBytes` approximate bytes). Expired hints are dropped; delivered hints increment replay counters; globally capped drops increment a separate metric. Metrics exposed via the management endpoint allow monitoring queued, replayed, expired, dropped (transport errors), and globally dropped hints along with current approximate queued bytes.
-
-Test helper methods for forcing a replay cycle (`StartHintReplayForTest`, `ReplayHintsForTest`, `HintedQueueSize`) are compiled only under the `test` build tag to keep production binaries clean.
-
-To run tests that rely on these helpers:
+Test helpers that inspect internals (hint queue size, forced hint replay) are compiled only with the `test`
+build tag, which the repository's test targets set:
 
 ```bash
 go test -tags test ./...
 ```
-
-#### Build Tags
-
-The repository uses a `//go:build test` tag to include auxiliary instrumentation and helpers exclusively in test builds (e.g. hinted handoff queue inspection). Production builds omit these symbols automatically. Heartbeat peer sampling (`WithDistHeartbeatSample`) and membership state metrics (suspect/dead counters) are part of the experimental failure detection added in Phase 2.
-
-#### Metrics Snapshot
-
-The `/dist/metrics` endpoint (and `DistMemory.Metrics()` API) expose counters for forwarding operations, replica fan‑out, read‑repair, hinted handoff lifecycle, quorum write attempts/acks/failures, Merkle sync timings, tombstone activity, and heartbeat probes. These are reset only on process restart.
-
-#### Future Evolution (Selected)
-
-Prioritized next steps (see `docs/distributed.md` for full context):
-
-- Replica-only ownership diff & migration (push of newly added replicas implemented; removal/cleanup pending).
-- Migration retry queue & success/failure metrics.
-- Adaptive / incremental Merkle scheduling.
-- Client SDK with direct owner hashing.
-- Tracing spans for distributed ops (Set, Get, Repair, Merkle, Rebalance, HintReplay).
-- Enhanced failure detection (indirect probes, gossip dissemination).
-- Security (TLS/mTLS) + auth middleware.
-- Chaos & latency / fault injection hooks.
-
-DistMemory remains experimental; treat interfaces as unstable until promoted out of the feature branch.
 
 Examples can be too broad for a readme, refer to the [examples](./__examples/README.md) directory for a more comprehensive overview.
 

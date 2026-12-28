@@ -2,7 +2,6 @@ package tests
 
 import (
 	"context"
-	"errors"
 	"testing"
 	"time"
 
@@ -20,41 +19,46 @@ type hyperCacheGetOrSetCase struct {
 	expiry        time.Duration
 	expectedValue any
 	expectedErr   error
+	// replacement, when set, is offered in a second GetOrSet after the
+	// first value has had time to expire.
+	replacement any
 }
 
 func runGetOrSetCase(t *testing.T, cache *hypercache.HyperCache[backend.InMemory], tc hyperCacheGetOrSetCase) {
 	t.Helper()
 
-	shouldExpire := errors.Is(tc.expectedErr, sentinel.ErrKeyExpired)
-
 	val, err := cache.GetOrSet(context.TODO(), tc.key, tc.value, tc.expiry)
-	if !shouldExpire {
-		require.Equal(t, tc.expectedErr, err)
-	}
+	require.Equal(t, tc.expectedErr, err)
 
-	if err == nil && !shouldExpire {
-		require.Equal(t, tc.expectedValue, val)
-	}
-
-	if shouldExpire {
-		t.Log("sleeping for 2 Millisecond to allow the key to expire")
-		time.Sleep(2 * time.Millisecond)
-
-		_, err = cache.GetOrSet(context.TODO(), tc.key, tc.value, tc.expiry)
-		require.Equal(t, tc.expectedErr, err)
-	}
-
-	gotVal, ok := cache.Get(context.TODO(), tc.key)
-
-	if err == nil {
-		require.True(t, ok)
-		require.Equal(t, tc.expectedValue, gotVal)
+	if err != nil {
+		gotVal, ok := cache.Get(context.TODO(), tc.key)
+		require.False(t, ok)
+		require.Nil(t, gotVal)
 
 		return
 	}
 
-	require.False(t, ok)
-	require.Nil(t, gotVal)
+	require.Equal(t, tc.expectedValue, val)
+
+	if tc.replacement != nil {
+		// An expired item counts as missing: the next GetOrSet stores
+		// and returns its own value instead of reporting the expiry.
+		require.Eventually(t, func() bool {
+			_, ok := cache.Get(context.TODO(), tc.key)
+
+			return !ok
+		}, time.Second, time.Millisecond, "the first value never expired")
+
+		val, err = cache.GetOrSet(context.TODO(), tc.key, tc.replacement, 0)
+		require.NoError(t, err)
+		require.Equal(t, tc.replacement, val)
+
+		tc.expectedValue = tc.replacement
+	}
+
+	gotVal, ok := cache.Get(context.TODO(), tc.key)
+	require.True(t, ok)
+	require.Equal(t, tc.expectedValue, gotVal)
 }
 
 func TestHyperCache_GetOrSet(t *testing.T) { //nolint:paralleltest // subtests share cache instance and depend on insertion order
@@ -79,11 +83,12 @@ func TestHyperCache_GetOrSet(t *testing.T) { //nolint:paralleltest // subtests s
 			expectedErr: sentinel.ErrNilValue,
 		},
 		{
-			name:        "get or set with key that has expired",
-			key:         "key5",
-			value:       "value5",
-			expiry:      time.Millisecond,
-			expectedErr: sentinel.ErrKeyExpired,
+			name:          "get or set with key that has expired",
+			key:           "key5",
+			value:         "value5",
+			expiry:        time.Millisecond,
+			expectedValue: "value5",
+			replacement:   "value5-again",
 		},
 		{
 			name:          "get or set with key that already exists",
@@ -95,6 +100,8 @@ func TestHyperCache_GetOrSet(t *testing.T) { //nolint:paralleltest // subtests s
 
 	cache, err := hypercache.NewInMemoryWithDefaults(context.TODO(), 10)
 	require.NoError(t, err)
+
+	t.Cleanup(func() { _ = cache.Stop(context.TODO()) })
 
 	for _, tc := range tests { //nolint:paralleltest // subtests share cache instance
 		t.Run(tc.name, func(t *testing.T) {

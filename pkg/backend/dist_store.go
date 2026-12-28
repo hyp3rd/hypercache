@@ -20,6 +20,10 @@ import (
 // twice, or applying two writes in either order, leaves a replica in the
 // same state. That is what lets replication retry freely and what makes
 // replicas converge without coordination.
+//
+// A Clear is one more stamp in that order: a version below which every
+// write and delete is gone (see dist_clear.go). It is compared the same
+// way, so a clear and a write can arrive in either order too.
 
 // applyOutcome reports what a versioned local apply did.
 type applyOutcome uint8
@@ -31,6 +35,9 @@ const (
 	// one, so nothing changed. Callers still treat this as success: the
 	// replica holds at least what the sender offered.
 	applyStale
+	// applyRefused means the node has left the cluster and keeps nothing
+	// new. The write was not stored and must not be acknowledged.
+	applyRefused
 )
 
 // stamp returns the write stamp a tombstone was recorded with.
@@ -77,7 +84,24 @@ func expiredAt(item *cache.Item, now time.Time) bool {
 // hint, a slow migration) still supersedes older local state, so the
 // older value is dropped rather than left behind as data the rest of the
 // cluster has replaced.
+//
+// A node that has left the cluster stores nothing (applyRefused): what it
+// held is being handed over, and an item accepted behind that hand-over
+// would be lost when the node stops.
 func (dm *DistMemory) storeItem(item *cache.Item) applyOutcome {
+	outcome := dm.applyItem(item)
+
+	// Making room happens after the shard lock is released: evicting
+	// takes the lock of whichever shard the victim is in.
+	if outcome == applyStored {
+		dm.makeRoom(maxEvictionsPerStore)
+	}
+
+	return outcome
+}
+
+// applyItem is storeItem without the capacity check.
+func (dm *DistMemory) applyItem(item *cache.Item) applyOutcome {
 	incoming := stampOf(item)
 
 	dm.clock.observe(item.Version)
@@ -86,6 +110,17 @@ func (dm *DistMemory) storeItem(item *cache.Item) applyOutcome {
 
 	sh.mu.Lock()
 	defer sh.mu.Unlock()
+
+	if sh.closed {
+		return applyRefused
+	}
+
+	// Written before the cache was cleared: the clear supersedes it. The
+	// mark is read under the shard lock, which the clear takes to drop
+	// what the shard holds, so a write cannot slip in between the two.
+	if incoming.version <= dm.clearedUpTo.Load() {
+		return applyStale
+	}
 
 	if cur, ok := sh.items.Get(item.Key); ok && !incoming.supersedes(stampOf(cur)) {
 		return applyStale
@@ -128,6 +163,12 @@ func (dm *DistMemory) storeTombstone(key string, stamp writeStamp) applyOutcome 
 
 	sh.mu.Lock()
 	defer sh.mu.Unlock()
+
+	// A delete from before the cache was cleared has nothing left to
+	// delete, and nothing older can come back for it to guard against.
+	if stamp.version <= dm.clearedUpTo.Load() {
+		return applyStale
+	}
 
 	if cur, ok := sh.items.Get(key); ok {
 		if !stamp.supersedes(stampOf(cur)) {
@@ -287,11 +328,7 @@ func (dm *DistMemory) startTombstoneSweeper(ctx context.Context) {
 		return
 	}
 
-	stopCh := make(chan struct{})
-
-	dm.tombStopCh = stopCh
-
-	go func() {
+	dm.loops.Go(func() {
 		ticker := time.NewTicker(dm.tombstoneSweepInt)
 		defer ticker.Stop()
 
@@ -299,13 +336,11 @@ func (dm *DistMemory) startTombstoneSweeper(ctx context.Context) {
 			select {
 			case <-ticker.C:
 				dm.metrics.tombstonesPurged.Add(dm.compactTombstones())
-			case <-stopCh:
-				return
 			case <-ctx.Done():
 				return
 			}
 		}
-	}()
+	})
 }
 
 // compactTombstones drops tombstones older than the retention period

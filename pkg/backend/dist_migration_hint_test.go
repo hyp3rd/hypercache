@@ -62,16 +62,20 @@ func (*scriptedTransport) IndirectHealth(_ context.Context, _, _ string) error {
 	return nil
 }
 
-func (*scriptedTransport) Gossip(_ context.Context, _ string, _ []GossipMember) error {
-	return nil
+func (*scriptedTransport) Gossip(_ context.Context, _ string, _ []GossipMember) ([]GossipMember, error) {
+	return nil, nil
 }
 
-func (*scriptedTransport) FetchMerkle(_ context.Context, _ string) (*MerkleTree, error) {
-	return nil, errScriptedNotUsed
+func (*scriptedTransport) Join(_ context.Context, _ string, _ []GossipMember) ([]GossipMember, error) {
+	return nil, nil
 }
 
-func (*scriptedTransport) ListKeys(_ context.Context, _, _ string) ([]string, error) {
-	return nil, errScriptedNotUsed
+func (*scriptedTransport) Sync(_ context.Context, _ string, _ *SyncRequest) (*SyncResponse, error) {
+	return &SyncResponse{Tree: &MerkleTree{}}, nil
+}
+
+func (*scriptedTransport) ListKeys(_ context.Context, _, _, _ string, _ int) (KeyPage, error) {
+	return KeyPage{}, errScriptedNotUsed
 }
 
 // newMigrationHintTestDM builds a DistMemory with just enough wiring to
