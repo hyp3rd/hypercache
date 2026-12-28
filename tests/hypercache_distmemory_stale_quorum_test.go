@@ -42,15 +42,22 @@ func TestDistMemoryStaleQuorum(t *testing.T) {
 		t.Fatalf("expected 3 owners with RF=3 setup, got %d", len(owners))
 	}
 
-	item := &cache.Item{Key: key, Value: "v1"}
+	err := dc.ByID(owners[0]).Set(context.Background(), &cache.Item{Key: key, Value: "v1"})
+	if err != nil {
+		t.Fatalf("seed set: %v", err)
+	}
 
-	_ = item.Valid()
-	_ = dc.ByID(owners[0]).Set(context.Background(), item)
+	stored, ok := dc.ByID(owners[0]).LocalItem(key)
+	if !ok {
+		t.Fatalf("primary does not hold the seeded key")
+	}
 
-	// Bump version on owners[1] to simulate a newer write the others missed.
+	// Plant a write one version ahead on owners[1] to simulate a newer
+	// write the others missed, and drop the key from owners[2].
+	newerVersion := stored.Version + 1
 	ahead := dc.ByID(owners[1])
 	ahead.DebugInject(&cache.Item{
-		Key: key, Value: "v2", Version: 5,
+		Key: key, Value: "v2", Version: newerVersion,
 		Origin: string(ahead.LocalNodeID()), LastUpdated: time.Now(),
 	})
 	dc.ByID(owners[2]).DebugDropLocal(key)
@@ -65,14 +72,20 @@ func TestDistMemoryStaleQuorum(t *testing.T) {
 		t.Fatalf("expected quorum to return newer version v2, got=%v (type %T)", got.Value, got.Value)
 	}
 
-	// Brief sleep to let the read-repair fan-out land on lagging replicas.
-	time.Sleep(50 * time.Millisecond)
-
-	for _, oid := range owners {
-		it, ok2 := dc.ByID(oid).Get(context.Background(), key)
-		if !ok2 || it.Version != 5 {
-			t.Fatalf("owner %s not repaired to v2 (v5) -> (%v,%v)", oid, ok2, it)
+	// A sequential quorum read consults owners[0] and owners[1]: the
+	// stale primary must have been repaired to the newer write. Assert
+	// on each node's own store — a Get would be answered by a peer and
+	// prove nothing about this replica. owners[2] was not consulted, so
+	// the read must not have written to it.
+	for _, oid := range owners[:2] {
+		it, ok2 := dc.ByID(oid).LocalItem(key)
+		if !ok2 || it.Version != newerVersion || it.Value != "v2" {
+			t.Fatalf("owner %s does not hold the newer write locally -> (%v,%v)", oid, ok2, it)
 		}
+	}
+
+	if dc.ByID(owners[2]).LocalContains(key) {
+		t.Fatalf("quorum read wrote to owner %s, which it never consulted", owners[2])
 	}
 
 	totalRepair := dc.Nodes[0].Metrics().ReadRepair +

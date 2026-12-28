@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
-	"errors"
 	"fmt"
 	"hash"
 	"hash/fnv"
@@ -18,7 +17,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/goccy/go-json"
 	"github.com/hyp3rd/ewrap"
 	"github.com/hyp3rd/sectools/pkg/converters"
 	"go.opentelemetry.io/otel/attribute"
@@ -29,6 +27,7 @@ import (
 	"go.opentelemetry.io/otel/trace/noop"
 
 	"github.com/hyp3rd/hypercache/internal/cluster"
+	"github.com/hyp3rd/hypercache/internal/constants"
 	"github.com/hyp3rd/hypercache/internal/eventbus"
 	"github.com/hyp3rd/hypercache/internal/sentinel"
 	cache "github.com/hyp3rd/hypercache/pkg/cache/v2"
@@ -55,9 +54,12 @@ const (
 
 var errNoTransport = ewrap.New("no transport")
 
-// DistMemory is a sharded in-process distributed-like backend. It simulates
-// distribution by consistent hashing across a fixed set of in-memory shards.
-// It is intended for single-process multi-shard experimentation; NOT cross-process.
+// DistMemory is the distributed in-memory backend: one instance per
+// node. Keys are placed on a consistent-hash ring with virtual nodes and
+// kept on ReplicationFactor owners. Any node can coordinate a read or a
+// write; replicas reconcile with last-write-wins on a (version, origin)
+// stamp, hinted handoff, read repair and Merkle anti-entropy. Nodes talk
+// through a DistTransport — HTTP between processes, in-process for tests.
 type DistMemory struct {
 	shards     []*distShard
 	shardCount int
@@ -132,7 +134,10 @@ type DistMemory struct {
 	// consistency / versioning (initial)
 	readConsistency  ConsistencyLevel
 	writeConsistency ConsistencyLevel
-	versionCounter   atomic.Uint64 // global monotonic for this node (lamport-like)
+	// clock issues the version of every write and delete this node
+	// coordinates and absorbs the versions it sees from peers. See
+	// versionClock.
+	clock versionClock
 
 	// hinted handoff
 	hintTTL        time.Duration
@@ -141,9 +146,9 @@ type DistMemory struct {
 	hintMaxTotal   int   // global cap on total queued hints (0 = unlimited)
 	hintMaxBytes   int64 // approximate total bytes cap across all hints (0 = unlimited)
 	hintsMu        sync.Mutex
-	hints          map[string][]hintedEntry // nodeID -> queue
-	hintTotal      int                      // current total hints queued (under hintsMu)
-	hintBytes      int64                    // approximate bytes of queued hints (under hintsMu)
+	hints          map[string]map[string]hintedEntry // nodeID -> key -> pending hint (one per key, newest write wins)
+	hintTotal      int                               // current total hints queued (under hintsMu)
+	hintBytes      int64                             // approximate bytes of queued hints (under hintsMu)
 	hintStopCh     chan struct{}
 
 	// parallel reads
@@ -172,9 +177,6 @@ type DistMemory struct {
 	autoSyncMaxBackoffFactor int          // 0/1 = disabled
 	autoSyncBackoffFactor    atomic.Int64 // current multiplier; >=1 when adaptive enabled
 	autoSyncCleanTicks       atomic.Int64 // cumulative clean ticks (whole-cycle, not per-peer)
-
-	// tombstone version source when no prior item exists (monotonic per process)
-	tombVersionCounter atomic.Uint64
 
 	// tombstone retention / compaction
 	tombstoneTTL      time.Duration
@@ -265,44 +267,26 @@ const (
 	defaultRebalanceMaxConcurrent = 2
 )
 
+// Tombstone retention defaults. A tombstone must outlive every path that
+// can still deliver a write older than the delete — hint replay above
+// all — so the constructor raises the retention to tombstoneHintFactor
+// times the hint TTL when the configured value is shorter.
+const (
+	defaultTombstoneTTL   = 10 * time.Minute
+	defaultTombstoneSweep = time.Minute
+	tombstoneHintFactor   = 2
+)
+
+// idleConnCloser is implemented by transports that pool connections.
+type idleConnCloser interface {
+	closeIdleConnections()
+}
+
 var errUnexpectedBackendType = ewrap.New("backend: unexpected backend type") // stable error (no dynamic wrapping needed)
 
 // distTransportSlot wraps a DistTransport interface value so it can be stored
 // in atomic.Pointer (atomic.Pointer requires a concrete pointer type).
 type distTransportSlot struct{ t DistTransport }
-
-// hintedEntry represents a deferred replica write.
-type hintedEntry struct {
-	item     *cache.Item
-	queuedAt time.Time
-	expire   time.Time
-	size     int64      // approximate bytes for global cap accounting
-	source   hintSource // why this hint exists (replication fan-out vs rebalance migration)
-}
-
-// hintSource records why a hint landed in the queue. Used to split
-// the aggregate hint counters (which sum across both sources) into a
-// migration-only view for operators tracking ownership-transfer
-// liveness during rebalance phases. Replication-only counts are derivable
-// as (aggregate - migration); we don't expose a third metric for it.
-type hintSource int8
-
-const (
-	// hintSourceReplication marks hints produced by a failed write fan-out
-	// to a peer replica. This is the historical default — every hint
-	// landed in this bucket before migration-source tagging existed.
-	hintSourceReplication hintSource = iota
-	// hintSourceMigration marks hints produced by a rebalance tick that
-	// could not deliver an item to its new primary owner.
-	hintSourceMigration
-)
-
-// tombstone marks a delete intent with version ordering to prevent resurrection.
-type tombstone struct {
-	version uint64
-	origin  string
-	at      time.Time
-}
 
 // ConsistencyLevel defines read/write consistency semantics.
 type ConsistencyLevel int
@@ -342,12 +326,15 @@ func WithDistWriteConsistency(l ConsistencyLevel) DistMemoryOption {
 	return func(dm *DistMemory) { dm.writeConsistency = l }
 }
 
-// WithDistTombstoneTTL configures how long tombstones are retained before subject to compaction (<=0 keeps indefinitely).
+// WithDistTombstoneTTL configures how long tombstones are retained before
+// compaction (default 10 minutes; <=0 keeps them indefinitely). Values
+// shorter than twice the hint TTL are raised to that floor.
 func WithDistTombstoneTTL(d time.Duration) DistMemoryOption {
 	return func(dm *DistMemory) { dm.tombstoneTTL = d }
 }
 
-// WithDistTombstoneSweep sets sweep interval for tombstone compaction (<=0 disables automatic sweeps).
+// WithDistTombstoneSweep sets the sweep interval for tombstone compaction
+// (default 1 minute; <=0 disables automatic sweeps).
 func WithDistTombstoneSweep(interval time.Duration) DistMemoryOption {
 	return func(dm *DistMemory) { dm.tombstoneSweepInt = interval }
 }
@@ -366,8 +353,14 @@ func (dm *DistMemory) Ring() *cluster.Ring { return dm.ring }
 func (dm *DistMemory) LifecycleContext() context.Context { return dm.lifeCtx }
 
 type distShard struct {
-	items             cache.ConcurrentMap
-	tombs             map[string]tombstone        // per-key tombstones
+	items cache.ConcurrentMap
+	// mu serializes the versioned applies for this shard's keys (see
+	// storeItem / storeTombstone) and guards tombs. Readers of items do
+	// not take it; only code that must see or change an item and its
+	// tombstone as one unit does. It is always acquired before the map
+	// shard lock inside items, never while iterating items.
+	mu                sync.RWMutex
+	tombs             map[string]tombstone        // per-key tombstones; guarded by mu
 	originalPrimary   map[string]cluster.NodeID   // recorded primary owner at first insert
 	originalPrimaryMu sync.RWMutex                // guards originalPrimary
 	originalOwners    map[string][]cluster.NodeID // recorded full owner set at first insert (for replica diff)
@@ -907,9 +900,13 @@ func NewDistMemory(ctx context.Context, opts ...DistMemoryOption) (IBackend[Dist
 		replication:      1,
 		readConsistency:  ConsistencyOne,
 		writeConsistency: ConsistencyQuorum,
-		latency:          newDistLatencyCollector(),
-		lifeCtx:          lifeCtx,
-		lifeCancel:       lifeCancel,
+		// Tombstones are collected by default: kept forever, every delete
+		// would hold memory for the life of the process.
+		tombstoneTTL:      defaultTombstoneTTL,
+		tombstoneSweepInt: defaultTombstoneSweep,
+		latency:           newDistLatencyCollector(),
+		lifeCtx:           lifeCtx,
+		lifeCancel:        lifeCancel,
 	}
 	for _, opt := range opts {
 		opt(dm)
@@ -928,6 +925,16 @@ func NewDistMemory(ctx context.Context, opts ...DistMemoryOption) (IBackend[Dist
 
 	dm.installTelemetryDefaults()
 
+	if floor := tombstoneHintFactor * dm.hintTTL; dm.tombstoneTTL > 0 && dm.tombstoneTTL < floor {
+		dm.logger.Warn(
+			"tombstone TTL is shorter than twice the hint TTL; raising it so a replayed hint cannot resurrect a deleted key",
+			slog.Duration("configured", dm.tombstoneTTL),
+			slog.Duration("effective", floor),
+		)
+
+		dm.tombstoneTTL = floor
+	}
+
 	dm.ensureShardConfig()
 	dm.initMembershipIfNeeded()
 	// Pass the lifecycle ctx to subsystems that capture it (HTTP handlers,
@@ -940,7 +947,7 @@ func NewDistMemory(ctx context.Context, opts ...DistMemoryOption) (IBackend[Dist
 	dm.startHintReplayIfEnabled(lifeCtx)
 	dm.startGossipIfEnabled()
 	dm.startAutoSyncIfEnabled(lifeCtx)
-	dm.startTombstoneSweeper()
+	dm.startTombstoneSweeper(lifeCtx)
 	dm.startRebalancerIfEnabled(lifeCtx)
 	dm.startRepairQueueIfEnabled(lifeCtx)
 
@@ -1090,6 +1097,12 @@ func (dm *DistMemory) Set(ctx context.Context, item *cache.Item) error {
 		return validateErr
 	}
 
+	// The key outlives this call: it becomes a map key in the store and
+	// travels with hints and rebalance records. Callers such as HTTP
+	// handlers often pass a string backed by a buffer their framework
+	// reuses for the next request, so take a private copy once, here.
+	item.Key = strings.Clone(item.Key)
+
 	ctx, span := dm.tracer.Start(
 		ctx, "dist.set",
 		trace.WithAttributes(
@@ -1116,14 +1129,32 @@ func (dm *DistMemory) Set(ctx context.Context, item *cache.Item) error {
 
 // --- Consistency helper methods. ---
 
-// List aggregates items (no ordering, then filters applied per interface contract not yet integrated; kept simple);.
-func (dm *DistMemory) List(_ context.Context, _ ...IFilter) ([]*cache.Item, error) {
+// List returns a copy of every live item held on this node, with the
+// given filters applied in order. It reports local contents only —
+// including replicas held for other primaries — and never items whose
+// TTL has elapsed.
+func (dm *DistMemory) List(_ context.Context, filters ...IFilter) ([]*cache.Item, error) {
 	items := make([]*cache.Item, 0, listPrealloc)
+	now := time.Now()
+
 	for _, s := range dm.shards {
 		for _, it := range s.items.All() {
+			if expiredAt(it, now) {
+				continue
+			}
+
 			cloned := *it
 
 			items = append(items, &cloned)
+		}
+	}
+
+	for _, filter := range filters {
+		var err error
+
+		items, err = filter.ApplyFilter(constants.DistMemoryBackend, items)
+		if err != nil {
+			return nil, err
 		}
 	}
 
@@ -1153,24 +1184,45 @@ func (dm *DistMemory) Remove(ctx context.Context, keys ...string) error {
 	return err
 }
 
-// Clear wipes all shards.
+// Clear drops every item, tombstone and rebalance record held on this
+// node. It is local: the other nodes keep their copies, and a later read
+// can bring a key back from them.
 func (dm *DistMemory) Clear(ctx context.Context) error {
-	done := make(chan struct{})
-
-	go func() {
-		for _, s := range dm.shards {
-			s.items.Clear()
+	for _, sh := range dm.shards {
+		if ctx.Err() != nil {
+			return sentinel.ErrTimeoutOrCanceled
 		}
 
-		close(done)
-	}()
+		sh.mu.Lock()
 
-	select {
-	case <-done:
-		return nil
-	case <-ctx.Done():
-		return sentinel.ErrTimeoutOrCanceled
+		sh.items.Clear()
+		dm.metrics.tombstonesActive.Add(-int64(len(sh.tombs)))
+		clear(sh.tombs)
+
+		sh.mu.Unlock()
+
+		sh.originalPrimaryMu.Lock()
+		clear(sh.originalPrimary)
+		sh.originalPrimaryMu.Unlock()
+
+		sh.originalOwnersMu.Lock()
+		clear(sh.originalOwners)
+		sh.originalOwnersMu.Unlock()
+
+		sh.removedAtMu.Lock()
+		clear(sh.removedAt)
+		sh.removedAtMu.Unlock()
 	}
+
+	return nil
+}
+
+// LocalItem returns a copy of the live item this node holds for key,
+// ignoring ownership and never consulting other nodes. Unlike Get it
+// cannot be satisfied by a peer, which makes it the right probe for
+// "did this replica actually receive the write".
+func (dm *DistMemory) LocalItem(key string) (*cache.Item, bool) {
+	return dm.loadLocal(key)
 }
 
 // LocalContains returns true if key exists in local shard (ignores ownership).
@@ -1195,9 +1247,19 @@ func (dm *DistMemory) DebugInject(it *cache.Item) {
 	}
 
 	sh := dm.shardFor(it.Key)
-	// test helper: injecting a concrete item implies intent to resurrect; clear any tombstone so normal version comparison applies
-	delete(sh.tombs, it.Key)
+
+	// Test helper: injecting an item states the intent to have it
+	// present, so any tombstone is cleared and the item is planted as-is,
+	// bypassing the version comparison every other path applies.
+	sh.mu.Lock()
+
+	if _, ok := sh.tombs[it.Key]; ok {
+		delete(sh.tombs, it.Key)
+		dm.metrics.tombstonesActive.Add(-1)
+	}
+
 	sh.items.Set(it.Key, it)
+	sh.mu.Unlock()
 }
 
 // LocalNodeID returns this instance's node ID (testing helper).
@@ -1257,7 +1319,7 @@ type distMetrics struct {
 	hintedQueued                 atomic.Int64 // hints queued (both sources)
 	hintedReplayed               atomic.Int64 // hints successfully replayed
 	hintedExpired                atomic.Int64 // hints expired before delivery
-	hintedDropped                atomic.Int64 // Deprecated: no longer bumped — processHint retains on any error; OTel-registered for stability
+	hintedDropped                atomic.Int64 // hints refused because the target node's queue is at its per-node cap
 	hintedGlobalDropped          atomic.Int64 // hints dropped due to global caps (count/bytes)
 	hintedBytes                  atomic.Int64 // approximate total bytes currently queued (best-effort)
 	migrationHintQueued          atomic.Int64 // subset of hintedQueued: rebalance migration source only
@@ -1277,7 +1339,7 @@ type distMetrics struct {
 	writeAcks                    atomic.Int64 // cumulative replica write acks (includes primary)
 	writeAttempts                atomic.Int64 // total write operations attempted (Set)
 	writeForwardPromotion        atomic.Int64 // times a Set forward to primary failed and the local replica self-promoted
-	writeApplyRefused            atomic.Int64 // applySet calls that the ownership guard refused (sender had divergent ring view)
+	writeApplyRefused            atomic.Int64 // forwarded writes and deletes refused because this node does not own the key (sender's ring view differs)
 	rebalancedKeys               atomic.Int64 // keys migrated during rebalancing
 	rebalanceBatches             atomic.Int64 // number of batches processed
 	rebalanceThrottle            atomic.Int64 // times rebalance was throttled due to concurrency limits
@@ -1482,8 +1544,10 @@ func (dm *DistMemory) Stop(ctx context.Context) error {
 		// stop() blocks until the flusher goroutine emits its final
 		// flushAll and exits.
 		dm.repairQueue.stop()
+	}
 
-		dm.repairQueue = nil
+	if closer, ok := dm.loadTransport().(idleConnCloser); ok {
+		closer.closeIdleConnections()
 	}
 
 	// Unregister the OTel metric callback before tearing down the HTTP
@@ -1742,42 +1806,34 @@ func (dm *DistMemory) sortedMerkleEntries() []merkleKV {
 	return entries
 }
 
-// resolveMissingKeys enumerates remote-only keys using in-process or HTTP listing.
+// resolveMissingKeys returns the keys the remote node holds and this
+// node does not. It goes through the DistTransport interface, so it
+// behaves the same for every transport, including wrapped ones.
 func (dm *DistMemory) resolveMissingKeys(ctx context.Context, nodeID string, entries []merkleKV) map[string]struct{} {
-	missing := dm.enumerateRemoteOnlyKeys(nodeID, entries)
-	if len(missing) != 0 {
-		return missing
+	transport := dm.loadTransport()
+	if transport == nil {
+		return nil
 	}
 
-	httpT, ok := dm.loadTransport().(*DistHTTPTransport)
-	if !ok {
-		return missing
-	}
-
-	keys, kerr := httpT.ListKeys(ctx, nodeID, "")
-	if kerr != nil || len(keys) == 0 {
-		return missing
+	keys, err := transport.ListKeys(ctx, nodeID, "")
+	if err != nil || len(keys) == 0 {
+		return nil
 	}
 
 	if dm.listKeysMax > 0 && len(keys) > dm.listKeysMax { // cap enforcement
 		keys = keys[:dm.listKeysMax]
 	}
 
-	mset := make(map[string]struct{}, len(keys))
-	for _, k := range keys { // populate
-		mset[k] = struct{}{}
+	missing := make(map[string]struct{}, len(keys))
+	for _, k := range keys {
+		missing[k] = struct{}{}
 	}
 
-	for _, e := range entries { // remove existing
-		delete(mset, e.k)
+	for _, e := range entries { // drop the ones this node already holds
+		delete(missing, e.k)
 	}
 
-	// track number of remote-only keys discovered via fallback
-	if len(mset) > 0 {
-		dm.metrics.merkleKeysPulled.Add(int64(len(mset)))
-	}
-
-	return mset
+	return missing
 }
 
 // applyMerkleDiffs fetches and adopts keys for differing Merkle chunks.
@@ -1829,178 +1885,6 @@ func (dm *DistMemory) storeTransport(t DistTransport) {
 	}
 
 	dm.transport.Store(&distTransportSlot{t: t})
-}
-
-// enumerateRemoteOnlyKeys returns keys present only on the remote side (best-effort, in-process only).
-func (dm *DistMemory) enumerateRemoteOnlyKeys(nodeID string, local []merkleKV) map[string]struct{} {
-	missing := make(map[string]struct{})
-
-	ip, ok := dm.loadTransport().(*InProcessTransport)
-	if !ok {
-		return missing
-	}
-
-	remote, ok := ip.backends[nodeID]
-	if !ok {
-		return missing
-	}
-
-	for _, shard := range remote.shards {
-		if shard == nil {
-			continue
-		}
-
-		for k := range shard.items.All() {
-			missing[k] = struct{}{}
-		}
-	}
-
-	for _, e := range local { // remove any that we already have
-		delete(missing, e.k)
-	}
-
-	return missing
-}
-
-// fetchAndAdopt pulls a key from a remote node and adopts it if it's newer or absent locally.
-func (dm *DistMemory) fetchAndAdopt(ctx context.Context, nodeID, key string) {
-	transport := dm.loadTransport()
-	if transport == nil {
-		return
-	}
-
-	it, ok, gerr := transport.ForwardGet(ctx, nodeID, key)
-	if gerr != nil { // remote failure: ignore
-		return
-	}
-
-	sh := dm.shardFor(key)
-
-	if !ok { // remote missing key (could be delete) -> adopt tombstone locally if we still have it
-		if _, hasTomb := sh.tombs[key]; hasTomb { // already have tombstone
-			return
-		}
-
-		if cur, okLocal := sh.items.Get(key); okLocal { // create tombstone advancing version
-			sh.items.Remove(key)
-
-			nextVer := cur.Version + 1
-
-			sh.tombs[key] = tombstone{version: nextVer, origin: string(dm.localNode.ID), at: time.Now()}
-			dm.metrics.tombstonesActive.Store(dm.countTombstones())
-		}
-
-		return
-	}
-
-	if tomb, hasTomb := sh.tombs[key]; hasTomb {
-		// If tombstone version newer or equal, do not resurrect
-		if tomb.version >= it.Version {
-			return
-		}
-
-		// remote has newer version; clear tombstone (key resurrected intentionally)
-		delete(sh.tombs, key)
-		dm.metrics.tombstonesActive.Store(dm.countTombstones())
-	}
-
-	if cur, okLocal := sh.items.Get(key); !okLocal || it.Version > cur.Version {
-		dm.applySet(ctx, it, false)
-		dm.metrics.merkleKeysPulled.Add(1)
-	}
-}
-
-// merkleEntries gathers key/version pairs from all shards.
-func (dm *DistMemory) merkleEntries() []merkleKV {
-	entries := make([]merkleKV, 0, merklePreallocEntries)
-
-	for _, shard := range dm.shards {
-		if shard == nil {
-			continue
-		}
-
-		for k, it := range shard.items.All() {
-			entries = append(entries, merkleKV{k: k, v: it.Version})
-		}
-
-		for k, ts := range shard.tombs { // include tombstones
-			entries = append(entries, merkleKV{k: k, v: ts.version})
-		}
-	}
-
-	return entries
-}
-
-// startTombstoneSweeper launches periodic compaction if configured.
-func (dm *DistMemory) startTombstoneSweeper() {
-	if dm.tombstoneTTL <= 0 || dm.tombstoneSweepInt <= 0 {
-		return
-	}
-
-	stopCh := make(chan struct{})
-
-	dm.tombStopCh = stopCh
-	go func(stopCh <-chan struct{}) {
-		ticker := time.NewTicker(dm.tombstoneSweepInt)
-		defer ticker.Stop()
-
-		for {
-			select {
-			case <-ticker.C:
-				purged := dm.compactTombstones()
-				if purged > 0 {
-					dm.metrics.tombstonesPurged.Add(purged)
-				}
-
-				dm.metrics.tombstonesActive.Store(dm.countTombstones())
-
-			case <-stopCh:
-				return
-			}
-		}
-	}(stopCh)
-}
-
-// compactTombstones removes expired tombstones based on TTL, returns count purged.
-func (dm *DistMemory) compactTombstones() int64 {
-	if dm.tombstoneTTL <= 0 {
-		return 0
-	}
-
-	now := time.Now()
-
-	var purged int64
-
-	for _, sh := range dm.shards {
-		if sh == nil {
-			continue
-		}
-
-		for k, ts := range sh.tombs {
-			if now.Sub(ts.at) >= dm.tombstoneTTL {
-				delete(sh.tombs, k)
-
-				purged++
-			}
-		}
-	}
-
-	return purged
-}
-
-// countTombstones returns approximate current count.
-func (dm *DistMemory) countTombstones() int64 {
-	var total int64
-
-	for _, sh := range dm.shards {
-		if sh == nil {
-			continue
-		}
-
-		total += int64(len(sh.tombs))
-	}
-
-	return total
 }
 
 // Rebalancing (Phase 3 initial implementation).
@@ -2264,7 +2148,10 @@ func (dm *DistMemory) sendReplicaDiff(
 			continue
 		}
 
-		_ = transport.ForwardSet(ctx, string(rid), it, false)
+		pushErr := transport.ForwardSet(ctx, string(rid), it, false)
+		if pushErr != nil {
+			dm.queueHint(string(rid), it, hintSourceReplication)
+		}
 
 		dm.metrics.replicaFanoutSet.Add(1)
 		dm.metrics.rebalancedKeys.Add(1)
@@ -2367,24 +2254,25 @@ func (dm *DistMemory) migrateIfNeeded(ctx context.Context, item *cache.Item) {
 	dm.metrics.rebalancedKeys.Add(1)
 	dm.metrics.rebalancedPrimary.Add(1)
 
-	// Forward the item to the new primary. On failure, hand the item
-	// to the hint-replay queue keyed by the new primary's node ID:
-	// the replay loop will retry on its configured schedule until the
-	// hint TTL expires. Pre-Phase-B this dropped silently — operators
-	// saw vanished keys after a rebalance tick when the new primary
-	// was briefly unreachable. Note: replay calls ForwardSet with
-	// replicate=false; the new primary's own rebalance/replica-diff
-	// scan re-fans-out to its replicas eventually.
+	// Hand the item to the new primary, asking it to pass the item on
+	// to its replicas.
 	migrationErr := transport.ForwardSet(ctx, string(owners[0]), item, true)
 	if migrationErr != nil {
 		dm.logger.Info(
 			"rebalance migration forward failed; queued for hint replay",
-			slog.String("key", item.Key),
+			slog.Int("key_length", len(item.Key)),
 			slog.String("new_primary", string(owners[0])),
 			slog.Any("err", migrationErr),
 		)
 
 		dm.queueHint(string(owners[0]), item, hintSourceMigration)
+
+		// The new owner did not confirm the item — unreachable, or its
+		// ring view differs. Keep the local copy and bookkeeping so the
+		// next tick retries: a key is never dropped here before another
+		// node is known to hold it. The hint queue keeps one entry per
+		// key, so retries do not pile up.
+		return
 	}
 
 	// Update originalPrimary so a future primary-shift comparison
@@ -2397,18 +2285,10 @@ func (dm *DistMemory) migrateIfNeeded(ctx context.Context, item *cache.Item) {
 		sh.originalPrimaryMu.Unlock()
 	}
 
-	// If this node is no longer an owner of the key (the migration
-	// was driven by the "lost ownership" branch of shouldRebalance,
-	// not just a primary shift among owners), the local copy MUST
-	// be released so the next rebalance tick doesn't re-flag the
-	// same key and re-emit the migration on every tick forever.
-	// Pre-fix this only scheduled a deferred delete when
-	// `removalGracePeriod > 0` — the default of zero meant the
-	// local item stayed, the key kept failing `ownsKeyInternal`,
-	// and a steady-state cluster saw RebalancedKeys climb at the
-	// scan-tick rate (e.g. ~50/s on a 100ms ticker with ~14 stuck
-	// keys). When grace is configured, schedule deferred deletion
-	// via shedRemovedKeys; otherwise release immediately.
+	// If this node is no longer an owner of the key, release the local
+	// copy now that the new primary holds it — otherwise every later
+	// tick would flag and migrate the same key again. With a grace
+	// period configured the release is deferred to shedRemovedKeys.
 	if !dm.ownsKeyInternal(item.Key) {
 		if dm.removalGracePeriod > 0 && sh.removedAt != nil {
 			sh.removedAtMu.Lock()
@@ -2419,7 +2299,7 @@ func (dm *DistMemory) migrateIfNeeded(ctx context.Context, item *cache.Item) {
 
 			sh.removedAtMu.Unlock()
 		} else {
-			sh.items.Remove(item.Key)
+			dm.dropIfUnchanged(sh, item.Key, stampOf(item))
 		}
 	}
 }
@@ -2460,8 +2340,12 @@ func (dm *DistMemory) shedShard(sh *distShard, now time.Time) {
 	sh.removedAtMu.Unlock()
 
 	for _, k := range dels {
-		if !dm.ownsKeyInternal(k) {
-			sh.items.Remove(k)
+		if dm.ownsKeyInternal(k) {
+			continue
+		}
+
+		if cur, ok := sh.items.Get(k); ok {
+			dm.dropIfUnchanged(sh, k, stampOf(cur))
 		}
 	}
 }
@@ -2664,522 +2548,6 @@ func (*DistMemory) requiredAcks(total int, lvl ConsistencyLevel) int {
 	}
 }
 
-// getOne fetches from a single owner path.
-func (dm *DistMemory) getOne(ctx context.Context, key string, owners []cluster.NodeID) (*cache.Item, bool) {
-	for idx, oid := range owners { // iterate owners until hit
-		if it, ok := dm.tryLocalGet(key, idx, oid); ok {
-			return it, true
-		}
-
-		if it, ok := dm.tryRemoteGet(ctx, key, idx, oid); ok {
-			return it, true
-		}
-	}
-
-	return nil, false
-}
-
-// tryLocalGet attempts local shard lookup when oid is local; returns item if found.
-func (dm *DistMemory) tryLocalGet(key string, idx int, oid cluster.NodeID) (*cache.Item, bool) {
-	if oid != dm.localNode.ID { // not local owner
-		return nil, false
-	}
-
-	if it, ok := dm.shardFor(key).items.GetCopy(key); ok {
-		if idx > 0 { // promotion
-			dm.metrics.readPrimaryPromote.Add(1)
-		}
-
-		return it, true
-	}
-
-	return nil, false
-}
-
-// tryRemoteGet attempts remote fetch for given owner; includes promotion + repair.
-func (dm *DistMemory) tryRemoteGet(ctx context.Context, key string, idx int, oid cluster.NodeID) (*cache.Item, bool) {
-	transport := dm.loadTransport()
-	if oid == dm.localNode.ID || transport == nil { // skip local path or missing transport
-		return nil, false
-	}
-
-	dm.metrics.forwardGet.Add(1)
-
-	it, ok, err := transport.ForwardGet(ctx, string(oid), key)
-	if errors.Is(err, sentinel.ErrBackendNotFound) { // owner unreachable -> promotion scenario
-		if idx == 0 { // primary missing
-			dm.metrics.readPrimaryPromote.Add(1)
-		}
-
-		return nil, false
-	}
-
-	if !ok { // miss
-		return nil, false
-	}
-
-	if idx > 0 { // promotion occurred
-		dm.metrics.readPrimaryPromote.Add(1)
-	}
-
-	// read repair: if we're an owner but local missing, replicate
-	if dm.ownsKeyInternal(key) {
-		if _, ok2 := dm.shardFor(key).items.Get(key); !ok2 {
-			cloned := *it
-			dm.applySet(ctx, &cloned, false)
-			dm.metrics.readRepair.Add(1)
-		}
-	}
-
-	return it, true
-}
-
-// getWithConsistency performs quorum/all reads.
-func (dm *DistMemory) getWithConsistency(ctx context.Context, key string, owners []cluster.NodeID) (*cache.Item, bool) {
-	needed := dm.requiredAcks(len(owners), dm.readConsistency)
-	acks := 0
-
-	var chosen *cache.Item
-
-	// gather results sequentially until quorum reached, tracking stale owners
-	staleOwners := dm.collectQuorum(ctx, key, owners, needed, &chosen, &acks)
-	if acks < needed || chosen == nil {
-		return nil, false
-	}
-
-	dm.repairStaleOwners(ctx, key, chosen, staleOwners)
-	dm.repairReplicas(ctx, key, chosen, owners)
-
-	return chosen, true
-}
-
-// collectQuorum iterates owners, updates chosen item and acks, returns owners needing repair.
-func (dm *DistMemory) collectQuorum(
-	ctx context.Context,
-	key string,
-	owners []cluster.NodeID,
-	needed int,
-	chosen **cache.Item,
-	acks *int,
-) []cluster.NodeID {
-	stale := make([]cluster.NodeID, 0, len(owners))
-	for idx, oid := range owners {
-		it, ok := dm.fetchOwner(ctx, key, idx, oid)
-		if !ok {
-			continue
-		}
-
-		prev := *chosen
-
-		*chosen = dm.chooseNewer(*chosen, it)
-		*acks++
-
-		if prev != nil && *chosen != prev {
-			stale = append(stale, oid)
-		}
-
-		if *acks >= needed && *chosen != nil { // early break
-			break
-		}
-	}
-
-	return stale
-}
-
-// repairStaleOwners issues best-effort targeted repairs for owners identified as stale.
-func (dm *DistMemory) repairStaleOwners(
-	ctx context.Context,
-	key string,
-	chosen *cache.Item,
-	staleOwners []cluster.NodeID,
-) {
-	transport := dm.loadTransport()
-	if transport == nil || chosen == nil {
-		return
-	}
-
-	// Route through repairRemoteReplica so this path benefits from
-	// the same probe-drop + opt-in batching as the primary
-	// read-repair path. The send-and-let-receiver-noop pattern
-	// is safe because applySet on the receiver version-compares.
-	for _, oid := range staleOwners {
-		if oid == dm.localNode.ID { // local handled in repairReplicas
-			continue
-		}
-
-		dm.repairRemoteReplica(ctx, key, chosen, oid)
-	}
-}
-
-// fetchOwner attempts to fetch item from given owner (local or remote) updating metrics.
-func (dm *DistMemory) fetchOwner(ctx context.Context, key string, idx int, oid cluster.NodeID) (*cache.Item, bool) {
-	if oid == dm.localNode.ID { // local
-		if it, ok := dm.shardFor(key).items.GetCopy(key); ok {
-			return it, true
-		}
-
-		return nil, false
-	}
-
-	transport := dm.loadTransport()
-	if transport == nil {
-		return nil, false
-	}
-
-	it, ok, err := transport.ForwardGet(ctx, string(oid), key)
-	if errors.Is(err, sentinel.ErrBackendNotFound) { // promotion
-		if idx == 0 {
-			dm.metrics.readPrimaryPromote.Add(1)
-		}
-
-		return nil, false
-	}
-
-	if !ok {
-		return nil, false
-	}
-
-	if idx > 0 { // earlier owner skipped
-		dm.metrics.readPrimaryPromote.Add(1)
-	}
-
-	return it, true
-}
-
-// replicateTo sends writes to replicas (best-effort) returning ack count.
-func (dm *DistMemory) replicateTo(ctx context.Context, item *cache.Item, replicas []cluster.NodeID) int {
-	transport := dm.loadTransport()
-	if transport == nil {
-		return 0
-	}
-
-	acks := 0
-	for _, oid := range replicas {
-		if oid == dm.localNode.ID {
-			continue
-		}
-
-		// Reuse the per-peer child-span helper so the primary-path
-		// fan-out emits the same `dist.replicate.set` spans that
-		// applySet's incoming-replica fan-out emits — operators see a
-		// uniform trace tree regardless of which path drove the
-		// replication.
-		err := dm.replicateSetWithSpan(ctx, transport, oid, item)
-		if err == nil {
-			acks++
-
-			continue
-		}
-
-		// Queue a hint for ANY transport error — pre-Phase-B this was
-		// gated on ErrBackendNotFound only, so transient HTTP failures
-		// (timeout, 5xx, connection reset) silently dropped replicas.
-		// The hint TTL bounds total retry time, so a target that's
-		// permanently gone still drains rather than ballooning.
-		dm.queueHint(string(oid), item, hintSourceReplication)
-	}
-
-	return acks
-}
-
-// getWithConsistencyParallel performs parallel owner fan-out until quorum/all reached.
-func (dm *DistMemory) getWithConsistencyParallel(
-	ctx context.Context,
-	key string,
-	owners []cluster.NodeID,
-) (*cache.Item, bool) {
-	needed := dm.requiredAcks(len(owners), dm.readConsistency)
-
-	type res struct {
-		owner cluster.NodeID
-		it    *cache.Item
-		ok    bool
-	}
-
-	ch := make(chan res, len(owners))
-
-	ctxFetch, cancel := context.WithCancel(ctx)
-	defer cancel()
-
-	for idx, oid := range owners { // launch all with proper capture (Go <1.22 style)
-		idxLocal, oidLocal := idx, oid
-		go func(i int, o cluster.NodeID) {
-			it, ok := dm.fetchOwner(ctxFetch, key, i, o)
-			ch <- res{owner: o, it: it, ok: ok}
-		}(idxLocal, oidLocal)
-	}
-
-	acks := 0
-
-	var chosen *cache.Item
-
-	staleOwners := make([]cluster.NodeID, 0, len(owners))
-
-	for range owners {
-		resp := <-ch
-		if !resp.ok {
-			continue
-		}
-
-		prev := chosen
-
-		chosen = dm.chooseNewer(chosen, resp.it)
-		acks++
-
-		if prev != nil && chosen != prev { // newer version found, mark new owner for targeted check (mirrors sequential path semantics)
-			staleOwners = append(staleOwners, resp.owner)
-		}
-
-		if acks >= needed && chosen != nil { // early satisfied
-			cancel()
-
-			break
-		}
-	}
-
-	if acks < needed || chosen == nil {
-		return nil, false
-	}
-
-	// targeted repairs for owners involved in version advancement (best-effort)
-	dm.repairStaleOwners(ctx, key, chosen, staleOwners)
-
-	// full repair across all owners to ensure convergence
-	dm.repairReplicas(ctx, key, chosen, owners)
-
-	return chosen, true
-}
-
-// --- Hinted handoff implementation ---.
-func (dm *DistMemory) queueHint(nodeID string, item *cache.Item, source hintSource) { // reduced complexity
-	if dm.hintTTL <= 0 {
-		return
-	}
-
-	size := dm.approxHintSize(item)
-
-	dm.hintsMu.Lock()
-
-	if dm.hints == nil {
-		dm.hints = make(map[string][]hintedEntry)
-	}
-
-	queue := dm.hints[nodeID]
-
-	if dm.hintMaxPerNode > 0 && len(queue) >= dm.hintMaxPerNode { // drop oldest
-		dropped := queue[0]
-
-		queue = queue[1:]
-
-		dm.adjustHintAccounting(-1, -dropped.size)
-	}
-
-	if (dm.hintMaxTotal > 0 && dm.hintTotal >= dm.hintMaxTotal) || (dm.hintMaxBytes > 0 && dm.hintBytes+size > dm.hintMaxBytes) {
-		dm.hintsMu.Unlock()
-		dm.metrics.hintedGlobalDropped.Add(1)
-
-		if source == hintSourceMigration {
-			dm.metrics.migrationHintDropped.Add(1)
-		}
-
-		return
-	}
-
-	cloned := *item
-
-	now := time.Now()
-
-	queue = append(queue, hintedEntry{
-		item:     &cloned,
-		queuedAt: now,
-		expire:   now.Add(dm.hintTTL),
-		size:     size,
-		source:   source,
-	})
-	dm.hints[nodeID] = queue
-	dm.adjustHintAccounting(1, size)
-
-	// Snapshot under the lock — pre-Phase-B this read happened after
-	// Unlock and raced with adjustHintAccounting in the replay loop.
-	bytesNow := dm.hintBytes
-
-	dm.hintsMu.Unlock()
-
-	dm.metrics.hintedQueued.Add(1)
-	dm.metrics.hintedBytes.Store(bytesNow)
-
-	if source == hintSourceMigration {
-		dm.metrics.migrationHintQueued.Add(1)
-	}
-}
-
-// approxHintSize estimates the size of a hinted item for global caps.
-func (dm *DistMemory) approxHintSize(item *cache.Item) int64 { // receiver retained for symmetry; may use config later
-	_ = dm // acknowledge receiver intentionally (satisfy lint under current rule set)
-
-	if item == nil {
-		return 0
-	}
-
-	var total int64
-
-	total += int64(len(item.Key))
-
-	switch v := item.Value.(type) {
-	case string:
-		total += int64(len(v))
-	case []byte:
-		total += int64(len(v))
-	default:
-		b, err := json.Marshal(v)
-		if err == nil {
-			total += int64(len(b))
-		}
-	}
-
-	return total
-}
-
-// adjustHintAccounting mutates counters; call with lock held.
-func (dm *DistMemory) adjustHintAccounting(countDelta int, bytesDelta int64) {
-	dm.hintTotal += countDelta
-	dm.hintBytes += bytesDelta
-
-	if dm.hintTotal < 0 {
-		dm.hintTotal = 0
-	}
-
-	if dm.hintBytes < 0 {
-		dm.hintBytes = 0
-	}
-}
-
-func (dm *DistMemory) startHintReplayIfEnabled(ctx context.Context) {
-	if dm.hintReplayInt <= 0 || dm.hintTTL <= 0 {
-		return
-	}
-
-	stopCh := make(chan struct{})
-
-	dm.hintStopCh = stopCh
-	go dm.hintReplayLoop(ctx, stopCh)
-
-	dm.logger.Info(
-		"hint replay loop started",
-		slog.Duration("interval", dm.hintReplayInt),
-		slog.Duration("hint_ttl", dm.hintTTL),
-	)
-}
-
-func (dm *DistMemory) hintReplayLoop(ctx context.Context, stopCh <-chan struct{}) {
-	ticker := time.NewTicker(dm.hintReplayInt)
-	defer ticker.Stop()
-
-	for {
-		select {
-		case <-ticker.C:
-			dm.replayHints(ctx)
-		case <-stopCh:
-			return
-		case <-ctx.Done():
-			return
-		}
-	}
-}
-
-func (dm *DistMemory) replayHints(ctx context.Context) { // reduced cognitive complexity
-	if dm.loadTransport() == nil {
-		return
-	}
-
-	now := time.Now()
-
-	dm.hintsMu.Lock()
-
-	for nodeID, queue := range dm.hints {
-		out := queue[:0]
-
-		for _, hintEntry := range queue { // renamed for clarity
-			action := dm.processHint(ctx, nodeID, hintEntry, now)
-			//nolint:revive // identical-switch-branches rule disabled for clarity
-			switch action { // 0 keep, 1 remove
-			case 0:
-				out = append(out, hintEntry)
-			case 1:
-				dm.adjustHintAccounting(-1, -hintEntry.size)
-
-			default: // defensive future-proofing
-				out = append(out, hintEntry)
-			}
-		}
-
-		if len(out) == 0 {
-			delete(dm.hints, nodeID)
-		} else {
-			dm.hints[nodeID] = out
-		}
-	}
-
-	dm.metrics.hintedBytes.Store(dm.hintBytes)
-	dm.hintsMu.Unlock()
-}
-
-// processHint returns 0=keep,1=remove.
-func (dm *DistMemory) processHint(ctx context.Context, nodeID string, entry hintedEntry, now time.Time) int {
-	if now.After(entry.expire) {
-		dm.metrics.hintedExpired.Add(1)
-
-		if entry.source == hintSourceMigration {
-			dm.metrics.migrationHintExpired.Add(1)
-		}
-
-		return 1
-	}
-
-	transport := dm.loadTransport()
-	if transport == nil {
-		return 0
-	}
-
-	err := transport.ForwardSet(ctx, nodeID, entry.item, false)
-	if err == nil {
-		dm.metrics.hintedReplayed.Add(1)
-
-		if entry.source == hintSourceMigration {
-			dm.metrics.migrationHintReplayed.Add(1)
-
-			// last_age_ns reflects queue residency of the most-recently
-			// replayed migration hint. Operators read this as "how long did
-			// the last migration retry wait for the new primary to come
-			// back?" — a direct signal of cross-node reachability during
-			// rolling deploys.
-			if !entry.queuedAt.IsZero() {
-				dm.metrics.migrationHintLastAgeNanos.Store(now.Sub(entry.queuedAt).Nanoseconds())
-			}
-		}
-
-		return 1
-	}
-
-	// Retain on any non-nil error. Pre-fix this dropped the hint
-	// unless the in-process `ErrBackendNotFound` sentinel matched,
-	// but production HTTP/gRPC transports surface `net.OpError`,
-	// `io.EOF`, or `context.DeadlineExceeded` for a briefly-
-	// unreachable peer (mid-restart, network blip), causing the
-	// hint to be abandoned on its very first replay attempt
-	// instead of being retained through the outage. The hint TTL
-	// bounds total retry time, so a permanently-broken target
-	// still drains; flapping targets converge once they stabilize.
-	dm.logger.Debug(
-		"hint replay attempt failed; retaining for retry",
-		slog.String("peer_id", nodeID),
-		slog.String("key", entry.item.Key),
-		slog.Any("err", err),
-	)
-
-	return 0
-}
-
 // --- Simple gossip (in-process only) ---.
 func (dm *DistMemory) startGossipIfEnabled() {
 	if dm.gossipInterval <= 0 {
@@ -3252,6 +2620,12 @@ func (dm *DistMemory) syncWithStatus(ctx context.Context, nodeID string) (bool, 
 	buildDur := time.Since(startBuild)
 	dm.metrics.merkleBuildNanos.Store(buildDur.Nanoseconds())
 
+	// Equal roots mean both nodes hold the same keys at the same
+	// versions: skip the leaf diff and the remote key listing entirely.
+	if localTree.ChunkSize == remoteTree.ChunkSize && equalBytes(localTree.Root, remoteTree.Root) {
+		return true, nil
+	}
+
 	entries := dm.sortedMerkleEntries()
 	startDiff := time.Now()
 	diffs := localTree.DiffLeafRanges(remoteTree)
@@ -3316,8 +2690,8 @@ func (dm *DistMemory) runAutoSyncTick(ctx context.Context) bool {
 	dirty := false
 
 	for _, member := range members {
-		if member == nil || string(member.ID) == dm.nodeID { // skip self
-			continue
+		if member == nil || member.ID == dm.localNode.ID || member.State != cluster.NodeAlive {
+			continue // self, or a peer not known to be up
 		}
 
 		if limit > 0 && synced >= limit {
@@ -3450,7 +2824,7 @@ func (dm *DistMemory) runGossipTick() {
 	// transport's Gossip method, which routes via HTTP for the
 	// auto-created DistHTTPTransport.
 	if ip, ok := transport.(*InProcessTransport); ok {
-		if remote, ok2 := ip.backends[string(target.ID)]; ok2 {
+		if remote, ok2 := ip.lookup(string(target.ID)); ok2 {
 			remote.acceptGossip(snapshot)
 		}
 
@@ -3543,151 +2917,6 @@ func (dm *DistMemory) refuteIfSuspected(claim *cluster.Node) {
 		slog.Uint64("claim_incarnation", claim.Incarnation),
 		slog.String("claim_state", claim.State.String()),
 	)
-}
-
-// chooseNewer picks the item with higher version; on version tie uses lexicographically smaller Origin as winner.
-func (dm *DistMemory) chooseNewer(itemA, itemB *cache.Item) *cache.Item {
-	if itemA == nil {
-		return itemB
-	}
-
-	if itemB == nil {
-		return itemA
-	}
-
-	if itemB.Version > itemA.Version { // itemB newer
-		dm.metrics.versionConflicts.Add(1)
-
-		return itemB
-	}
-
-	if itemA.Version > itemB.Version { // itemA newer
-		dm.metrics.versionConflicts.Add(1)
-
-		return itemA
-	}
-
-	// versions equal: tie-break on origin
-	if itemB.Origin < itemA.Origin { // itemB wins by tie-break
-		dm.metrics.versionConflicts.Add(1)
-		dm.metrics.versionTieBreaks.Add(1)
-
-		return itemB
-	}
-
-	if itemA.Origin < itemB.Origin { // itemA wins by tie-break (still counts)
-		dm.metrics.versionConflicts.Add(1)
-		dm.metrics.versionTieBreaks.Add(1)
-	}
-
-	return itemA
-}
-
-// repairReplicas ensures each owner has at least the chosen version; best-effort.
-func (dm *DistMemory) repairReplicas(ctx context.Context, key string, chosen *cache.Item, owners []cluster.NodeID) {
-	if chosen == nil {
-		return
-	}
-
-	for _, oid := range owners {
-		if oid == dm.localNode.ID {
-			dm.repairLocalReplica(ctx, key, chosen)
-
-			continue
-		}
-
-		dm.repairRemoteReplica(ctx, key, chosen, oid)
-	}
-}
-
-// repairLocalReplica updates the local item if stale.
-func (dm *DistMemory) repairLocalReplica(ctx context.Context, key string, chosen *cache.Item) { // separated to reduce cyclomatic complexity
-	localIt, ok := dm.shardFor(key).items.Get(key)
-	if !ok || localIt.Version < chosen.Version || (localIt.Version == chosen.Version && localIt.Origin > chosen.Origin) {
-		cloned := *chosen
-		dm.applySet(ctx, &cloned, false)
-		dm.metrics.readRepair.Add(1)
-	}
-}
-
-// repairRemoteReplica dispatches a stale-replica repair to a remote owner.
-//
-// We send the chosen item unconditionally — no probe-then-write dance — because
-// the receiver's applySet already version-compares and noops a write older or
-// equal to what it holds. The previous shape did a defensive ForwardGet first;
-// dropping it cuts every repair from two transport calls to one, with the
-// receiver's version logic providing the same staleness gate it always did.
-//
-// If WithDistReadRepairBatch was set, the repair is enqueued for coalescing
-// instead of dispatching synchronously; the read path returns without waiting
-// for the wire call. The async window is bounded by the configured interval
-// and drained on Stop.
-func (dm *DistMemory) repairRemoteReplica(
-	ctx context.Context,
-	_ string,
-	chosen *cache.Item,
-	oid cluster.NodeID,
-) {
-	transport := dm.loadTransport()
-	if transport == nil { // cannot repair remote
-		return
-	}
-
-	if dm.repairQueue != nil {
-		dm.repairQueue.enqueue(ctx, oid, chosen)
-		dm.metrics.readRepair.Add(1)
-
-		return
-	}
-
-	_ = transport.ForwardSet(ctx, string(oid), chosen, false)
-
-	dm.metrics.readRepair.Add(1)
-}
-
-// handleForwardPrimary tries to forward a Set to the primary; returns
-// (proceedAsPrimary, err). On any non-nil forward error — not just
-// ErrBackendNotFound — the function attempts to promote to a replica
-// owner if the local node is in the replica list. This is the correct
-// resilience contract: the in-process transport surfaces unreachable
-// peers as ErrBackendNotFound, but HTTP/gRPC transports against a
-// stopped container surface net.OpError / io.EOF /
-// context.DeadlineExceeded. Gating promotion on the in-process-only
-// sentinel meant production forwarding failures dropped writes to keys
-// whose primary had just been killed, until the next merkle tick.
-//
-// A spurious promotion (primary was healthy but the call hit a
-// transient blip) is benign: applySet on the receiver version-compares,
-// and `chooseNewer` / merkle anti-entropy reconcile any divergent
-// `(version, origin)` pair through the existing last-write-wins rule.
-func (dm *DistMemory) handleForwardPrimary(ctx context.Context, owners []cluster.NodeID, item *cache.Item) (bool, error) {
-	transport := dm.loadTransport()
-	if transport == nil {
-		return false, sentinel.ErrNotOwner
-	}
-
-	dm.metrics.forwardSet.Add(1)
-
-	errFwd := transport.ForwardSet(ctx, string(owners[0]), item, true)
-	if errFwd == nil {
-		return false, nil
-	}
-
-	// Primary unreachable for any reason — try to promote to a replica
-	// owner. The local node must be in owners[1:] AND still recognize
-	// itself as an owner (defensive against a stale ring snapshot
-	// mid-membership-change).
-	if len(owners) > 1 {
-		for _, oid := range owners[1:] {
-			if oid == dm.localNode.ID && dm.ownsKeyInternal(item.Key) {
-				dm.metrics.writeForwardPromotion.Add(1)
-
-				return true, nil
-			}
-		}
-	}
-
-	return false, errFwd
 }
 
 // initStandaloneMembership initializes membership & ring for standalone mode with optional seeds.
@@ -3802,176 +3031,6 @@ func (dm *DistMemory) ownsKeyInternal(key string) bool {
 	}
 
 	return len(owners) == 0 // empty ring => owner
-}
-
-// getImpl is the business logic for Get, separated so the public Get
-// stays a thin tracing/latency wrapper. The split keeps the tracing
-// wrapper to a literal `defer span.End()`, avoids named returns, and
-// still lets the wrapper set `cache.hit` after the impl returns.
-func (dm *DistMemory) getImpl(ctx context.Context, key string) (*cache.Item, bool) {
-	if dm.readConsistency == ConsistencyOne { // fast local path
-		if it, ok := dm.shardFor(key).items.GetCopy(key); ok {
-			return it, true
-		}
-	}
-
-	owners := dm.lookupOwners(key)
-	if len(owners) == 0 {
-		return nil, false
-	}
-
-	if dm.readConsistency == ConsistencyOne {
-		return dm.getOne(ctx, key, owners)
-	}
-
-	if dm.parallelReads {
-		return dm.getWithConsistencyParallel(ctx, key, owners)
-	}
-
-	return dm.getWithConsistency(ctx, key, owners)
-}
-
-// setImpl is the business logic for Set. Takes the active span as a
-// param so it can attach owners.count / acks attributes mid-flight;
-// returns the operation error for the wrapper to record on the span.
-func (dm *DistMemory) setImpl(ctx context.Context, item *cache.Item, span trace.Span) error {
-	if dm.draining.Load() {
-		return sentinel.ErrDraining
-	}
-
-	dm.metrics.writeAttempts.Add(1)
-
-	owners := dm.lookupOwners(item.Key)
-	if len(owners) == 0 {
-		return sentinel.ErrNotOwner
-	}
-
-	span.SetAttributes(attribute.Int("dist.owners.count", len(owners)))
-
-	promoted := false
-
-	if owners[0] != dm.localNode.ID { // attempt forward; may promote
-		proceedAsPrimary, ferr := dm.handleForwardPrimary(ctx, owners, item)
-		if ferr != nil {
-			return ferr
-		}
-
-		if !proceedAsPrimary { // forwarded successfully; nothing else to do
-			return nil
-		}
-
-		promoted = true
-	}
-
-	// primary path: assign version & timestamp
-	item.Version = dm.versionCounter.Add(1)
-	item.Origin = string(dm.localNode.ID)
-	item.LastUpdated = time.Now()
-	dm.applySet(ctx, item, false)
-
-	// When we promoted, the original primary is unreachable but still
-	// a listed owner. Pass the full owners list (not owners[1:]) so
-	// replicateTo's existing failure-path queues a hint for the dead
-	// primary — its post-restart convergence is bounded by hint-replay
-	// (~200ms by default) rather than waiting for the next merkle tick.
-	// replicateTo already skips the local node, so adding owners[0]
-	// back in doesn't cause a self-forward.
-	replicas := owners[1:]
-	if promoted {
-		replicas = owners
-	}
-
-	acks := 1 + dm.replicateTo(ctx, item, replicas)
-	dm.metrics.writeAcks.Add(int64(acks))
-
-	span.SetAttributes(attribute.Int("dist.acks", acks))
-
-	needed := dm.requiredAcks(len(owners), dm.writeConsistency)
-	if acks < needed {
-		dm.metrics.writeQuorumFailures.Add(1)
-
-		return sentinel.ErrQuorumFailed
-	}
-
-	return nil
-}
-
-// removeImpl is the business logic for Remove. Mirrors setImpl's
-// primary-routing semantics: only owners[0] runs applyRemove +
-// replica fan-out locally; everyone else (replicas, non-owners)
-// forwards to the primary so the delete reaches every owner.
-//
-// Pre-fix this branched on dm.ownsKeyInternal which returns true for
-// any owner — replica-initiated removes ran applyRemove locally,
-// whose fan-out then skipped owners[0] under the assumption that
-// the caller WAS owners[0]. Net effect: deletes from a replica
-// never reached the primary, and the value lingered until TTL.
-func (dm *DistMemory) removeImpl(ctx context.Context, keys []string) error {
-	if dm.draining.Load() {
-		return sentinel.ErrDraining
-	}
-
-	for _, key := range keys {
-		owners := dm.lookupOwners(key)
-		if len(owners) == 0 {
-			continue
-		}
-
-		if owners[0] == dm.localNode.ID { // primary path
-			dm.applyRemove(ctx, key, true)
-
-			continue
-		}
-
-		transport := dm.loadTransport()
-		if transport == nil { // non-primary without transport
-			return sentinel.ErrNotOwner
-		}
-
-		err := dm.forwardOrPromoteRemove(ctx, transport, key, owners)
-		if err != nil {
-			return err
-		}
-	}
-
-	return nil
-}
-
-// forwardOrPromoteRemove forwards a Remove to the listed primary; on
-// any non-nil transport error, promotes to a local replica owner if
-// possible (apply locally + fan out to peer replicas). This mirrors
-// handleForwardPrimary's promotion contract for the write path —
-// pre-fix the Remove path silently swallowed the forward error and
-// returned `nil` to the caller, so a `docker stop` of the primary
-// caused deletes to be lost on every owner. The dead primary catches
-// up via merkle anti-entropy on restart, the same convergence
-// mechanism that already handles replica-side tombstones in
-// `replicateRemoveWithSpan`.
-func (dm *DistMemory) forwardOrPromoteRemove(
-	ctx context.Context,
-	transport DistTransport,
-	key string,
-	owners []cluster.NodeID,
-) error {
-	dm.metrics.forwardRemove.Add(1)
-
-	err := transport.ForwardRemove(ctx, string(owners[0]), key, true)
-	if err == nil {
-		return nil
-	}
-
-	if len(owners) > 1 {
-		for _, oid := range owners[1:] {
-			if oid == dm.localNode.ID && dm.ownsKeyInternal(key) {
-				dm.metrics.writeForwardPromotion.Add(1)
-				dm.applyRemove(ctx, key, true)
-
-				return nil
-			}
-		}
-	}
-
-	return err
 }
 
 // distMetricSpec describes one OTel observable instrument backed by a
@@ -4147,7 +3206,7 @@ var distMetricSpecs = []distMetricSpec{
 	},
 	{
 		name: "dist.hinted.dropped", unit: unitHint, counter: true,
-		desc: "Hints dropped after replay error (non-recoverable)",
+		desc: "Hints refused because the target node's queue was at its per-node cap",
 		get:  func(m DistMetrics) int64 { return m.HintedDropped },
 	},
 	{
@@ -4278,7 +3337,7 @@ var distMetricSpecs = []distMetricSpec{
 	},
 	{
 		name: "dist.write.apply_refused", unit: unitOp, counter: true,
-		desc: "applySet calls the ownership guard refused (sender had a divergent ring view)",
+		desc: "Forwarded writes and deletes refused because this node does not own the key (sender had a divergent ring view)",
 		get:  func(m DistMetrics) int64 { return m.WriteApplyRefused },
 	},
 
@@ -4477,109 +3536,6 @@ func (dm *DistMemory) setupOTelMetrics() {
 	dm.metricRegistration = reg
 }
 
-// applyForwardedSet is the entry point used by the transport-receiver
-// paths (InProcessTransport.ForwardSet, HTTP /internal/set handler)
-// to apply a write that arrived from a peer. Unlike `applySet`, this
-// path enforces an ownership guard: if the local ring view says this
-// node is not an owner of the key, the write is silently dropped
-// (sender's transport call still returns nil — best-effort semantics
-// are already the contract on the hot path). Merkle anti-entropy is
-// the convergence safety net for any write refused here.
-//
-// Why the guard belongs here and not in applySet itself: legitimate
-// internal callers (setImpl primary path, migrateIfNeeded forwarder,
-// merkle pull, read-repair) have already verified ownership or
-// explicitly want to plant regardless. Only forwarded arrivals can
-// originate from a peer with a divergent ring view; that's the path
-// that produced the persistent "stuck key created → migrated →
-// re-fanned-back → stuck again" loop on a 5-node cluster, even
-// though MembershipVersion was stable (views were merely diverged,
-// not actively churning).
-func (dm *DistMemory) applyForwardedSet(ctx context.Context, item *cache.Item, replicate bool) {
-	if dm.ring != nil && !dm.ownsKeyInternal(item.Key) {
-		dm.metrics.writeApplyRefused.Add(1)
-
-		return
-	}
-
-	dm.applySet(ctx, item, replicate)
-}
-
-// applySet stores item locally and optionally replicates to other owners.
-// replicate indicates whether replication fan-out should occur (false for replica writes).
-//
-// Callers that receive a forwarded write from a peer (transport-side
-// arrivals) MUST go through `applyForwardedSet` instead so the
-// ownership guard fires; direct callers (primary write, migration,
-// merkle pull, read-repair) bypass the guard because they've already
-// verified ownership or explicitly want to plant regardless.
-func (dm *DistMemory) applySet(ctx context.Context, item *cache.Item, replicate bool) {
-	sh := dm.shardFor(item.Key)
-
-	// Clone the key STRING data (not just the Item struct) before
-	// using it as a map key. Fiber and similar HTTP frameworks back
-	// path-parameter strings with pooled buffers that get reused on
-	// the next request; if we stored the original string, the map
-	// key would silently mutate to whatever the next request wrote,
-	// landing duplicate entries under shifted keys across shards and
-	// causing the rebalance loop to flag phantom keys indefinitely.
-	// strings.Clone allocates a fresh backing array, decoupling the
-	// stored key from the caller's buffer lifetime. The Item.Key
-	// field also gets the cloned key so any downstream code that
-	// reads cloned.Key sees the stable value.
-	stableKey := strings.Clone(item.Key)
-
-	dm.recordOriginalPrimary(sh, stableKey)
-
-	cloned := *item
-
-	cloned.Key = stableKey
-	sh.items.Set(stableKey, &cloned)
-
-	if !replicate || dm.ring == nil {
-		return
-	}
-
-	owners := dm.ring.Lookup(item.Key)
-	transport := dm.loadTransport()
-
-	if len(owners) <= 1 || transport == nil {
-		return
-	}
-
-	dm.metrics.replicaFanoutSet.Add(int64(len(owners) - 1))
-
-	for _, oid := range owners[1:] { // skip primary
-		if oid == dm.localNode.ID {
-			continue
-		}
-
-		_ = dm.replicateSetWithSpan(ctx, transport, oid, item)
-	}
-}
-
-// replicateSetWithSpan opens a child span around a single replica
-// ForwardSet so operators can attribute fan-out latency per peer, and
-// returns the underlying transport error for callers that count acks
-// or queue hints. Used by both applySet's incoming-replica fan-out and
-// the primary Set's replicateTo loop, so the trace tree shape is the
-// same regardless of which path drove the replication.
-func (dm *DistMemory) replicateSetWithSpan(ctx context.Context, transport DistTransport, oid cluster.NodeID, item *cache.Item) error {
-	ctx, span := dm.tracer.Start(
-		ctx, "dist.replicate.set",
-		trace.WithAttributes(attribute.String("peer.id", string(oid))),
-	)
-	defer span.End()
-
-	err := transport.ForwardSet(ctx, string(oid), item, false)
-	if err != nil {
-		span.RecordError(err)
-		span.SetStatus(codes.Error, err.Error())
-	}
-
-	return err
-}
-
 // recordOriginalPrimary stores first-seen primary owner for key.
 func (dm *DistMemory) recordOriginalPrimary(sh *distShard, key string) {
 	if sh == nil || sh.originalPrimary == nil || dm.ring == nil {
@@ -4620,65 +3576,6 @@ func (dm *DistMemory) recordOriginalPrimary(sh *distShard, key string) {
 		}
 
 		sh.originalOwnersMu.Unlock()
-	}
-}
-
-// applyRemove deletes locally and optionally fan-outs removal to replicas.
-func (dm *DistMemory) applyRemove(ctx context.Context, key string, replicate bool) {
-	sh := dm.shardFor(key)
-	// capture version from existing item (if any) and increment for tombstone
-	var nextVer uint64
-
-	if it, ok := sh.items.Get(key); ok && it != nil {
-		ci := it // already *cache.Item (ConcurrentMap stores *cache.Item)
-
-		nextVer = ci.Version + 1
-	}
-
-	if nextVer == 0 { // no prior item seen; allocate monotonic tomb version
-		nextVer = dm.tombVersionCounter.Add(1)
-	}
-
-	sh.items.Remove(key)
-
-	sh.tombs[key] = tombstone{version: nextVer, origin: string(dm.localNode.ID), at: time.Now()}
-	dm.metrics.tombstonesActive.Store(dm.countTombstones())
-
-	transport := dm.loadTransport()
-	if !replicate || dm.ring == nil || transport == nil {
-		return
-	}
-
-	owners := dm.ring.Lookup(key)
-	if len(owners) <= 1 {
-		return
-	}
-
-	dm.metrics.replicaFanoutRemove.Add(int64(len(owners) - 1))
-
-	for _, oid := range owners[1:] {
-		if oid == dm.localNode.ID {
-			continue
-		}
-
-		dm.replicateRemoveWithSpan(ctx, transport, oid, key)
-	}
-}
-
-// replicateRemoveWithSpan mirrors replicateSetWithSpan for tombstone
-// fan-out — keeps the trace tree symmetric so a Set followed by a
-// Remove has the same shape under tracing.
-func (dm *DistMemory) replicateRemoveWithSpan(ctx context.Context, transport DistTransport, oid cluster.NodeID, key string) {
-	ctx, span := dm.tracer.Start(
-		ctx, "dist.replicate.remove",
-		trace.WithAttributes(attribute.String("peer.id", string(oid))),
-	)
-	defer span.End()
-
-	err := transport.ForwardRemove(ctx, string(oid), key, false)
-	if err != nil {
-		span.RecordError(err)
-		span.SetStatus(codes.Error, err.Error())
 	}
 }
 

@@ -97,6 +97,11 @@ tags
 ### Project ###
 .dccache
 
+# Binaries built at the repo root (`go build ./cmd/hypercache-server`,
+# `go build ./__examples/distributed-oidc-client`).
+distributed-oidc-client
+hypercache-server
+
 ### MkDocs site build output (CI publishes; local builds shouldn't be committed) ###
 /site/
 

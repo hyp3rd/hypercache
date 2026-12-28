@@ -49,7 +49,7 @@ func (*captureTransport) ForwardGet(_ context.Context, _, _ string) (*cache.Item
 	return nil, false, nil
 }
 
-func (*captureTransport) ForwardRemove(_ context.Context, _, _ string, _ bool) error {
+func (*captureTransport) ForwardRemove(_ context.Context, _, _ string, _ uint64, _ string, _ bool) error {
 	return nil
 }
 

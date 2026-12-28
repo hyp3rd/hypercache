@@ -17,8 +17,10 @@ run:
   tests: true
   # List of build tags, all linters use it.
   # Default: []
-  # build-tags:
-  #   - tag
+  # `test` gates the dist test helpers and the tests that use them; without
+  # it those files are never type-checked or linted.
+  build-tags:
+    - test
   # If set, we pass it to "go list -mod={option}". From "go help modules":
   # If invoked with -mod=readonly, the go command is disallowed from the implicit
   # automatic updating of go.mod described above. Instead, it fails when any changes

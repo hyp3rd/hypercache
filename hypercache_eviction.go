@@ -102,7 +102,7 @@ func (hyperCache *HyperCache[T]) evictionLoop(ctx context.Context) {
 
 		start := time.Now()
 
-		defer hyperCache.StatsCollector.Timing("eviction_loop_duration", time.Now().UnixNano())
+		defer hyperCache.observeLoopDuration("eviction_loop_duration", start)
 
 		var evictedCount uint
 

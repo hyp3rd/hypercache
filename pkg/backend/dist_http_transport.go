@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/tls"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -39,6 +40,65 @@ type DistHTTPTransport struct {
 
 const statusThreshold = 300
 
+// errBodySnippetBytes caps how much of a peer's error body is quoted in
+// the error returned to callers.
+const errBodySnippetBytes = 512
+
+// Peer connection pool sizing. Every node talks to a small, fixed set of
+// peers and sends each of them a steady stream of small requests, so the
+// pool keeps many warm connections per peer. net/http's default of two
+// idle connections per host makes a busy node redial constantly.
+const (
+	peerMaxIdleConnsPerHost = 128
+	peerDialTimeout         = 3 * time.Second
+	peerKeepAlive           = 30 * time.Second
+	peerTLSHandshakeTimeout = 5 * time.Second
+	// peerIdleFraction keeps client connections idle for less time than
+	// the server does (3/4 of its idle timeout), so the client drops an
+	// idle connection before the server closes it under a request.
+	peerIdleNumerator   = 3
+	peerIdleDenominator = 4
+)
+
+var errGetResponseWithoutItem = ewrap.New("forward get: response marked found carries no item")
+
+// newPeerHTTPClient builds the HTTP client the dist transport uses to
+// talk to peers. It owns its transport instead of borrowing the
+// process-wide default: peers are dialed directly (an ambient HTTP_PROXY
+// must not capture cluster traffic), redirects are never followed (a
+// redirect would resend the peer credential somewhere else), and the
+// connection pool is sized for node-to-node traffic.
+func newPeerHTTPClient(limits DistHTTPLimits) *http.Client {
+	transport := &http.Transport{
+		DialContext:         (&net.Dialer{Timeout: peerDialTimeout, KeepAlive: peerKeepAlive}).DialContext,
+		MaxIdleConnsPerHost: peerMaxIdleConnsPerHost,
+		IdleConnTimeout:     limits.IdleTimeout * peerIdleNumerator / peerIdleDenominator,
+		TLSHandshakeTimeout: peerTLSHandshakeTimeout,
+		// The dist HTTP server is fiber+fasthttp, which speaks HTTP/1.1
+		// only. An empty TLSNextProto map stops the client from
+		// negotiating h2 and then failing on the first response.
+		ForceAttemptHTTP2: false,
+		TLSNextProto:      map[string]func(string, *tls.Conn) http.RoundTripper{},
+	}
+
+	if limits.TLSConfig != nil {
+		tlsConf := limits.TLSConfig.Clone()
+		if len(tlsConf.NextProtos) == 0 {
+			tlsConf.NextProtos = []string{"http/1.1"}
+		}
+
+		transport.TLSClientConfig = tlsConf
+	}
+
+	return &http.Client{
+		Timeout:   limits.ClientTimeout,
+		Transport: transport,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+}
+
 // NewDistHTTPTransport constructs a DistHTTPTransport with the given timeout and
 // nodeID->baseURL resolver. Timeout <=0 defaults to defaultDistHTTPClientTimeout.
 // Response bodies are bounded by defaultDistHTTPResponseLimit; use
@@ -49,7 +109,7 @@ func NewDistHTTPTransport(timeout time.Duration, resolver func(string) (string, 
 	}
 
 	return &DistHTTPTransport{
-		client:        &http.Client{Timeout: timeout},
+		client:        newPeerHTTPClient(DistHTTPLimits{ClientTimeout: timeout}.withDefaults()),
 		baseURLFn:     resolver,
 		respBodyLimit: defaultDistHTTPResponseLimit,
 	}
@@ -74,43 +134,8 @@ func NewDistHTTPTransportWithLimits(limits DistHTTPLimits, resolver func(string)
 func NewDistHTTPTransportWithAuth(limits DistHTTPLimits, auth DistHTTPAuth, resolver func(string) (string, bool)) *DistHTTPTransport {
 	limits = limits.withDefaults()
 
-	client := &http.Client{Timeout: limits.ClientTimeout}
-	if limits.TLSConfig != nil {
-		// Clone http.DefaultTransport's settings (timeouts, idle pools)
-		// then attach the TLS config. Cloning vs constructing from
-		// scratch avoids reinventing default timeouts that future Go
-		// versions may tighten.
-		tr, ok := http.DefaultTransport.(*http.Transport)
-		if !ok {
-			// Defensive: stdlib has always returned *http.Transport
-			// here, but if a third party rewrote DefaultTransport at
-			// init we still want a usable client.
-			tr = &http.Transport{}
-		} else {
-			tr = tr.Clone()
-		}
-
-		// Clone the TLS config and force HTTP/1.1 via ALPN. The dist
-		// HTTP server is fiber+fasthttp which speaks HTTP/1.1 only —
-		// without this constraint Go's stdlib transport advertises h2
-		// via ALPN, succeeds the handshake, then immediately fails
-		// reading the response with "http2: frame too large, note that
-		// the frame header looked like an HTTP/1.1 header". The
-		// http/1.1 NextProto override is the canonical fix from
-		// net/http docs.
-		tlsConf := limits.TLSConfig.Clone()
-		if len(tlsConf.NextProtos) == 0 {
-			tlsConf.NextProtos = []string{"http/1.1"}
-		}
-
-		tr.TLSClientConfig = tlsConf
-		tr.ForceAttemptHTTP2 = false
-		tr.TLSNextProto = map[string]func(string, *tls.Conn) http.RoundTripper{}
-		client.Transport = tr
-	}
-
 	return &DistHTTPTransport{
-		client:               client,
+		client:               newPeerHTTPClient(limits),
 		baseURLFn:            resolver,
 		respBodyLimit:        limits.ResponseLimit,
 		auth:                 auth,
@@ -154,14 +179,7 @@ const (
 
 // ForwardSet sends a Set/Replicate request to a remote node.
 func (t *DistHTTPTransport) ForwardSet(ctx context.Context, nodeID string, item *cache.Item, replicate bool) error {
-	reqBody := httpSetRequest{
-		Key:        item.Key,
-		Value:      item.Value,
-		Expiration: item.Expiration.Milliseconds(),
-		Version:    item.Version,
-		Origin:     item.Origin,
-		Replicate:  replicate,
-	}
+	reqBody := httpSetRequest{wireItem: toWireItem(item), Replicate: replicate}
 
 	payloadBytes, err := json.Marshal(&reqBody)
 	if err != nil {
@@ -197,8 +215,14 @@ func (t *DistHTTPTransport) ForwardSet(ctx context.Context, nodeID string, item 
 		return sentinel.ErrBackendNotFound
 	}
 
+	refused := notOwnerOrNil(resp.StatusCode)
+	if refused != nil {
+		return refused
+	}
+
 	if resp.StatusCode >= statusThreshold {
-		errBody, rerr := io.ReadAll(body)
+		// Keep only the head of the body: it ends up in logs and spans.
+		errBody, rerr := io.ReadAll(io.LimitReader(body, errBodySnippetBytes))
 		if rerr != nil {
 			return ewrap.Wrap(rerr, "read error body")
 		}
@@ -235,73 +259,54 @@ func (t *DistHTTPTransport) ForwardGet(ctx context.Context, nodeID, key string) 
 		return nil, false, ewrap.Newf("forward get status %d", resp.StatusCode)
 	}
 
-	item, found, derr := decodeGetBody(body)
-	if derr != nil {
-		return nil, false, derr
+	return decodeGetBody(body, key)
+}
+
+// decodeGetBody decodes an internal read response in one pass: a live
+// item (found), a tombstone (not found, item-shaped marker carrying the
+// delete's stamp), or nothing.
+func decodeGetBody(r io.Reader, key string) (*cache.Item, bool, error) {
+	var resp httpGetResponseIn
+
+	err := readAndUnmarshal(r, &resp)
+	if err != nil {
+		return nil, false, err
 	}
 
-	if !found {
+	if !resp.Found {
+		if resp.Tombstone != nil {
+			return tombstoneItem(key, writeStamp{version: resp.Tombstone.Version, origin: resp.Tombstone.Origin}), false, nil
+		}
+
 		return nil, false, nil
+	}
+
+	if resp.Item == nil {
+		return nil, false, errGetResponseWithoutItem
+	}
+
+	item, err := resp.Item.toItem(time.Now(), true)
+	if err != nil {
+		return nil, false, err
 	}
 
 	return item, true, nil
 }
 
-func decodeGetBody(r io.Reader) (*cache.Item, bool, error) {
-	var raw map[string]json.RawMessage
-
-	err := readAndUnmarshal(r, &raw)
-	if err != nil {
-		return nil, false, err
-	}
-
-	var found bool
-
-	if fb, ok := raw["found"]; ok {
-		err := json.Unmarshal(fb, &found)
-		if err != nil {
-			return nil, false, ewrap.Wrap(err, "unmarshal found")
-		}
-	}
-
-	if !found {
-		return nil, false, nil
-	}
-
-	if ib, ok := raw["item"]; ok && len(ib) > 0 {
-		var mirror struct {
-			Key        string          `json:"key"`
-			Value      json.RawMessage `json:"value"`
-			Expiration int64           `json:"expiration"`
-			Version    uint64          `json:"version"`
-			Origin     string          `json:"origin"`
-		}
-
-		err := json.Unmarshal(ib, &mirror)
-		if err != nil {
-			return nil, false, ewrap.Wrap(err, "unmarshal mirror")
-		}
-
-		return &cache.Item{
-			Key:         mirror.Key,
-			Value:       mirror.Value,
-			Expiration:  time.Duration(mirror.Expiration) * time.Millisecond,
-			Version:     mirror.Version,
-			Origin:      mirror.Origin,
-			LastUpdated: time.Now(),
-			LastAccess:  time.Now(),
-		}, true, nil
-	}
-
-	return &cache.Item{}, true, nil
-}
-
-// ForwardRemove propagates a delete operation to a remote node.
-func (t *DistHTTPTransport) ForwardRemove(ctx context.Context, nodeID, key string, replicate bool) error {
+// ForwardRemove propagates a versioned delete to a remote node.
+func (t *DistHTTPTransport) ForwardRemove(
+	ctx context.Context,
+	nodeID, key string,
+	version uint64,
+	origin string,
+	replicate bool,
+) error {
 	// prefer canonical endpoint
 	hreq, err := t.newNodeRequest(ctx, http.MethodDelete, nodeID, "/internal/del", url.Values{
 		"key":       {key},
 		"replicate": {strconv.FormatBool(replicate)},
+		"version":   {strconv.FormatUint(version, 10)},
+		"origin":    {origin},
 	}, nil)
 	if err != nil {
 		return ewrap.Wrap(err, errMsgNewRequest)
@@ -316,6 +321,11 @@ func (t *DistHTTPTransport) ForwardRemove(ctx context.Context, nodeID, key strin
 
 	if resp.StatusCode == http.StatusNotFound {
 		return sentinel.ErrBackendNotFound
+	}
+
+	refused := notOwnerOrNil(resp.StatusCode)
+	if refused != nil {
+		return refused
 	}
 
 	if resp.StatusCode >= statusThreshold {
@@ -676,4 +686,10 @@ func (t *DistHTTPTransport) doTrusted(hreq *http.Request) (*http.Response, error
 	}
 
 	return resp, nil
+}
+
+// closeIdleConnections releases the pooled peer connections. Called when
+// the owning node stops.
+func (t *DistHTTPTransport) closeIdleConnections() {
+	t.client.CloseIdleConnections()
 }

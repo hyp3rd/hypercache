@@ -9,12 +9,18 @@ Provide a feature playground to iterate on ownership, replication, consistency, 
 ## Implemented Capabilities
 
 - Consistent hashing ring with virtual nodes (configurable replication factor).
-- Versioning: lamport-like monotonic counter per process + origin tie-break.
-- Read/Write consistency levels: ONE, QUORUM, ALL (quorum math: floor(R/2)+1).
-- Forwarding & promotion: non-owner forwards to primary; promotes next owner if primary unreachable.
-- Replica fan-out (synchronous for writes from promoted or primary path, best-effort for repairs / rebalancing).
-- Quorum write acknowledgements with failure accounting.
-- Read repair (targeted stale owner repair + full replica convergence pass for quorum/all reads).
+- Versioning: every write and delete carries a `(version, origin)` stamp. The version comes from a hybrid
+  logical clock on the coordinating node (wall-clock microseconds, never repeated, advanced past every version
+  seen from a peer); on equal versions the lower origin wins. Replicas apply both writes and deletes
+  last-write-wins on that stamp, so re-delivery and reordering are harmless.
+- Read/Write consistency levels: ONE, QUORUM, ALL (quorum math: floor(R/2)+1). Deletes honor the write level.
+- Coordination: any node coordinates a write or delete. It applies locally when it owns the key and sends to
+  the other owners in parallel; there is no forwarding hop through the primary.
+- Write acknowledgements with failure accounting. A node that does not own a key refuses it (`ErrNotOwner`)
+  instead of acknowledging; a write that misses its consistency level stays applied where it landed and is
+  still hinted to the owners that missed it.
+- Read repair: a QUORUM/ALL read counts the owners that answered (item, tombstone or clean miss), takes the
+  newest state among the answers, and repairs only the owners that answered with something older.
 - Hinted handoff with TTL, replay interval, per-node & global caps (count + bytes) + lifecycle metrics.
 - Tombstones (versioned delete intents) with TTL + compaction and anti‑resurrection semantics.
 - Merkle tree anti‑entropy (build, diff, pull) + metrics (fetch/build/diff nanos, pulled keys).
@@ -62,23 +68,36 @@ Configuration knobs:
 
 ## Tombstones & Delete Semantics
 
-- Deletes allocate a tombstone version: previous item version +1; if absent, from per-process monotonic counter.
-- Tombstones prevent lower/equal remote versions from resurrecting data.
-- Merkle diff treats tombstone version as authoritative; remote absence vs local presence triggers inferred tombstone if newer local key missing remote counterpart.
-- TTL + periodic sweep optionally compacts old tombstones; risk: if compaction happens before a previously partitioned replica resurfaces, a now-missing delete intent could allow stale resurrection (acceptable in experimental scope, documented for future durable design).
+- A delete is a versioned write: the coordinator stamps it from the same clock as item writes, sends it to
+  every owner, queues a hint for owners it could not reach, and applies the write-consistency level.
+- A replica records the tombstone only if its stamp is newer than what it holds, and removes the item only if
+  the delete is newer than the item. A write newer than the tombstone clears it, so a deleted key can be
+  re-created.
+- Reads, hint replay, read repair, rebalance and anti-entropy all go through the same comparison, so none of
+  them can bring back a key with a write older than its delete.
+- Anti-entropy propagates a delete only on the evidence of a tombstone. A peer that simply does not hold a key
+  — it restarted, missed the write, or is not an owner — never causes a local delete.
+- Tombstones are retained for 10 minutes by default and swept every minute (`WithDistTombstoneTTL`,
+  `WithDistTombstoneSweep`); the retention is never shorter than twice the hint TTL. A replica that stays
+  unreachable for longer than the retention can still reintroduce a deleted key when it returns.
+- TTL expiry is not a delete: each replica drops the item when the absolute deadline carried with it passes,
+  leaving no tombstone and sending nothing to other nodes.
 
 ## Hinted Handoff
 
-- Enqueue when a replica write fails with backend-not-found.
-- Per-node FIFO queue capped by `WithDistHintMaxPerNode`; global caps via `WithDistHintMaxTotal` & `WithDistHintMaxBytes` (approximate serialized size heuristic).
-- Replay loop attempts delivery; outcomes increment replay, expired, dropped, or global dropped metrics.
+- Enqueue when a replica write or delete fails for any reason (unreachable peer, timeout, refusal).
+- One hint per (node, key), holding the newest write; capped per node by `WithDistHintMaxPerNode` and globally
+  via `WithDistHintMaxTotal` & `WithDistHintMaxBytes` (approximate size). At a cap the incoming hint is dropped.
+- The replay loop delivers outside the queue lock and stops retrying a node after its first failure in a pass;
+  outcomes increment replay, expired, dropped, or global dropped metrics.
 - Test-only helpers gated behind `//go:build test` tag allow forced replay & queue inspection.
 
 ## Anti-Entropy (Merkle)
 
 - Tree built over key+version (tombstones included) chunked by `WithDistMerkleChunkSize`.
 - Diff identifies differing leaf indexes; missing remote-only keys enumerated via in-process introspection or `/internal/keys` fallback (capped by `WithDistListKeysCap`).
-- Remote fetch & adoption updates local versions; missing local items with remote deletion inferred produce local tombstones.
+- Remote items and tombstones are adopted when their stamp is newer than the local state. Equal roots end the
+  sync without listing keys.
 - Future: incremental scheduling (adaptive intervals based on recent diffs), deletion reconciliation matrix tests, rolling hash fast-path.
 
 ## Failure Detection & Membership
@@ -137,8 +156,9 @@ on every listener:
 
 ## Design Trade-offs
 
-- Simplicity over perfect consistency: lamport + origin tie-break avoids vector clock overhead while enabling deterministic resolution.
-- Tombstone monotonic counter (per process) defers cross-node version negotiations until more advanced clocks are introduced.
+- Simplicity over perfect consistency: one hybrid-clock version plus an origin tie-break gives every replica
+  the same deterministic winner without vector clocks. Concurrent writes to one key are resolved by that order,
+  not merged, and the order follows wall clocks: nodes are expected to run NTP.
 - Full-shard scans for rebalance are acceptable for moderate key counts; complexity postponed until ownership change frequency justified.
 - Fire-and-forget migrations & repairs minimize tail latency but lack durability; acceptable while experimenting with correctness semantics.
 

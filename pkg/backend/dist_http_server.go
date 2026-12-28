@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -18,7 +19,6 @@ import (
 
 	"github.com/hyp3rd/hypercache/internal/constants"
 	"github.com/hyp3rd/hypercache/internal/sentinel"
-	cache "github.com/hyp3rd/hypercache/pkg/cache/v2"
 )
 
 type distHTTPServer struct {
@@ -32,7 +32,7 @@ type distHTTPServer struct {
 	// We do NOT use the per-request fiber.Ctx for this: fiber.Ctx is
 	// pooled and reset after the handler returns, which races with
 	// happy-eyeballs goroutines spawned by net.(*Dialer).DialContext
-	// when applySet's replica fan-out goes through http.Client.Do.
+	// when a forwarded write's replica fan-out goes through http.Client.Do.
 	// See the race trace captured during phase-5b investigation.
 	ctx context.Context //nolint:containedctx // captured server lifecycle, not request scope
 	// auth is the configured authentication policy. Zero-valued means no
@@ -338,7 +338,7 @@ func (s *distHTTPServer) wrapAuth(handler fiber.Handler) fiber.Handler {
 // start registers handlers and binds the listener. The caller MUST set
 // s.ctx to the desired handler-side lifecycle context before calling
 // start — that ctx is captured into handler closures and used as the
-// operation ctx for backend ops (applySet, applyRemove). The bindCtx
+// operation ctx for backend ops (applying forwarded writes and deletes). The bindCtx
 // argument controls only the listener.Listen call.
 func (s *distHTTPServer) start(bindCtx context.Context, dm *DistMemory) error {
 	if s.ctx == nil {
@@ -370,26 +370,25 @@ func (s *distHTTPServer) start(bindCtx context.Context, dm *DistMemory) error {
 // explicit gzip handling — it sees the plaintext JSON regardless of
 // whether the client compressed (CompressionThreshold > 0) or not.
 func (s *distHTTPServer) handleSet(fctx fiber.Ctx, dm *DistMemory) error {
-	var req httpSetRequest
+	var req httpSetRequestIn
 
 	unmarshalErr := json.Unmarshal(fctx.Body(), &req)
 	if unmarshalErr != nil { // separated to satisfy noinlineerr
 		return fctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{constants.ErrorLabel: unmarshalErr.Error()})
 	}
 
-	it := &cache.Item{ // LastUpdated set to now for replicated writes
-		Key:         req.Key,
-		Value:       req.Value,
-		Expiration:  time.Duration(req.Expiration) * time.Millisecond,
-		Version:     req.Version,
-		Origin:      req.Origin,
-		LastUpdated: time.Now(),
-		LastAccess:  time.Now(),
+	item, itemErr := req.toItem(time.Now(), false)
+	if itemErr != nil {
+		return fctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{constants.ErrorLabel: itemErr.Error()})
 	}
 
-	// Forwarded arrival from a peer: ownership guard fires if this
-	// node disagrees with the sender's view about K's owners.
-	dm.applyForwardedSet(s.ctx, it, req.Replicate)
+	// A node that does not own the key refuses the write rather than
+	// acknowledging something it did not keep; the sender must not count
+	// it toward its consistency level.
+	applyErr := dm.applyForwardedSet(s.ctx, item, req.Replicate)
+	if applyErr != nil {
+		return fctx.Status(errNotOwnerStatus).JSON(httpSetResponse{Error: applyErr.Error()})
+	}
 
 	return fctx.JSON(httpSetResponse{})
 }
@@ -410,13 +409,16 @@ func (*distHTTPServer) handleGet(fctx fiber.Ctx, dm *DistMemory) error {
 		return fctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{constants.ErrorLabel: constants.ErrMsgMissingCacheKey})
 	}
 
-	owners := dm.lookupOwners(key)
-	if len(owners) == 0 {
-		return fctx.Status(fiber.StatusNotFound).JSON(fiber.Map{constants.ErrorLabel: "not owner"})
+	// loadLocal returns a private copy and never an expired item, so the
+	// response is not racing a concurrent Touch on the stored item.
+	if item, ok := dm.loadLocal(key); ok {
+		wire := toWireItem(item)
+
+		return fctx.JSON(httpGetResponse{Found: true, Item: &wire})
 	}
 
-	if it, ok := dm.shardFor(key).items.Get(key); ok {
-		return fctx.JSON(httpGetResponse{Found: true, Item: it})
+	if tomb, ok := dm.localTombstone(key); ok {
+		return fctx.JSON(httpGetResponse{Tombstone: &httpTombstone{Version: tomb.version, Origin: tomb.origin}})
 	}
 
 	return fctx.JSON(httpGetResponse{Found: false})
@@ -442,7 +444,22 @@ func (s *distHTTPServer) handleRemove(fctx fiber.Ctx, dm *DistMemory) error {
 		return fctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{constants.ErrorLabel: "invalid replicate"})
 	}
 
-	dm.applyRemove(s.ctx, key, replicate)
+	// version and origin are absent on deletes sent by nodes running the
+	// previous protocol; a zero version is ordered on arrival.
+	version, versionErr := strconv.ParseUint(fctx.Query("version", "0"), 10, 64)
+	if versionErr != nil {
+		return fctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{constants.ErrorLabel: "invalid version"})
+	}
+
+	// The key and origin outlive this request inside the tombstone map,
+	// and fiber hands out strings backed by a buffer it reuses for the
+	// next request: copy them before they are stored.
+	stamp := writeStamp{version: version, origin: strings.Clone(fctx.Query("origin"))}
+
+	applyErr := dm.applyForwardedRemove(s.ctx, strings.Clone(key), stamp, replicate)
+	if applyErr != nil {
+		return fctx.Status(errNotOwnerStatus).JSON(fiber.Map{constants.ErrorLabel: applyErr.Error()})
+	}
 
 	return fctx.SendStatus(fiber.StatusOK)
 }

@@ -250,6 +250,54 @@ All notable changes to HyperCache are recorded here. The format follows
 
 ### Changed
 
+- **Replication is last-write-wins on a hybrid-clock version — for writes and deletes, through any node.**
+  Versions used to come from a per-node counter that restarted at zero, was never merged with versions seen
+  from peers, and was only assigned when a write entered through the key's primary; replicas stored whatever
+  arrived last. Now every write and delete is stamped by the node that coordinates it with a version from
+  [`versionClock`](pkg/backend/dist_clock.go) (`max(previous+1, wall-clock microseconds)`, advanced past every
+  version observed from peers), and every replica applies it through one compare-and-store
+  ([`pkg/backend/dist_store.go`](pkg/backend/dist_store.go)): the higher `(version, origin)` stamp wins, against
+  the stored item and against a tombstone. Applying the same write twice, or two writes in either order,
+  leaves a replica in the same state. Consequences worth knowing:
+   - Any node coordinates ([`pkg/backend/dist_write.go`](pkg/backend/dist_write.go)): it applies locally when
+     it owns the key and sends to the other owners in parallel. The write-consistency level, ack counting and
+     hinted handoff apply identically whichever node a client reaches; a write no longer hops through the
+     primary first, and a coordinator that owns nothing can still write when the primary is down.
+   - Deletes are versioned writes: they carry their stamp on the wire, honor the write-consistency level
+     (`Remove` can now return `ErrQuorumFailed`), and are hinted to owners that were unreachable.
+   - A node refuses a write or delete for a key it does not own with `ErrNotOwner` (HTTP 409 between nodes)
+     instead of acknowledging and discarding it.
+   - `Item.Version` values are microsecond-scale numbers, not small counters. They stay below 2^53.
+   - **Breaking:** `DistTransport.ForwardRemove` takes the delete's `version` and `origin`; `ForwardGet`
+     returns a non-nil item with `found == false` to report a tombstone. Custom transports must be updated.
+- **Quorum reads count the owners that answered and repair only the ones they saw behind.** A QUORUM/ALL read
+  used to count owners that *held* the key, so a key missing on one reachable replica could not be read with
+  another replica down; and it rewrote every owner on every read, whether or not it had looked at them. Reads
+  now take the newest state among the answers — item or tombstone — and repair exactly the owners that
+  answered with something older ([`pkg/backend/dist_read.go`](pkg/backend/dist_read.go)).
+- **TTL on the distributed backend is an absolute deadline, enforced locally.** The deadline is fixed when the
+  coordinator accepts the write and travels with the item, so every replica drops it at the same instant;
+  reads do not extend it. Expired items are never served, including to peers. Expiry is a local removal with
+  no tombstone ([`DistMemory.RemoveExpired`](pkg/backend/dist_store.go)); the cache's expiration pass uses it
+  instead of issuing replicated deletes. The in-memory backend keeps its existing sliding behavior.
+- **Inter-node wire format.** Items travel as an explicit DTO ([`pkg/backend/dist_http_types.go`](pkg/backend/dist_http_types.go))
+  carrying the value's type for `[]byte` and `string` (`value_type`), the absolute expiry (`expires_at_ms`) and
+  the write stamp; internal reads report tombstones. New nodes read the previous shapes; during a rolling
+  upgrade old nodes keep their old limitations for the items they handle.
+- **Hinted handoff keeps one hint per key and replays without holding the queue lock.** The queue holds the
+  newest write per (node, key), so it is bounded by distinct keys instead of by writes; a pass stops retrying
+  a node after its first failure. When the per-node cap is reached the incoming hint is dropped (counted as
+  `dist.hinted.dropped`) rather than the oldest one.
+- **Tombstones are collected by default** (10 minute retention, swept every minute, never shorter than twice
+  the hint TTL). They used to be kept for the life of the process unless both options were set.
+- **`HyperCache.Stop` stops a backend that owns resources.** The distributed backend's listener and background
+  loops used to keep running after `Stop` returned.
+- **Client API keys in the URL path are percent-decoded**, so a key names the same entry on the single-key
+  routes and in batch request bodies. Entries written earlier under their encoded spelling are no longer
+  reachable through the single-key routes and age out.
+- **Tests and helpers behind the `test` build tag run in every gate** (`make test`, `make test-race`, the test
+  workflow, the unit-test hook, golangci-lint). Six tests, including the only one covering the indirect-probe
+  relay, were compiled by nothing.
 - **Management server `defaultWriteTimeout` 5 s → 0 (no cap).** fasthttp resets WriteTimeout per response; the
   5 s default force-closed the new SSE stream at exactly that mark, the consumer saw "other side closed", and
   the monitor fell back to polling. Lifting the cap is safe for the mgmt port because it's internal-only and
@@ -316,6 +364,30 @@ All notable changes to HyperCache are recorded here. The format follows
 
 ### Fixed
 
+- **Concurrent deletes no longer crash the node.** The per-shard tombstone map was written without a lock by
+  deletes, by anti-entropy and by the tombstone sweeper; two deletes landing in the same shard aborted the
+  process with `fatal error: concurrent map writes`. Tombstones are now guarded by the shard's apply lock.
+- **The expiration pass no longer empties a distributed node.** `DistMemory.List` ignored its filters, so the
+  pass received every item instead of the expired ones and removed them all — as replicated deletes. `List`
+  now applies filters, and the pass re-checks each item before removing it.
+- **Keys borrowed from a request buffer no longer corrupt hints and tombstones.** `DistMemory.Set` and `Remove`
+  take a private copy of the key. Before, a hint queued while a replica was down could be replayed under a
+  key written by a later HTTP request — one key's value stored under another key.
+- **Merkle anti-entropy no longer treats "the peer does not have it" as a delete.** Syncing with a peer that
+  had restarted empty, or that did not own a key, removed the local copy. A delete now propagates only on the
+  evidence of a tombstone, in both directions; equal roots skip the key listing.
+- **The rebalancer no longer drops a key before its new owner confirmed it.** A failed or refused hand-off
+  keeps the local copy and retries on the next tick; a failed push to a new replica is hinted.
+- **A failing background pass no longer hangs `Stop`.** Worker-pool workers blocked on an error channel nobody
+  read; the send is now non-blocking.
+- **Redis `Remove` and `Clear` no longer report success as an error** (a nil `*ewrap.Error` returned as a
+  non-nil `error`).
+- **Loop duration statistics record a duration**, not the wall-clock time at which the pass started.
+- **`PUT /v1/cache/:key` stores the bytes the client sent.** A request with a `Content-Encoding` the server
+  could not decode used to store the decoder's error message as the value.
+- **Inter-node HTTP client.** It has its own connection pool (128 idle connections per peer, idle timeout
+  below the server's) instead of the process-wide default of two per host, and is closed on `Stop`.
+- **`scripts/tests/20-test-cluster-resilience.sh` reports failures.** Its cleanup trap ended in `exit 0`.
 - **applySet now clones the key string before storing it as the shard's map key.** Under HTTP traffic (Fiber +
   the v1 cache API), path parameters returned by `c.Params("key")` are backed by a pooled request buffer that
   the framework reuses for the next request. The original `applySet` stored the caller's string directly as
@@ -449,6 +521,14 @@ All notable changes to HyperCache are recorded here. The format follows
 
 ### Security
 
+- **An OIDC-only deployment is no longer open to anonymous callers.** Anonymous mode was decided before the
+  OIDC verifier was attached, so a node configured with only `HYPERCACHE_OIDC_ISSUER` served every request —
+  including ones with no credentials — as read, write and admin. The decision now runs after every credential
+  source is attached ([cmd/hypercache-server/main.go](cmd/hypercache-server/main.go)).
+- **A policy file that defines no credentials no longer boots open.** When any auth setting is present and the
+  resulting policy has no credential and no explicit `allow_anonymous: true`, the server refuses to start.
+- **The inter-node HTTP client does not follow redirects or honor `HTTP_PROXY`**, either of which could send
+  cluster traffic and the peer token to another host.
 - **Constant-time bearer-token compare on the client API.** Replaced the plaintext `got != want` check at
   [cmd/hypercache-server/main.go](cmd/hypercache-server/main.go) with `crypto/subtle.ConstantTimeCompare` to
   defeat timing side-channels. A naive string compare returns as soon as the first differing byte is found,

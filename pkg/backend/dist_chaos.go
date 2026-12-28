@@ -247,13 +247,19 @@ func (t *chaosTransport) ForwardGet(ctx context.Context, nodeID, key string) (*c
 	return t.inner.ForwardGet(ctx, nodeID, key)
 }
 
-func (t *chaosTransport) ForwardRemove(ctx context.Context, nodeID, key string, replicate bool) error {
+func (t *chaosTransport) ForwardRemove(
+	ctx context.Context,
+	nodeID, key string,
+	version uint64,
+	origin string,
+	replicate bool,
+) error {
 	err := t.applyFault()
 	if err != nil {
 		return err
 	}
 
-	return t.inner.ForwardRemove(ctx, nodeID, key, replicate)
+	return t.inner.ForwardRemove(ctx, nodeID, key, version, origin, replicate)
 }
 
 func (t *chaosTransport) Health(ctx context.Context, nodeID string) error {
@@ -342,4 +348,20 @@ func WithDistChaos(c *Chaos) DistMemoryOption {
 			}
 		}
 	}
+}
+
+// closeIdleConnections passes the shutdown signal through to a wrapped
+// transport that pools connections.
+func (t *chaosTransport) closeIdleConnections() {
+	if closer, ok := t.inner.(idleConnCloser); ok {
+		closer.closeIdleConnections()
+	}
+}
+
+// inline reports whether the wrapped transport completes its calls in
+// process; the wrapper adds no I/O of its own.
+func (t *chaosTransport) inline() bool {
+	inl, ok := t.inner.(inlineTransport)
+
+	return ok && inl.inline()
 }

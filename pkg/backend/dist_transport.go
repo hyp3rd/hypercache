@@ -12,9 +12,25 @@ import (
 
 // DistTransport defines forwarding operations needed by DistMemory.
 type DistTransport interface {
+	// ForwardSet delivers a versioned write to nodeID, which applies it
+	// with last-write-wins. A nil error means the node now holds that
+	// write or a newer one. A node that does not own the key refuses
+	// with sentinel.ErrNotOwner. replicate asks the node to pass the
+	// write on to the key's other owners.
 	ForwardSet(ctx context.Context, nodeID string, item *cache.Item, replicate bool) error
-	ForwardGet(ctx context.Context, nodeID, key string) (*cache.Item, bool, error)
-	ForwardRemove(ctx context.Context, nodeID, key string, replicate bool) error
+	// ForwardGet reads key from nodeID. found reports a live item. When
+	// the node holds a tombstone for the key instead, found is false and
+	// the returned item is non-nil, carrying only the key and the
+	// tombstone's Version and Origin. When the node holds nothing for
+	// the key, the item is nil.
+	ForwardGet(ctx context.Context, nodeID, key string) (item *cache.Item, found bool, err error)
+	// ForwardRemove delivers a versioned delete to nodeID, identified by
+	// the (version, origin) stamp its coordinator assigned. The node
+	// applies it with last-write-wins and refuses keys it does not own,
+	// exactly as for ForwardSet. A zero version is an unversioned delete
+	// from a node running the previous protocol; the receiver orders it
+	// as a delete made on arrival.
+	ForwardRemove(ctx context.Context, nodeID, key string, version uint64, origin string, replicate bool) error
 	Health(ctx context.Context, nodeID string) error
 	// IndirectHealth asks `relayNodeID` to probe `targetNodeID` on the
 	// caller's behalf. Used by the SWIM-style indirect-probe path: when
@@ -148,12 +164,7 @@ func (t *InProcessTransport) ForwardSet(ctx context.Context, nodeID string, item
 		return sentinel.ErrBackendNotFound
 	}
 
-	// Forwarded arrival: ownership guard fires if the receiver's
-	// ring view says this node isn't an owner of the key. Stops
-	// divergent-view senders from planting stuck keys.
-	b.applyForwardedSet(ctx, item, replicate)
-
-	return nil
+	return b.applyForwardedSet(ctx, item, replicate)
 }
 
 // ForwardGet forwards a get operation to the specified backend node.
@@ -163,24 +174,31 @@ func (t *InProcessTransport) ForwardGet(_ context.Context, nodeID, key string) (
 		return nil, false, sentinel.ErrBackendNotFound
 	}
 
-	it, ok2 := b.shardFor(key).items.GetCopy(key)
-	if !ok2 {
-		return nil, false, nil
+	if item, found := b.loadLocal(key); found {
+		return item, true, nil
 	}
 
-	return it, true, nil
+	if tomb, deleted := b.localTombstone(key); deleted {
+		return tombstoneItem(key, tomb.stamp()), false, nil
+	}
+
+	return nil, false, nil
 }
 
 // ForwardRemove forwards a remove operation.
-func (t *InProcessTransport) ForwardRemove(ctx context.Context, nodeID, key string, replicate bool) error {
+func (t *InProcessTransport) ForwardRemove(
+	ctx context.Context,
+	nodeID, key string,
+	version uint64,
+	origin string,
+	replicate bool,
+) error {
 	b, ok := t.lookup(nodeID)
 	if !ok {
 		return sentinel.ErrBackendNotFound
 	}
 
-	b.applyRemove(ctx, key, replicate)
-
-	return nil
+	return b.applyForwardedRemove(ctx, key, writeStamp{version: version, origin: origin}, replicate)
 }
 
 // Health probes a backend.
@@ -262,3 +280,7 @@ func (t *InProcessTransport) lookup(nodeID string) (*DistMemory, bool) {
 
 	return b, ok
 }
+
+// inline reports that calls complete in process, so fan-out to this
+// transport runs on the caller's goroutine.
+func (*InProcessTransport) inline() bool { return true }

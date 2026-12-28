@@ -26,6 +26,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
 	"strconv"
@@ -679,6 +680,31 @@ const (
 	listKeysHardMax      = 50000
 )
 
+// errMissingPathKey is returned when the :key path segment is empty.
+var errMissingPathKey = ewrap.New("missing key in path")
+
+// pathKey returns the cache key named by the :key path segment.
+//
+// Two things happen to the raw parameter before it is used as a key. It
+// is percent-decoded, so a key means the same thing on the single-key
+// routes as it does inside a batch request body. And it is copied:
+// fiber hands out a string backed by a buffer it reuses for the next
+// request, while the cache keeps the key for as long as the entry, the
+// hint or the tombstone built from it lives.
+func pathKey(c fiber.Ctx) (string, error) {
+	raw := c.Params("key")
+	if raw == "" {
+		return "", errMissingPathKey
+	}
+
+	key, err := url.PathUnescape(raw)
+	if err != nil {
+		return "", ewrap.Wrap(err, "invalid key in path")
+	}
+
+	return strings.Clone(key), nil
+}
+
 // handlePut implements PUT /v1/cache/:key.
 // Body is the raw value (any content type). Optional ?ttl=<dur>
 // applies a relative expiration; empty/absent means no expiration.
@@ -687,9 +713,9 @@ const (
 // owners list is the operator's visibility into where the value
 // actually landed across the cluster.
 func handlePut(c fiber.Ctx, nodeCtx *nodeContext) error {
-	key := c.Params("key")
-	if key == "" {
-		return jsonErr(c, fiber.StatusBadRequest, codeBadRequest, "missing key in path")
+	key, keyErr := pathKey(c)
+	if keyErr != nil {
+		return jsonErr(c, fiber.StatusBadRequest, codeBadRequest, keyErr.Error())
 	}
 
 	ttl := time.Duration(0)
@@ -703,7 +729,10 @@ func handlePut(c fiber.Ctx, nodeCtx *nodeContext) error {
 		ttl = parsed
 	}
 
-	body := c.Body()
+	// BodyRaw, not Body: the value is opaque bytes. Body would decode a
+	// Content-Encoding the client set, and on a decode failure it returns
+	// the error text as if it were the body — which was then stored.
+	body := c.BodyRaw()
 
 	value := make([]byte, len(body))
 	copy(value, body) // detach from fiber's pooled body buffer
@@ -875,9 +904,9 @@ func setItemHeaders(c fiber.Ctx, key string, it *cache.Item, nodeCtx *nodeContex
 // owners, etc. Lets API clients fetch metadata in one round-trip
 // instead of GET + HEAD.
 func handleGet(c fiber.Ctx, nodeCtx *nodeContext) error {
-	key := c.Params("key")
-	if key == "" {
-		return jsonErr(c, fiber.StatusBadRequest, codeBadRequest, "missing key in path")
+	key, keyErr := pathKey(c)
+	if keyErr != nil {
+		return jsonErr(c, fiber.StatusBadRequest, codeBadRequest, keyErr.Error())
 	}
 
 	it, ok := nodeCtx.hc.GetWithInfo(c.Context(), key)
@@ -1174,8 +1203,8 @@ func classifyErrCode(err error) string {
 // without paying the value-transfer cost. Useful for
 // cache-revalidation flows and conditional logic.
 func handleHead(c fiber.Ctx, nodeCtx *nodeContext) error {
-	key := c.Params("key")
-	if key == "" {
+	key, keyErr := pathKey(c)
+	if keyErr != nil {
 		return c.SendStatus(fiber.StatusBadRequest)
 	}
 
@@ -1285,9 +1314,9 @@ func decodeBase64Bytes(s string) ([]byte, bool) {
 // supposed to live — useful for follow-up retries against a
 // peer.
 func handleDelete(c fiber.Ctx, nodeCtx *nodeContext) error {
-	key := c.Params("key")
-	if key == "" {
-		return jsonErr(c, fiber.StatusBadRequest, codeBadRequest, "missing key in path")
+	key, keyErr := pathKey(c)
+	if keyErr != nil {
+		return jsonErr(c, fiber.StatusBadRequest, codeBadRequest, keyErr.Error())
 	}
 
 	owners := nodeCtx.hc.ClusterOwners(key)
@@ -1310,9 +1339,9 @@ func handleDelete(c fiber.Ctx, nodeCtx *nodeContext) error {
 // the owners array even when the key has never been written, since
 // the ring is deterministic from the key + membership.
 func handleOwners(c fiber.Ctx, nodeCtx *nodeContext) error {
-	key := c.Params("key")
-	if key == "" {
-		return jsonErr(c, fiber.StatusBadRequest, codeBadRequest, "missing key in path")
+	key, keyErr := pathKey(c)
+	if keyErr != nil {
+		return jsonErr(c, fiber.StatusBadRequest, codeBadRequest, keyErr.Error())
 	}
 
 	return c.JSON(ownersResponse{
@@ -1559,6 +1588,43 @@ func handleCan(c fiber.Ctx) error {
 
 func main() { os.Exit(run()) }
 
+// settleAnonymousAccess decides whether the client API runs open, and
+// reports whether the node may start.
+//
+// Open mode is a default only for a node started with no auth settings
+// at all — the zero-config development posture, kept so a bare
+// `docker run` still works, with a loud warning. Once the operator asked
+// for any form of auth (a policy file, a token, OIDC) the node never
+// falls back to anonymous by itself: anonymous callers receive every
+// scope, so a configuration that ends up without a usable credential is
+// refused at boot rather than served to everyone as an administrator.
+func settleAnonymousAccess(cfg *envConfig, logger *slog.Logger) bool {
+	if cfg.AuthPolicy.IsConfigured() || cfg.AuthPolicy.AllowAnonymous {
+		return true
+	}
+
+	authRequested := os.Getenv(httpauth.EnvAuthConfig) != "" ||
+		os.Getenv(httpauth.EnvAuthToken) != "" ||
+		cfg.OIDCIssuer != ""
+	if authRequested {
+		logger.Error(
+			"client API auth is configured but defines no credentials; refusing to start open. " +
+				"Add an identity, or set allow_anonymous: true in the policy file to run open on purpose",
+		)
+
+		return false
+	}
+
+	logger.Warn(
+		"hypercache-server running with no client API auth configured; set " +
+			httpauth.EnvAuthConfig + " or " + httpauth.EnvAuthToken + " for production",
+	)
+
+	cfg.AuthPolicy.AllowAnonymous = true
+
+	return true
+}
+
 // run is the testable main body — separated so deferred cleanup
 // (context cancel, future cleanups) executes before process exit.
 // Returns 0 on clean shutdown, 1 on construction failure.
@@ -1579,25 +1645,17 @@ func run() int {
 
 	slog.SetDefault(logger)
 
-	// Preserve the pre-v2 zero-config dev posture: when neither
-	// HYPERCACHE_AUTH_CONFIG nor HYPERCACHE_AUTH_TOKEN is set, the
-	// loader returns the zero Policy, and we explicitly opt into
-	// AllowAnonymous mode here with a loud warning. Without this,
-	// every protected route would 401 — every existing
-	// `docker run hypercache` would break on upgrade.
-	if !cfg.AuthPolicy.IsConfigured() {
-		logger.Warn(
-			"hypercache-server running with no client API auth configured; set " +
-				httpauth.EnvAuthConfig + " or " + httpauth.EnvAuthToken + " for production",
-		)
-
-		cfg.AuthPolicy.AllowAnonymous = true
-	}
-
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
 	if !attachOIDCVerifier(ctx, &cfg, logger) {
+		return 1
+	}
+
+	// Decided only now, with every credential source attached: deciding
+	// before the OIDC verifier exists would see "nothing configured" on
+	// an OIDC-only node and open it to everyone.
+	if !settleAnonymousAccess(&cfg, logger) {
 		return 1
 	}
 

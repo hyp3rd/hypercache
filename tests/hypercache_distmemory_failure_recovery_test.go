@@ -23,12 +23,16 @@ func generateReplicaWrites(ctx context.Context, b *backend.DistMemory, key strin
 	}
 }
 
-// waitForHintDelivery polls until the replica node returns a non-nil item
-// for key, indicating the hinted-handoff replay has completed.
-func waitForHintDelivery(ctx context.Context, replica *backend.DistMemory, key string, timeout time.Duration) bool {
+// waitForHintDelivery polls until the replica holds key in its own store,
+// replaying the primary's hints on each round. It checks the replica's
+// local state on purpose: a Get on the replica would be answered by the
+// primary and would report success even if no hint was ever delivered.
+func waitForHintDelivery(ctx context.Context, primary, replica *backend.DistMemory, key string, timeout time.Duration) bool {
 	deadline := time.Now().Add(timeout)
 	for time.Now().Before(deadline) {
-		if it, ok := replica.Get(ctx, key); ok && it != nil {
+		primary.ReplayHintsForTest(ctx)
+
+		if replica.LocalContains(key) {
 			return true
 		}
 
@@ -86,12 +90,32 @@ func TestDistFailureRecovery(t *testing.T) { //nolint:paralleltest // mutates sh
 	waitForDeadTransition(b1, 2*time.Second)
 	assertNodeFailureMetrics(t, b1.Metrics())
 
-	// Bring b2 back online and force a replay cycle.
+	// The eight writes all target one key: the queue keeps only the
+	// newest of them for the unreachable replica.
+	if queued := b1.HintedQueueSize(string(b2.LocalNodeID())); queued != 1 {
+		t.Fatalf("hint queue for the down replica: want 1 (newest write per key), got %d", queued)
+	}
+
+	// b2 is back but lost its copy while it was away. Until it is a ring
+	// member again it refuses writes for the key, and the hint must stay
+	// queued rather than be counted as delivered.
+	b2.DebugDropLocal(key)
 	dc.Transport.Register(b2)
 	b1.ReplayHintsForTest(ctx)
 
-	if !waitForHintDelivery(ctx, b2, key, 2*time.Second) {
-		t.Fatalf("expected hinted value delivered after recovery")
+	if b1.Metrics().HintedReplayed != 0 || b2.LocalContains(key) {
+		t.Fatalf("hint reported delivered to a node that is not an owner yet")
+	}
+
+	// Rejoin: b2 becomes an owner again and the retained hint lands.
+	dc.Membership.Upsert(cluster.NewNode(string(b2.LocalNodeID()), b2.LocalNodeAddr()))
+
+	if !waitForHintDelivery(ctx, b1, b2, key, 2*time.Second) {
+		t.Fatalf("expected hinted value delivered to the replica's own store after recovery")
+	}
+
+	if got, _ := b2.LocalItem(key); got == nil || got.Value != "v1-update" {
+		t.Fatalf("replica holds %v after replay, want the hinted write", got)
 	}
 
 	if b1.Metrics().HintedReplayed == 0 {
