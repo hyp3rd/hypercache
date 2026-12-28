@@ -146,6 +146,9 @@ func (cacheBackend *Redis) Remove(ctx context.Context, keys ...string) error {
 // Clear removes all items from the cache.
 func (cacheBackend *Redis) Clear(ctx context.Context) error {
 	_, err := cacheBackend.rdb.FlushDB(ctx).Result()
+	if err != nil {
+		return ewrap.Wrap(err, "flushing database", ewrap.WithRetry(maxRetries, retriesDelay))
+	}
 
-	return ewrap.Wrap(err, "flushing database", ewrap.WithRetry(maxRetries, retriesDelay))
+	return nil
 }

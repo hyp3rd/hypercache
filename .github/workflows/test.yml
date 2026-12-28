@@ -37,7 +37,7 @@ jobs:
       - name: Test (race + shuffle + repeated)
         run: >
           RUN_INTEGRATION_TEST=yes
-          go test -race -count=10 -shuffle=on -timeout=15m
+          go test -tags test -race -count=10 -shuffle=on -timeout=15m
           -coverprofile=coverage.out ./...
       - name: Upload coverage artifact
         uses: actions/upload-artifact@v7

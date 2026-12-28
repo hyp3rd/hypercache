@@ -130,6 +130,9 @@ func (cacheBackend *RedisCluster) Remove(ctx context.Context, keys ...string) er
 // Clear flushes the database.
 func (cacheBackend *RedisCluster) Clear(ctx context.Context) error {
 	_, err := cacheBackend.rdb.FlushDB(ctx).Result()
+	if err != nil {
+		return ewrap.Wrap(err, "flushing database", ewrap.WithRetry(clusterMaxRetries, clusterRetriesDelay))
+	}
 
-	return ewrap.Wrap(err, "flushing database", ewrap.WithRetry(clusterMaxRetries, clusterRetriesDelay))
+	return nil
 }

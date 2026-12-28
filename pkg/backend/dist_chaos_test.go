@@ -31,7 +31,7 @@ func (*recordingTransport) ForwardGet(_ context.Context, _, _ string) (*cache.It
 	return nil, false, nil
 }
 
-func (*recordingTransport) ForwardRemove(_ context.Context, _, _ string, _ bool) error {
+func (*recordingTransport) ForwardRemove(_ context.Context, _, _ string, _ uint64, _ string, _ bool) error {
 	return nil
 }
 

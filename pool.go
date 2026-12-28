@@ -81,6 +81,8 @@ func (pool *WorkerPool) Shutdown() {
 }
 
 // Errors returns a channel that can be used to receive errors from the worker pool.
+// The channel holds at most one error per worker; errors produced while
+// it is full are dropped rather than stalling the pool.
 func (pool *WorkerPool) Errors() <-chan error {
 	return pool.errorChan
 }
@@ -131,7 +133,14 @@ func (pool *WorkerPool) worker() {
 
 			err := job()
 			if err != nil {
-				pool.errorChan <- err
+				// Never block here. Nothing is obliged to read Errors(),
+				// and a worker parked on a full channel would never mark
+				// its job done: background work would stop and Shutdown
+				// would wait forever. An error nobody collects is dropped.
+				select {
+				case pool.errorChan <- err:
+				default:
+				}
 			}
 
 			pool.wg.Done()

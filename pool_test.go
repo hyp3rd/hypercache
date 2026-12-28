@@ -196,3 +196,47 @@ func TestWorkerPool_EnqueueAfterShutdownDrops(t *testing.T) {
 	// Repeat Shutdown is idempotent.
 	pool.Shutdown()
 }
+
+// TestWorkerPool_FailingJobsDoNotStallShutdown feeds the pool more
+// failing jobs than its error channel can hold while nothing reads
+// Errors(). Workers used to block on the full channel before marking
+// their job done, so background work stopped and Shutdown never
+// returned — which is how a cache whose eviction or expiration pass kept
+// failing would hang in Stop.
+func TestWorkerPool_FailingJobsDoNotStallShutdown(t *testing.T) {
+	t.Parallel()
+
+	const (
+		workers = 2
+		jobs    = 50
+	)
+
+	pool := NewWorkerPool(workers)
+	errJob := ewrap.New("job failed")
+
+	var ran sync.WaitGroup
+
+	ran.Add(jobs)
+
+	for range jobs {
+		pool.Enqueue(func() error {
+			defer ran.Done()
+
+			return errJob
+		})
+	}
+
+	done := make(chan struct{})
+
+	go func() {
+		ran.Wait()
+		pool.Shutdown()
+		close(done)
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("pool stalled: failing jobs blocked the workers and Shutdown did not return")
+	}
+}

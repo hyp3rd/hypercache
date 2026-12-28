@@ -3,6 +3,8 @@ package backend
 import (
 	"context"
 	"log/slog"
+	"strconv"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -48,7 +50,7 @@ func (*scriptedTransport) ForwardGet(_ context.Context, _, _ string) (*cache.Ite
 	return nil, false, nil
 }
 
-func (*scriptedTransport) ForwardRemove(_ context.Context, _, _ string, _ bool) error {
+func (*scriptedTransport) ForwardRemove(_ context.Context, _, _ string, _ uint64, _ string, _ bool) error {
 	return nil
 }
 
@@ -73,7 +75,7 @@ func (*scriptedTransport) ListKeys(_ context.Context, _, _ string) ([]string, er
 }
 
 // newMigrationHintTestDM builds a DistMemory with just enough wiring to
-// drive queueHint + processHint directly. We bypass NewDistMemory to
+// drive queueHint + attemptHint directly. We bypass NewDistMemory to
 // avoid spinning a real cluster — the goal is to exercise the
 // source-aware counters in isolation. Hint TTL is set to one minute
 // (large enough that no test cares about expiry except the one that
@@ -101,10 +103,11 @@ func TestMigrationHint_QueueTagsSource(t *testing.T) {
 	t.Parallel()
 
 	dm, _ := newMigrationHintTestDM(t)
-	item := &cache.Item{Key: "k1", Value: []byte("v"), Version: 1, Origin: migrationHintTestOrigin}
+	migrated := &cache.Item{Key: "k-migrated", Value: []byte("v"), Version: 1, Origin: migrationHintTestOrigin}
+	replicated := &cache.Item{Key: "k-replicated", Value: []byte("v"), Version: 1, Origin: migrationHintTestOrigin}
 
-	dm.queueHint("peer-B", item, hintSourceMigration)
-	dm.queueHint("peer-B", item, hintSourceReplication)
+	dm.queueHint("peer-B", migrated, hintSourceMigration)
+	dm.queueHint("peer-B", replicated, hintSourceReplication)
 
 	if got := dm.metrics.hintedQueued.Load(); got != 2 {
 		t.Errorf("aggregate hintedQueued: want 2, got %d", got)
@@ -117,23 +120,72 @@ func TestMigrationHint_QueueTagsSource(t *testing.T) {
 	dm.hintsMu.Lock()
 
 	queue := dm.hints["peer-B"]
+	migratedSource := queue[migrated.Key].source
+	replicatedSource := queue[replicated.Key].source
+	queued := len(queue)
+
 	dm.hintsMu.Unlock()
 
-	if len(queue) != 2 {
-		t.Fatalf("queue length: want 2, got %d", len(queue))
+	if queued != 2 {
+		t.Fatalf("queue length: want 2, got %d", queued)
 	}
 
-	if queue[0].source != hintSourceMigration {
-		t.Errorf("queue[0].source: want hintSourceMigration, got %d", queue[0].source)
+	if migratedSource != hintSourceMigration {
+		t.Errorf("%s source: want hintSourceMigration, got %d", migrated.Key, migratedSource)
 	}
 
-	if queue[1].source != hintSourceReplication {
-		t.Errorf("queue[1].source: want hintSourceReplication, got %d", queue[1].source)
+	if replicatedSource != hintSourceReplication {
+		t.Errorf("%s source: want hintSourceReplication, got %d", replicated.Key, replicatedSource)
+	}
+}
+
+// TestHintQueue_KeepsOnlyNewestWritePerKey pins the queue's coalescing
+// rule: one hint per (node, key), holding the newest write. Replicas
+// apply hints with last-write-wins, so older hints for a key would be
+// discarded on arrival anyway — and the rebalancer re-offers the same
+// item on every tick while a new owner is unreachable, which must not
+// grow the queue.
+func TestHintQueue_KeepsOnlyNewestWritePerKey(t *testing.T) {
+	t.Parallel()
+
+	dm, _ := newMigrationHintTestDM(t)
+
+	older := &cache.Item{Key: "k1", Value: []byte("old"), Version: 5, Origin: migrationHintTestOrigin}
+	newer := &cache.Item{Key: "k1", Value: []byte("newer-value"), Version: 9, Origin: migrationHintTestOrigin}
+
+	dm.queueHint("peer-B", older, hintSourceReplication)
+	dm.queueHint("peer-B", older, hintSourceReplication) // same write offered again: no growth
+	dm.queueHint("peer-B", newer, hintSourceReplication) // newer write replaces it
+	dm.queueHint("peer-B", older, hintSourceReplication) // an older write never displaces a newer one
+
+	dm.hintsMu.Lock()
+
+	queue := dm.hints["peer-B"]
+	queued := len(queue)
+	held := queue["k1"].item
+	total, bytes := dm.hintTotal, dm.hintBytes
+
+	dm.hintsMu.Unlock()
+
+	if queued != 1 || total != 1 {
+		t.Fatalf("want exactly one hint for the key, got queue=%d accounted=%d", queued, total)
+	}
+
+	if held.Version != newer.Version {
+		t.Errorf("queued hint: want version %d, got %d", newer.Version, held.Version)
+	}
+
+	if want := approxHintSize(newer); bytes != want {
+		t.Errorf("accounted bytes: want %d (the surviving hint), got %d", want, bytes)
+	}
+
+	if got := dm.metrics.hintedQueued.Load(); got != 2 {
+		t.Errorf("hintedQueued: want 2 (first write, then its replacement), got %d", got)
 	}
 }
 
 // TestMigrationHint_ReplaySuccessUpdatesPerSourceCounters drives
-// processHint manually through its happy path and confirms migration
+// attemptHint manually through its happy path and confirms migration
 // hints get tallied separately, replication hints do not bump the
 // migration counter, and last_age_ns moves to a non-zero value.
 func TestMigrationHint_ReplaySuccessUpdatesPerSourceCounters(t *testing.T) {
@@ -159,12 +211,12 @@ func TestMigrationHint_ReplaySuccessUpdatesPerSourceCounters(t *testing.T) {
 
 	now := time.Now()
 
-	if action := dm.processHint(context.Background(), "peer-B", migEntry, now); action != 1 {
-		t.Errorf("migration replay: want action=1 (remove), got %d", action)
+	if attempt := dm.attemptHint(context.Background(), "peer-B", migEntry, now); attempt != hintSettled {
+		t.Errorf("migration replay: want the hint settled, got outcome %d", attempt)
 	}
 
-	if action := dm.processHint(context.Background(), "peer-B", repEntry, now); action != 1 {
-		t.Errorf("replication replay: want action=1 (remove), got %d", action)
+	if attempt := dm.attemptHint(context.Background(), "peer-B", repEntry, now); attempt != hintSettled {
+		t.Errorf("replication replay: want the hint settled, got outcome %d", attempt)
 	}
 
 	if got := dm.metrics.hintedReplayed.Load(); got != 2 {
@@ -188,7 +240,7 @@ func TestMigrationHint_ReplaySuccessUpdatesPerSourceCounters(t *testing.T) {
 }
 
 // TestMigrationHint_ExpiredBumpsPerSourceCounter exercises the expired
-// branch of processHint with a hint whose expire is in the past, and
+// branch of attemptHint with a hint whose expire is in the past, and
 // verifies the migration-source expired counter ticks.
 func TestMigrationHint_ExpiredBumpsPerSourceCounter(t *testing.T) {
 	t.Parallel()
@@ -204,8 +256,8 @@ func TestMigrationHint_ExpiredBumpsPerSourceCounter(t *testing.T) {
 		source:   hintSourceMigration,
 	}
 
-	if action := dm.processHint(context.Background(), "peer-B", migEntry, now); action != 1 {
-		t.Errorf("expired migration: want action=1 (remove), got %d", action)
+	if attempt := dm.attemptHint(context.Background(), "peer-B", migEntry, now); attempt != hintSettled {
+		t.Errorf("expired migration: want the hint settled, got outcome %d", attempt)
 	}
 
 	if got := dm.metrics.hintedExpired.Load(); got != 1 {
@@ -243,8 +295,8 @@ func TestMigrationHint_TransportErrorKeepsEntry(t *testing.T) {
 		source:   hintSourceMigration,
 	}
 
-	if action := dm.processHint(context.Background(), "peer-B", migEntry, now); action != 0 {
-		t.Errorf("transport error: want action=0 (keep for retry), got %d", action)
+	if attempt := dm.attemptHint(context.Background(), "peer-B", migEntry, now); attempt != hintUnreachable {
+		t.Errorf("transport error: want the hint kept for retry, got outcome %d", attempt)
 	}
 
 	if got := dm.metrics.hintedDropped.Load(); got != 0 {
@@ -276,8 +328,8 @@ func TestMigrationHint_NotFoundKeepsEntry(t *testing.T) {
 		source:   hintSourceMigration,
 	}
 
-	if action := dm.processHint(context.Background(), "peer-B", migEntry, now); action != 0 {
-		t.Errorf("not-found: want action=0 (keep), got %d", action)
+	if attempt := dm.attemptHint(context.Background(), "peer-B", migEntry, now); attempt != hintUnreachable {
+		t.Errorf("not-found: want the hint kept for retry, got outcome %d", attempt)
 	}
 
 	if got := dm.metrics.migrationHintDropped.Load(); got != 0 {
@@ -315,5 +367,69 @@ func TestMigrationHint_GlobalCapDropTagsSource(t *testing.T) {
 
 	if got := dm.metrics.hintedQueued.Load(); got != 0 {
 		t.Errorf("hintedQueued must not increment on drop: got %d", got)
+	}
+}
+
+// refusingTransport accepts every write except those for keys with the
+// "refused-" prefix, which it turns down the way a node does for a key
+// it does not own.
+type refusingTransport struct {
+	scriptedTransport
+
+	delivered atomic.Int64
+}
+
+func (r *refusingTransport) ForwardSet(_ context.Context, _ string, item *cache.Item, _ bool) error {
+	if strings.HasPrefix(item.Key, "refused-") {
+		return sentinel.ErrNotOwner
+	}
+
+	r.delivered.Add(1)
+
+	return nil
+}
+
+// TestHintReplay_RefusalDoesNotBlockOtherHints checks a replay pass keeps
+// delivering to a node that refused some hints. A refusal means the node
+// is up but does not own that key in its ring view; only a node that
+// cannot be reached ends the pass early.
+func TestHintReplay_RefusalDoesNotBlockOtherHints(t *testing.T) {
+	t.Parallel()
+
+	const (
+		refused     = hintRefusalBudget - 1
+		deliverable = 40
+	)
+
+	transport := &refusingTransport{}
+	dm := &DistMemory{
+		logger:    slog.New(slog.DiscardHandler),
+		hintTTL:   time.Minute,
+		localNode: cluster.NewNode(migrationHintTestOrigin, "127.0.0.1:0"),
+	}
+	dm.storeTransport(transport)
+
+	for i := range refused {
+		dm.queueHint("peer-B", &cache.Item{Key: "refused-" + strconv.Itoa(i), Value: "v", Version: 1}, hintSourceReplication)
+	}
+
+	for i := range deliverable {
+		dm.queueHint("peer-B", &cache.Item{Key: "ok-" + strconv.Itoa(i), Value: "v", Version: 1}, hintSourceReplication)
+	}
+
+	dm.replayHints(context.Background())
+
+	if got := transport.delivered.Load(); got != deliverable {
+		t.Fatalf("delivered %d of %d hints the node would accept; refusals must not end the pass", got, deliverable)
+	}
+
+	dm.hintsMu.Lock()
+
+	left, total := len(dm.hints["peer-B"]), dm.hintTotal
+
+	dm.hintsMu.Unlock()
+
+	if left != refused || total != refused {
+		t.Fatalf("after the pass: queue=%d accounted=%d, want the %d refused hints kept for retry", left, total, refused)
 	}
 }

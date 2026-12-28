@@ -2,10 +2,12 @@ package tests
 
 import (
 	"context"
+	"errors"
 	"slices"
 	"testing"
 	"time"
 
+	"github.com/hyp3rd/hypercache/internal/sentinel"
 	"github.com/hyp3rd/hypercache/pkg/backend"
 	cache "github.com/hyp3rd/hypercache/pkg/cache/v2"
 )
@@ -233,8 +235,11 @@ func cacheKeySuffix(i int) string {
 // the receiver-side guard introduced for the persistent-divergent-
 // ring-view scenario: when a peer Forwards a Set for a key whose
 // owners list (per the receiver's view) doesn't include the
-// receiver, the receiver MUST silently drop the write instead of
-// planting it. Without this guard, the migration target's
+// receiver, the receiver MUST refuse the write instead of planting it,
+// and MUST say so: a refusal reported as success would be counted by
+// the sender as an acknowledgement toward its consistency level, and
+// would let a rebalancing node drop a key nobody kept. Without this
+// guard, the migration target's
 // replicate-fan-out re-plants stuck keys on the original source on
 // every rebalance tick — even after the source releases the local
 // copy — because the target's view still treats the source as a
@@ -270,12 +275,12 @@ func TestDistRebalance_ApplyOwnershipGuardRefusesForeignWrites(t *testing.T) {
 
 	// Issue a Forward directly to the non-owner via the shared
 	// in-process transport. Pre-guard this planted the item on the
-	// non-owner's shard; post-guard the call returns nil but the
-	// shard stays clean and the refused-counter ticks up.
+	// non-owner's shard; with the guard the call is refused with
+	// ErrNotOwner, the shard stays clean and the refused-counter ticks up.
 	err := dc.Transport.ForwardSet(context.Background(), string(nonOwner.LocalNodeID()),
 		&cache.Item{Key: key, Value: "foreign"}, false)
-	if err != nil {
-		t.Fatalf("ForwardSet returned an error: %v (best-effort contract requires nil)", err)
+	if !errors.Is(err, sentinel.ErrNotOwner) {
+		t.Fatalf("ForwardSet to a non-owner: got %v, want ErrNotOwner (a refusal must not look like an ack)", err)
 	}
 
 	if nonOwner.LocalContains(key) {

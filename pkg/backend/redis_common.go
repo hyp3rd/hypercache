@@ -139,6 +139,12 @@ func redisRemove(ctx context.Context, client redisCmd, keysSetName string, keys 
 	}
 
 	_, err = pipe.Exec(ctx)
+	if err != nil {
+		// Wrap only a real failure: ewrap.Wrap returns a nil *ewrap.Error
+		// for a nil cause, and that pointer stored in an error interface
+		// is non-nil — a successful call would report an error.
+		return ewrap.Wrap(err, "executing pipeline")
+	}
 
-	return ewrap.Wrap(err, "executing pipeline")
+	return nil
 }

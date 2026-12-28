@@ -165,6 +165,10 @@ wait_for_recovery() {
 }
 
 cleanup() {
+	# Keep the script's own exit status: an EXIT trap that ends in
+	# `exit 0` turns every failed assertion into a passing run.
+	local status=$?
+
 	# Defensively ensure the killed container is brought back —
 	# even a failing test should not leave the docker stack in a
 	# half-down state for follow-up runs.
@@ -175,7 +179,7 @@ cleanup() {
 		docker compose -f "$COMPOSE_FILE" start "$KILL_NODE" >/dev/null 2>&1 || sleep 2 || exit 1
 	fi
 
-	exit 0
+	exit "$status"
 }
 
 trap cleanup EXIT

@@ -121,35 +121,11 @@ func (hyperCache *HyperCache[T]) expirationLoop(ctx context.Context) {
 
 		start := time.Now()
 
-		defer hyperCache.StatsCollector.Timing("expiration_loop_duration", time.Now().UnixNano())
+		defer hyperCache.observeLoopDuration("expiration_loop_duration", start)
 
-		var (
-			expiredCount int64
-			items        []*cache.Item
-			err          error
-		)
-
-		// get all expired items
-		items, err = hyperCache.List(ctx,
-			backend.WithSortBy(constants.SortByExpiration.String()),
-			backend.WithFilterFunc(func(item *cache.Item) bool {
-				return item.Expiration > 0 && time.Since(item.LastAccess) > item.Expiration
-			}))
+		expiredCount, err := hyperCache.removeExpired(ctx)
 		if err != nil {
 			return err
-		}
-
-		// iterate all expired items and remove them
-		for _, item := range items {
-			expiredCount++
-
-			err := hyperCache.Remove(ctx, item.Key)
-			if err != nil {
-				return err
-			}
-
-			hyperCache.itemPoolManager.Put(item)
-			hyperCache.StatsCollector.Incr("item_expired_count", 1)
 		}
 
 		itemCount := int64(hyperCache.backend.Count(ctx))
@@ -176,6 +152,66 @@ func (hyperCache *HyperCache[T]) expirationLoop(ctx context.Context) {
 
 		return nil
 	})
+}
+
+// observeLoopDuration records how long a background pass that began at
+// start took. Deferring it with the start time measures the pass;
+// evaluating time.Now() in the defer statement itself would record the
+// wall clock instead.
+func (hyperCache *HyperCache[T]) observeLoopDuration(stat constants.Stat, start time.Time) {
+	hyperCache.StatsCollector.Timing(stat, time.Since(start).Nanoseconds())
+}
+
+// expiringBackend is implemented by backends that expire their own
+// entries. The distributed backend does: each replica drops an item when
+// the absolute deadline it stores has passed. Expiry there must not go
+// through Remove, which is a replicated delete that leaves a tombstone on
+// every owner.
+type expiringBackend interface {
+	RemoveExpired(ctx context.Context) (int, error)
+}
+
+// removeExpired drops the items whose TTL has elapsed and returns how
+// many were removed.
+func (hyperCache *HyperCache[T]) removeExpired(ctx context.Context) (int64, error) {
+	if expirer, ok := any(hyperCache.backend).(expiringBackend); ok {
+		removed, err := expirer.RemoveExpired(ctx)
+
+		expired := int64(removed)
+		if expired > 0 {
+			hyperCache.StatsCollector.Incr("item_expired_count", expired)
+		}
+
+		return expired, err
+	}
+
+	items, err := hyperCache.List(ctx, backend.WithFilterFunc(func(item *cache.Item) bool { return item.Expired() }))
+	if err != nil {
+		return 0, err
+	}
+
+	var expiredCount int64
+
+	for _, item := range items {
+		// The filter is a request, not a guarantee: a backend may hand
+		// back more than was asked for. Removal is destructive, so the
+		// decision is made again here, per item.
+		if !item.Expired() {
+			continue
+		}
+
+		err := hyperCache.Remove(ctx, item.Key)
+		if err != nil {
+			return expiredCount, err
+		}
+
+		expiredCount++
+
+		hyperCache.itemPoolManager.Put(item)
+		hyperCache.StatsCollector.Incr("item_expired_count", 1)
+	}
+
+	return expiredCount, nil
 }
 
 // TriggerExpiration exposes a manual expiration trigger (debounced/coalesced internally).

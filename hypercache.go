@@ -88,6 +88,13 @@ type touchBackend interface {
 	Touch(ctx context.Context, key string) bool
 }
 
+// stoppableBackend is implemented by backends that own resources of
+// their own — listeners, background loops — which must be released when
+// the cache stops.
+type stoppableBackend interface {
+	Stop(ctx context.Context) error
+}
+
 // NewInMemoryWithDefaults initializes a new HyperCache with the default configuration.
 // The default configuration is:
 //   - The eviction interval is set to 10 minutes.
@@ -204,14 +211,21 @@ func (hyperCache *HyperCache[T]) Stop(ctx context.Context) error {
 	hyperCache.workerPool.Shutdown()
 
 	if hyperCache.mgmtHTTP != nil {
-		ctx, cancel := context.WithTimeout(ctx, shutdownTimeout)
+		mgmtCtx, cancel := context.WithTimeout(ctx, shutdownTimeout)
 		defer cancel()
 
-		err := hyperCache.mgmtHTTP.Shutdown(ctx)
+		err := hyperCache.mgmtHTTP.Shutdown(mgmtCtx)
 		if err != nil {
 			// Handle error
 			return err
 		}
+	}
+
+	// A backend that runs its own listeners and background loops — the
+	// distributed backend does — is stopped with the cache that owns it.
+	// Without this the node kept serving peers after Stop returned.
+	if stopper, ok := any(hyperCache.backend).(stoppableBackend); ok {
+		return stopper.Stop(ctx)
 	}
 
 	return nil

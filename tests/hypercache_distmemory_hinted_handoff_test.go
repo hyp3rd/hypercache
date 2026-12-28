@@ -124,7 +124,7 @@ func TestHintedHandoffReplay(t *testing.T) {
 
 	t.Logf("queued hints for R: %d", p.HintedQueueSize("R"))
 
-	if !waitForHintDelivery(ctx, r, key, 1*time.Second) {
+	if !waitForHintDelivery(ctx, p, r, key, 1*time.Second) {
 		t.Fatalf("replica did not receive hinted handoff value")
 	}
 

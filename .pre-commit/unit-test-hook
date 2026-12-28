@@ -30,7 +30,7 @@ hook() {
 
 	# run the pre-commit hook
 	pushd "${root_dir}" || exit
-		GOTOOLCHAIN=go${toolchain_version}+auto go test -v -cover ./... || exit 1
+		GOTOOLCHAIN=go${toolchain_version}+auto go test -tags test -v -cover ./... || exit 1
 	popd >/dev/null || exit
 }
 
