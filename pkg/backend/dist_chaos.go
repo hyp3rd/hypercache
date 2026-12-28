@@ -280,31 +280,40 @@ func (t *chaosTransport) IndirectHealth(ctx context.Context, relayNodeID, target
 	return t.inner.IndirectHealth(ctx, relayNodeID, targetNodeID)
 }
 
-func (t *chaosTransport) Gossip(ctx context.Context, targetNodeID string, members []GossipMember) error {
+func (t *chaosTransport) Gossip(ctx context.Context, targetNodeID string, members []GossipMember) ([]GossipMember, error) {
 	err := t.applyFault()
 	if err != nil {
-		return err
+		return nil, err
 	}
 
 	return t.inner.Gossip(ctx, targetNodeID, members)
 }
 
-func (t *chaosTransport) ListKeys(ctx context.Context, nodeID, pattern string) ([]string, error) {
+func (t *chaosTransport) Join(ctx context.Context, address string, members []GossipMember) ([]GossipMember, error) {
 	err := t.applyFault()
 	if err != nil {
 		return nil, err
 	}
 
-	return t.inner.ListKeys(ctx, nodeID, pattern)
+	return t.inner.Join(ctx, address, members)
 }
 
-func (t *chaosTransport) FetchMerkle(ctx context.Context, nodeID string) (*MerkleTree, error) {
+func (t *chaosTransport) ListKeys(ctx context.Context, nodeID, pattern, after string, limit int) (KeyPage, error) {
+	err := t.applyFault()
+	if err != nil {
+		return KeyPage{}, err
+	}
+
+	return t.inner.ListKeys(ctx, nodeID, pattern, after, limit)
+}
+
+func (t *chaosTransport) Sync(ctx context.Context, nodeID string, req *SyncRequest) (*SyncResponse, error) {
 	err := t.applyFault()
 	if err != nil {
 		return nil, err
 	}
 
-	return t.inner.FetchMerkle(ctx, nodeID)
+	return t.inner.Sync(ctx, nodeID, req)
 }
 
 // applyFault is the canonical pre-call hook: maybeDrop (return

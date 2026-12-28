@@ -3,6 +3,7 @@ package hypercache
 import (
 	"bufio"
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"sync/atomic"
@@ -10,10 +11,14 @@ import (
 
 	"github.com/goccy/go-json"
 	fiber "github.com/gofiber/fiber/v3"
+	recoverer "github.com/gofiber/fiber/v3/middleware/recover"
 	"github.com/hyp3rd/ewrap"
 
 	"github.com/hyp3rd/hypercache/internal/constants"
 	"github.com/hyp3rd/hypercache/internal/eventbus"
+	"github.com/hyp3rd/hypercache/internal/freshconn"
+	"github.com/hyp3rd/hypercache/internal/sentinel"
+	"github.com/hyp3rd/hypercache/pkg/backend"
 	"github.com/hyp3rd/hypercache/pkg/stats"
 )
 
@@ -22,8 +27,11 @@ type ManagementHTTPOption func(*ManagementHTTPServer)
 
 // ManagementHTTPServer holds Fiber app and settings.
 type ManagementHTTPServer struct {
-	addr         string
-	app          *fiber.App
+	addr string
+	app  *fiber.App
+	// silent follows the connections that have not sent anything, so
+	// that Shutdown does not wait for them.
+	silent       *freshconn.Tracker
 	readTimeout  time.Duration
 	writeTimeout time.Duration
 	idleTimeout  time.Duration
@@ -174,6 +182,11 @@ func NewManagementHTTPServer(addr string, opts ...ManagementHTTPOption) *Managem
 		BodyLimit:    srv.bodyLimit,
 		Concurrency:  srv.concurrency,
 	})
+	srv.silent = freshconn.Attach(srv.app)
+
+	// A request that makes a handler panic costs that request, not the
+	// process.
+	srv.app.Use(recoverer.New())
 
 	return srv
 }
@@ -211,6 +224,19 @@ type managementCacheDistOpt interface {
 	DistMetrics() any
 	ClusterOwners(key string) []string
 }
+
+// leavingNode is implemented by a cache whose node can be taken out of
+// its cluster for good (queried via type assertion).
+type leavingNode interface {
+	DistDecommission(ctx context.Context) (backend.DecommissionResult, error)
+}
+
+// Bounds of the time an operator gives a decommission through the
+// management API.
+const (
+	defaultDecommissionTimeout = 5 * time.Minute
+	maxDecommissionTimeout     = time.Hour
+)
 
 type membershipIntrospect interface {
 	DistMembershipSnapshot() (
@@ -288,7 +314,7 @@ func (s *ManagementHTTPServer) Shutdown(ctx context.Context) error {
 		s.lifeCancel()
 	}
 
-	return s.app.ShutdownWithContext(ctx)
+	return s.silent.Shutdown(ctx, s.app)
 }
 
 // mountRoutes.
@@ -626,4 +652,71 @@ func (s *ManagementHTTPServer) registerControl(
 
 		return fiberCtx.SendStatus(fiber.StatusOK)
 	}))
+	s.app.Post("/cluster/decommission", useAuth(func(fiberCtx fiber.Ctx) error {
+		return handleDecommission(s.ctx, fiberCtx, hc)
+	}))
+}
+
+// handleDecommission takes this node out of its cluster for good:
+// `POST /cluster/decommission[?timeout=5m]`. The node tells its peers it
+// leaves and hands them every key it holds; the answer comes once that is
+// done and says how many keys moved. The operator stops the node after a
+// 200.
+//
+// ctx is the server's own context, not the request's: a caller that gives
+// up does not interrupt a hand-over half way, and calling again waits for
+// the one in progress and reports the result.
+//
+//   - 200: the node has left and holds nothing that was not delivered.
+//   - 400: the timeout is not a duration.
+//   - 404: the backend is not distributed.
+//   - 409: no other member to hand the data to; nothing changed.
+//   - 503: the time ran out with keys still to deliver. The node has left
+//     the cluster and keeps those keys; call again to finish.
+func handleDecommission(ctx context.Context, fiberCtx fiber.Ctx, hc managementCache) error {
+	leaver, ok := hc.(leavingNode)
+	if !ok {
+		return fiberCtx.Status(fiber.StatusNotFound).JSON(fiber.Map{constants.ErrorLabel: constants.ErrMsgUnsupportedDistributedBackend})
+	}
+
+	timeout := defaultDecommissionTimeout
+
+	if raw := fiberCtx.Query("timeout"); raw != "" {
+		parsed, parseErr := time.ParseDuration(raw)
+		if parseErr != nil || parsed <= 0 || parsed > maxDecommissionTimeout {
+			return fiberCtx.Status(fiber.StatusBadRequest).JSON(fiber.Map{
+				constants.ErrorLabel: "timeout must be a duration such as 90s or 10m, of at most " + maxDecommissionTimeout.String(),
+			})
+		}
+
+		timeout = parsed
+	}
+
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	result, err := leaver.DistDecommission(ctx)
+	if errors.Is(err, sentinel.ErrInvalidBackendType) {
+		return fiberCtx.Status(fiber.StatusNotFound).JSON(fiber.Map{constants.ErrorLabel: constants.ErrMsgUnsupportedDistributedBackend})
+	}
+
+	answer := fiber.Map{
+		"decommissioned": err == nil,
+		"members":        result.Members,
+		"informed":       result.Informed,
+		"handed_over":    result.HandedOver,
+	}
+
+	if err == nil {
+		return fiberCtx.JSON(answer)
+	}
+
+	answer[constants.ErrorLabel] = err.Error()
+
+	status := fiber.StatusServiceUnavailable
+	if errors.Is(err, sentinel.ErrNoOtherMember) {
+		status = fiber.StatusConflict
+	}
+
+	return fiberCtx.Status(status).JSON(answer)
 }

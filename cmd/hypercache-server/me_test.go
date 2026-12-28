@@ -80,7 +80,7 @@ func TestHandleMe_BodyShape(t *testing.T) {
 func callMeWithIdentity(t *testing.T, identity httpauth.Identity) meResponse {
 	t.Helper()
 
-	app := fiber.New()
+	app := newTestApp()
 	// Stand-in for httpauth.Policy.Middleware — installs the
 	// Locals entry handleMe reads. Test owns the identity it
 	// asserts against.
@@ -155,7 +155,7 @@ func assertMeBody(t *testing.T, got, want meResponse) {
 func TestHandleMe_MissingLocals(t *testing.T) {
 	t.Parallel()
 
-	app := fiber.New()
+	app := newTestApp()
 	// No middleware installs IdentityKey — handleMe should 500.
 	app.Get("/v1/me", handleMe)
 
@@ -220,7 +220,7 @@ func TestHandleCan_AllowedAndDenied(t *testing.T) {
 func TestHandleCan_MissingCapabilityParam(t *testing.T) {
 	t.Parallel()
 
-	app := fiber.New()
+	app := newTestApp()
 	app.Use(func(c fiber.Ctx) error {
 		c.Locals(httpauth.IdentityKey, httpauth.Identity{ID: "x", Scopes: []httpauth.Scope{httpauth.ScopeRead}})
 
@@ -250,7 +250,7 @@ func TestHandleCan_MissingCapabilityParam(t *testing.T) {
 func TestHandleCan_UnknownCapability(t *testing.T) {
 	t.Parallel()
 
-	app := fiber.New()
+	app := newTestApp()
 	app.Use(func(c fiber.Ctx) error {
 		c.Locals(httpauth.IdentityKey, httpauth.Identity{
 			ID:     "x",
@@ -282,7 +282,7 @@ func TestHandleCan_UnknownCapability(t *testing.T) {
 func callCanWithIdentity(t *testing.T, identity httpauth.Identity, capability string) canResponse {
 	t.Helper()
 
-	app := fiber.New()
+	app := newTestApp()
 	app.Use(func(c fiber.Ctx) error {
 		c.Locals(httpauth.IdentityKey, identity)
 

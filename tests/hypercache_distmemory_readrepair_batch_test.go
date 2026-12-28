@@ -2,6 +2,7 @@ package tests
 
 import (
 	"context"
+	"sync"
 	"testing"
 	"time"
 
@@ -17,8 +18,8 @@ const testRepairItemValue = "val"
 
 // TestDistReadRepair_BatchDispatchesViaQueue is the end-to-end
 // integration smoke for WithDistReadRepairBatch. It mirrors
-// TestDistMemoryReadRepair's shape (set on primary, drop on
-// replica, Get from replica side) but uses the batched path —
+// TestDistMemoryReadRepair's shape (write, drop the key on one
+// replica, read at quorum) but uses the batched path —
 // proving the queue → flusher → ForwardSet chain actually heals
 // the replica without the Get path doing the wire call inline.
 //
@@ -31,13 +32,11 @@ const testRepairItemValue = "val"
 func TestDistReadRepair_BatchDispatchesViaQueue(t *testing.T) {
 	t.Parallel()
 
-	// 3 nodes / RF=3 / ConsistencyQuorum: needed=2 acks. With one
-	// replica's local copy dropped, the OTHER two owners still
-	// quorum the read — and `repairReplicas` fans the chosen value
-	// back across all owners via `repairRemoteReplica`, which is
-	// where the queue path lives. ConsistencyOne never visits this
-	// path (it self-heals locally and returns), so the queue would
-	// never see an enqueue at all under the default.
+	// 3 nodes / RF=3 / ConsistencyQuorum: the read takes two answers,
+	// compares them, and sends the newer state to the owner that is
+	// behind — through the queue when batching is on. A read at ONE
+	// takes a single answer and compares nothing, so the queue would
+	// never see an enqueue under the default.
 	dc := SetupInProcessClusterRF(
 		t, 3, 3,
 		backend.WithDistReadConsistency(backend.ConsistencyQuorum),
@@ -51,11 +50,14 @@ func TestDistReadRepair_BatchDispatchesViaQueue(t *testing.T) {
 		t.Fatalf("expected 3 owners with RF=3 setup, got %d", len(owners))
 	}
 
-	primary := dc.ByID(owners[0])
-	dropped := dc.ByID(owners[1])
+	// A quorum read on three owners takes two answers: the reader's own,
+	// then the first other owner in ring order. That is the replica to
+	// drop the key from, so the read is sure to find it behind.
+	dropped := dc.ByID(owners[0])
+	writer := dc.ByID(owners[1])
 	reader := dc.ByID(owners[2])
 
-	err := primary.Set(context.Background(), &cache.Item{Key: key, Value: testRepairItemValue})
+	err := writer.Set(context.Background(), &cache.Item{Key: key, Value: testRepairItemValue})
 	if err != nil {
 		t.Fatalf("set: %v", err)
 	}
@@ -66,9 +68,9 @@ func TestDistReadRepair_BatchDispatchesViaQueue(t *testing.T) {
 		t.Fatalf("dropped node still has key after drop")
 	}
 
-	// Get from a third owner (not the dropped one). Quorum is met
-	// by primary+reader. repairReplicas then enqueues a repair for
-	// the dropped node via the queue — the flush window heals it.
+	// Get from another owner. The reader holds the key and the replica
+	// it asks does not, so a repair for that replica goes into the
+	// queue — the flush window heals it.
 	if _, ok := reader.Get(context.Background(), key); !ok {
 		t.Fatalf("get returned not-found")
 	}
@@ -98,16 +100,21 @@ func TestDistReadRepair_BatchDispatchesViaQueue(t *testing.T) {
 // produce ONE repair through the queue, not N. The coalescer
 // keys on (peer, key) and drops same-version duplicates;
 // ReadRepairCoalesced bumps for each collapsed duplicate.
+//
+// The flush interval is longer than the test, so nothing leaves the
+// queue while the reads pile in: every read finds the replica behind,
+// every read asks for the same repair, and the counts are exact rather
+// than a matter of where a flush tick happened to fall. Stop's drain
+// then sends what is left.
 func TestDistReadRepair_BatchCoalescesParallelReads(t *testing.T) {
 	t.Parallel()
 
 	// Same 3/3/Quorum shape as BatchDispatchesViaQueue — see that
-	// test for the reasoning. Wider flush window so all N concurrent
-	// Gets land in the same batch.
+	// test for the reasoning.
 	dc := SetupInProcessClusterRF(
 		t, 3, 3,
 		backend.WithDistReadConsistency(backend.ConsistencyQuorum),
-		backend.WithDistReadRepairBatch(200*time.Millisecond, 64),
+		backend.WithDistReadRepairBatch(time.Hour, 64), // the ticker won't fire during the test
 	)
 
 	const (
@@ -120,57 +127,56 @@ func TestDistReadRepair_BatchCoalescesParallelReads(t *testing.T) {
 		t.Fatalf("expected 3 owners")
 	}
 
-	primary := dc.ByID(owners[0])
-	dropped := dc.ByID(owners[1])
+	// A quorum read on three owners takes two answers: the reader's own,
+	// then the first other owner in ring order. That is the replica to
+	// drop the key from, so the read is sure to find it behind.
+	dropped := dc.ByID(owners[0])
+	writer := dc.ByID(owners[1])
 	reader := dc.ByID(owners[2])
 
-	err := primary.Set(context.Background(), &cache.Item{Key: key, Value: testRepairItemValue})
+	err := writer.Set(context.Background(), &cache.Item{Key: key, Value: testRepairItemValue})
 	if err != nil {
 		t.Fatalf("set: %v", err)
 	}
 
 	dropped.DebugDropLocal(key)
 
-	// Drive N concurrent Gets from `reader` — every one calls
-	// repairReplicas which enqueues repairs for (primary,key) and
-	// (dropped,key). The coalescer collapses duplicates for the same
-	// (peer,key); each subsequent enqueue past the first per (peer,
-	// key) bumps ReadRepairCoalesced.
-	done := make(chan struct{}, concurrentGets)
+	// Drive N concurrent Gets from `reader`. Each one compares its own
+	// copy with the replica that lost its copy, finds the replica
+	// behind and enqueues a repair for (dropped, key). The first
+	// enqueue is kept; every later one is a duplicate of it.
+	var readers sync.WaitGroup
+
 	for range concurrentGets {
-		go func() {
+		readers.Go(func() {
 			_, _ = reader.Get(context.Background(), key)
-
-			done <- struct{}{}
-		}()
+		})
 	}
 
-	for range concurrentGets {
-		<-done
+	readers.Wait()
+
+	if got := reader.Metrics().ReadRepairCoalesced; got != concurrentGets-1 {
+		t.Errorf("ReadRepairCoalesced: got %d, want %d (every read after the first asks for a repair already queued)",
+			got, concurrentGets-1)
 	}
 
-	// Wait for the flush window so the dispatch counter settles.
-	deadline := time.Now().Add(1 * time.Second)
-	for time.Now().Before(deadline) {
-		if reader.Metrics().ReadRepairBatched > 0 {
-			break
-		}
-
-		time.Sleep(10 * time.Millisecond)
+	if got := reader.Metrics().ReadRepairBatched; got != 0 {
+		t.Errorf("ReadRepairBatched before any flush: got %d, want 0", got)
 	}
 
-	coalesced := reader.Metrics().ReadRepairCoalesced
-	if coalesced == 0 {
-		t.Errorf("ReadRepairCoalesced: got 0, want > 0 (concurrent same-key reads should coalesce)")
+	// Stop drains the queue: the one surviving repair goes out.
+	err = reader.Stop(context.Background())
+	if err != nil {
+		t.Fatalf("stop reader: %v", err)
 	}
 
-	// Sanity bound: at most one entry per (peer, key) survives the
-	// coalesce. With 2 remote owners (primary + dropped) we expect
-	// at most 2 dispatches for this key, regardless of how many Gets
-	// piled in. Anything > 2 indicates a coalesce bug.
-	if got := reader.Metrics().ReadRepairBatched; got > 2 {
-		t.Errorf("ReadRepairBatched: got %d, want ≤ 2 (coalesce should have collapsed %d Gets)",
+	if got := reader.Metrics().ReadRepairBatched; got != 1 {
+		t.Errorf("ReadRepairBatched: got %d, want 1 (%d reads of one stale key are one repair on the wire)",
 			got, concurrentGets)
+	}
+
+	if !dropped.LocalContains(key) {
+		t.Errorf("the replica that lost its copy was not repaired")
 	}
 }
 
@@ -201,11 +207,14 @@ func TestDistReadRepair_StopDrainsBatchedQueue(t *testing.T) {
 		t.Fatalf("expected 3 owners")
 	}
 
-	primary := dc.ByID(owners[0])
-	dropped := dc.ByID(owners[1])
+	// A quorum read on three owners takes two answers: the reader's own,
+	// then the first other owner in ring order. That is the replica to
+	// drop the key from, so the read is sure to find it behind.
+	dropped := dc.ByID(owners[0])
+	writer := dc.ByID(owners[1])
 	reader := dc.ByID(owners[2])
 
-	err := primary.Set(context.Background(), &cache.Item{Key: key, Value: testRepairItemValue})
+	err := writer.Set(context.Background(), &cache.Item{Key: key, Value: testRepairItemValue})
 	if err != nil {
 		t.Fatalf("set: %v", err)
 	}

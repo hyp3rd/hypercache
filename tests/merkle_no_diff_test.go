@@ -5,7 +5,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/hyp3rd/hypercache/pkg/backend"
 	cache "github.com/hyp3rd/hypercache/pkg/cache/v2"
 )
 
@@ -14,43 +13,13 @@ func TestMerkleNoDiff(t *testing.T) {
 	t.Parallel()
 
 	ctx := context.Background()
-	transport := backend.NewInProcessTransport()
-
-	a, _ := backend.NewDistMemory(
-		ctx,
-		backend.WithDistNode("A", AllocatePort(t)),
-		backend.WithDistReplication(1),
-		backend.WithDistMerkleChunkSize(4),
-	)
-	b, _ := backend.NewDistMemory(
-		ctx,
-		backend.WithDistNode("B", AllocatePort(t)),
-		backend.WithDistReplication(1),
-		backend.WithDistMerkleChunkSize(4),
-	)
-
-	da, ok := any(a).(*backend.DistMemory)
-	if !ok {
-		t.Fatalf("failed to cast a to *backend.DistMemory")
-	}
-
-	db, ok := any(b).(*backend.DistMemory)
-	if !ok {
-		t.Fatalf("failed to cast b to *backend.DistMemory")
-	}
-
-	StopOnCleanup(t, da)
-	StopOnCleanup(t, db)
-
-	da.SetTransport(transport)
-	db.SetTransport(transport)
-	transport.Register(da)
-	transport.Register(db)
+	pair := newMerklePair(t)
+	da, db := pair.A, pair.B
 
 	// Inject identical data
 	for i := range 10 {
 		itA := &cache.Item{Key: keyf("nd", i), Value: []byte("v"), Version: uint64(i + 1), Origin: "A", LastUpdated: time.Now()}
-		itB := &cache.Item{Key: keyf("nd", i), Value: []byte("v"), Version: uint64(i + 1), Origin: "B", LastUpdated: time.Now()}
+		itB := &cache.Item{Key: keyf("nd", i), Value: []byte("v"), Version: uint64(i + 1), Origin: "A", LastUpdated: time.Now()}
 
 		da.DebugInject(itA)
 		db.DebugInject(itB)
@@ -64,5 +33,22 @@ func TestMerkleNoDiff(t *testing.T) {
 	err = db.SyncWith(ctx, string(da.LocalNodeID()))
 	if err != nil {
 		t.Fatalf("sync2: %v", err)
+	}
+
+	// Two nodes holding the same writes summarize them identically, and
+	// reconciling them moves nothing.
+	if diff := da.BuildMerkleTree().Diff(db.BuildMerkleTree()); len(diff) != 0 {
+		t.Fatalf("identical nodes differ on %d leaves", len(diff))
+	}
+
+	if pulled := da.Metrics().MerkleKeysPulled + db.Metrics().MerkleKeysPulled; pulled != 0 {
+		t.Fatalf("reconciling identical nodes moved %d keys", pulled)
+	}
+
+	// A round that finds nothing to do is still a completed round; the
+	// counter used to move only when there was something to repair, so
+	// a healthy cluster looked as if it never synced.
+	if syncs := da.Metrics().MerkleSyncs; syncs != 1 {
+		t.Fatalf("one completed round was counted as %d", syncs)
 	}
 }

@@ -7,7 +7,6 @@ import (
 
 	"github.com/stretchr/testify/assert"
 
-	"github.com/hyp3rd/hypercache/pkg/backend"
 	cache "github.com/hyp3rd/hypercache/pkg/cache/v2"
 )
 
@@ -16,10 +15,8 @@ func TestMerkleSyncConvergence(t *testing.T) {
 	t.Parallel()
 
 	ctx := context.Background()
-	transport := backend.NewInProcessTransport()
-
-	dmA := newMerkleNode(t, transport, "A")
-	dmB := newMerkleNode(t, transport, "B")
+	pair := newMerklePair(t)
+	dmA, dmB := pair.A, pair.B
 
 	// Inject divergent data: A holds 5 newer keys, B holds older copies of the first 2.
 	for i := range 5 {

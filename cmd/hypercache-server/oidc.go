@@ -3,7 +3,9 @@ package main
 import (
 	"context"
 	"fmt"
+	"net/http"
 	"strings"
+	"time"
 
 	"github.com/coreos/go-oidc/v3/oidc"
 	fiber "github.com/gofiber/fiber/v3"
@@ -12,6 +14,12 @@ import (
 	"github.com/hyp3rd/hypercache/pkg/httpauth"
 )
 
+// tokenVerifier checks a raw token and returns it parsed.
+// *oidc.IDTokenVerifier is the one the binary uses.
+type tokenVerifier interface {
+	Verify(ctx context.Context, rawIDToken string) (*oidc.IDToken, error)
+}
+
 // oidcVerifierOptions captures the runtime knobs the OIDC verifier
 // closure needs. Built once at boot from envConfig and embedded in
 // the closure so handler invocations don't touch process state.
@@ -19,10 +27,46 @@ type oidcVerifierOptions struct {
 	// IDTokenVerifier is go-oidc's pre-configured signature/claim
 	// validator: it knows the issuer's JWKS, the expected audience,
 	// and how to validate the standard timing claims (exp/iat/nbf).
-	IDTokenVerifier *oidc.IDTokenVerifier
+	IDTokenVerifier tokenVerifier
 	IdentityClaim   string // "sub" (default) or "email"
 	ScopeClaim      string // "scope" (default — space-separated string) or a custom array claim
+	// Verified remembers the tokens that verified, so a token is
+	// checked once and not on every request that presents it. Nil
+	// checks every time.
+	Verified *verifiedTokens
 }
+
+// oidcSettings are the limits of the verifier's dealings with the
+// identity provider.
+type oidcSettings struct {
+	// httpTimeout bounds one request to the provider.
+	httpTimeout time.Duration
+	// keysRefresh is the shortest time between two fetches of one of
+	// the provider's documents.
+	keysRefresh time.Duration
+}
+
+const (
+	// oidcHTTPTimeout bounds one request to the identity provider:
+	// the discovery at start, and each fetch of its keys afterwards.
+	oidcHTTPTimeout = 10 * time.Second
+	// oidcKeysRefresh is the floor between two fetches of the
+	// provider's keys. A key the provider starts signing with less
+	// than this after the last fetch is unknown for that long;
+	// providers publish a new key well before they use it.
+	oidcKeysRefresh = 30 * time.Second
+	// oidcVerifyTimeout bounds the verification of one token,
+	// including a wait for the keys.
+	oidcVerifyTimeout = 15 * time.Second
+	// oidcDocumentLimit caps a document fetched from the provider.
+	oidcDocumentLimit = 1 << 20
+	// oidcVerifiedTTL is how long a verified token is honoured without
+	// a new check, when it does not expire before. It is also how long
+	// a key withdrawn by the provider keeps being honoured.
+	oidcVerifiedTTL = time.Minute
+	// oidcVerifiedSize bounds the memory of verified tokens.
+	oidcVerifiedSize = 4096
+)
 
 // Sentinel errors returned by the OIDC verifier closure. err113
 // flags `fmt.Errorf("oidc: ...")` calls without a sentinel as
@@ -67,7 +111,26 @@ var (
 // scope at runtime can't unlock anything because the proxy's
 // per-route check is also strict.
 func buildOIDCVerifier(ctx context.Context, cfg envConfig) (func(fiber.Ctx) (httpauth.Identity, error), error) {
-	provider, err := oidc.NewProvider(ctx, cfg.OIDCIssuer)
+	return buildOIDCVerifierWith(ctx, cfg, oidcSettings{httpTimeout: oidcHTTPTimeout, keysRefresh: oidcKeysRefresh})
+}
+
+// buildOIDCVerifierWith is buildOIDCVerifier with explicit limits.
+//
+// The library takes its HTTP client from the context and keeps it for
+// every later fetch of the provider's keys, so the client set here is
+// what bounds those requests: without one they go through
+// http.DefaultClient, which never times out.
+func buildOIDCVerifierWith(
+	ctx context.Context,
+	cfg envConfig,
+	settings oidcSettings,
+) (func(fiber.Ctx) (httpauth.Identity, error), error) {
+	client := &http.Client{
+		Timeout:   settings.httpTimeout,
+		Transport: newProviderDocuments(http.DefaultTransport, settings.keysRefresh),
+	}
+
+	provider, err := oidc.NewProvider(oidc.ClientContext(ctx, client), cfg.OIDCIssuer)
 	if err != nil {
 		return nil, fmt.Errorf("oidc: discovery for issuer %q failed: %w", cfg.OIDCIssuer, err)
 	}
@@ -80,6 +143,7 @@ func buildOIDCVerifier(ctx context.Context, cfg envConfig) (func(fiber.Ctx) (htt
 		IDTokenVerifier: verifier,
 		IdentityClaim:   cfg.OIDCIdentityClaim,
 		ScopeClaim:      cfg.OIDCScopeClaim,
+		Verified:        newVerifiedTokens(oidcVerifiedTTL, oidcVerifiedSize),
 	}
 
 	return makeOIDCServerVerify(opts), nil
@@ -102,7 +166,14 @@ func makeOIDCServerVerify(opts oidcVerifierOptions) func(fiber.Ctx) (httpauth.Id
 			return httpauth.Identity{}, errOIDCMissingBearer
 		}
 
-		return verifyAndExtract(c.Context(), opts, raw)
+		if identity, known := opts.Verified.get(raw, time.Now()); known {
+			return identity, nil
+		}
+
+		ctx, cancel := context.WithTimeout(c.Context(), oidcVerifyTimeout)
+		defer cancel()
+
+		return verifyAndExtract(ctx, opts, raw)
 	}
 }
 
@@ -133,9 +204,11 @@ func verifyAndExtract(
 		return httpauth.Identity{}, err
 	}
 
-	scopes := extractScopeClaim(claims, opts.ScopeClaim)
+	identity := httpauth.Identity{ID: identityID, Scopes: extractScopeClaim(claims, opts.ScopeClaim)}
 
-	return httpauth.Identity{ID: identityID, Scopes: scopes}, nil
+	opts.Verified.put(raw, identity, idToken.Expiry, time.Now())
+
+	return identity, nil
 }
 
 // bearerFromHeader returns the token portion of an

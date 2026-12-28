@@ -14,8 +14,8 @@ stands on its own and links to code.
 
 | Concern                    | First place to look                                                              |
 | -------------------------- | -------------------------------------------------------------------------------- |
-| Node not receiving traffic | `dist.members.alive`, `/health`                                                  |
-| Writes failing             | `dist.write.quorum_failures`, `sentinel.ErrDraining`, `sentinel.ErrQuorumFailed` |
+| Node not receiving traffic | `dist.members.alive`, `/readyz` on the client API                                |
+| Writes failing             | `dist.write.quorum_failures`; 503 answers with `QUORUM_FAILED` or `DRAINING`     |
 | Replicas falling behind    | `dist.hinted.queued`, `dist.hinted.replayed`, `dist.hinted.dropped`              |
 | Bandwidth pressure         | `DistHTTPLimits.CompressionThreshold`                                            |
 | Spurious peer flapping     | `dist.heartbeat.indirect_probe.refuted`, `WithDistIndirectProbes`                |
@@ -44,9 +44,10 @@ logger inherits via `slog.Default()` if you want a one-liner.
 
 ## Failure mode — split-brain
 
-**Symptom.** Two subsets of the cluster lose connectivity to each other. Each subset elects local primaries
-for the keys it owns. Writes from clients on subset A land on A-side primaries; writes from B-side clients
-land on B-side primaries. When the partition heals, the versions diverge.
+**Symptom.** Two subsets of the cluster lose connectivity to each other. After the dead timeout each subset
+takes the other off its ring and places every key on the members it still sees. Writes from clients on
+subset A land on A-side owners; writes from B-side clients land on B-side owners; a delete made on one side
+is not seen on the other. When the partition heals, the two sides hold different versions.
 
 **Detection.** `dist.heartbeat.failure` rises on both sides during the partition. After healing,
 `dist.version.conflicts` increments as anti-entropy reconciles.
@@ -55,9 +56,14 @@ land on B-side primaries. When the partition heals, the versions diverge.
 ties broken by origin string. This is automatic. Anti-entropy via `SyncWith` (manual) or
 `WithDistMerkleAutoSync` (background) closes the gap. There is no manual reconciliation step today.
 
-**Mitigation.** Run an odd number of nodes with quorum writes (`WithDistWriteConsistency(ConsistencyQuorum)`);
-a partition that isolates a minority leaves only the majority side accepting writes because the minority
-cannot reach quorum. The minority returns `ErrQuorumFailed` (`sentinel.ErrQuorumFailed`) on Set.
+**Mitigation.** A consistency level does not prevent this by itself: once a side has declared the other dead,
+`QUORUM` and `ALL` are counted over the members that side still sees. Set a minimum cluster size
+(`WithDistMinClusterSize`, `HYPERCACHE_MIN_CLUSTER_SIZE`, `cluster.minClusterSize` in the chart) to a
+majority of the cluster's intended size, 2 of 3 or 3 of 5, and run an odd number of nodes. A node that sees
+fewer members stops serving: writes return `ErrClusterTooSmall`, reads miss, the server answers 503 with the
+code `CLUSTER_TOO_SMALL` and fails `/readyz`. At most one side of a partition can be large enough, so only
+that side carries on. `dist.refused.cluster_too_small` counts the operations refused. The cost is
+availability: a cluster that loses more nodes than it can spare stops serving.
 
 ## Failure mode — hint queue overflow
 
@@ -110,13 +116,16 @@ call `Stop` after Drain to cancel in-flight work and let restart-time rebalance 
 the hint queue.
 
 **Detection.** `dist.heartbeat.failure` increments steadily for the lost peer. After `WithDistHeartbeat`'s
-`deadAfter` window, the peer is pruned (`dist.nodes.removed` increments) and ring lookups stop including it.
+`deadAfter` window, the peer is declared dead (`dist.nodes.dead` increments) and ring lookups stop
+including it. It stays listed as `dead` in `/cluster/members` for a while, then it is forgotten
+(`dist.nodes.removed` increments).
 
 **Resolution.**
 
 1. Wait for the heartbeat to detect the dead peer. With default timing, this is on the order of seconds.
 1. Spin up a replacement node with the same membership (or let gossip discover it).
-1. The new node's rebalance scan pulls its assigned keys from surviving replicas via Merkle anti-entropy.
+1. The new node pulls the keys it now owns from the surviving replicas before it reports ready
+   (`/readyz`), and anti-entropy keeps reconciling afterwards.
 
 **Indirect probes.** `WithDistIndirectProbes(k, timeout)` filters caller-side network blips that would
 otherwise mark a healthy peer suspect. `dist.heartbeat.indirect_probe.refuted` rising indicates indirect
@@ -165,28 +174,58 @@ distribution (the coalescer has little to collapse).
 
 ### Drain a node
 
+The drain route is on the peer port and takes the peer credential. The server binary also drains by itself
+when it receives `SIGTERM`.
+
 ```sh
-curl -X POST http://node-A:8080/dist/drain
+curl -X POST -H "Authorization: Bearer $HYPERCACHE_DIST_TOKEN" http://node-A:7946/dist/drain
 ```
 
 After drain:
 
-- `/health` returns 503; load balancers should stop routing.
-- New `Set`/`Remove` calls return `sentinel.ErrDraining`.
+- `GET /readyz` on the client API returns 503, as does `GET /health` on the peer port; load balancers and
+  readiness probes should stop routing. `GET /healthz` keeps returning 200: the process is alive.
+- New `Set`/`Remove` calls return `sentinel.ErrDraining` (HTTP 503 with code `DRAINING` on the client API).
 - `Get` continues to serve until the process exits.
+- Peers keep seeing the node as alive: `GET /internal/ping` answers through a drain.
 
 Drain is one-way. Restart the process to clear it.
+
+### Remove a node for good
+
+A drain prepares a restart. To take a node out of the cluster permanently, decommission it on its management
+port, wait for the answer, then stop it:
+
+```sh
+curl -X POST 'http://node-E:8081/cluster/decommission?timeout=5m'
+# {"decommissioned":true,"members":4,"informed":4,"handed_over":18231}
+```
+
+The node tells every member it is leaving and hands its keys to their new owners before it answers. The
+members take it off their rings at once: no dead timeout, no `dist.heartbeat` alarm, and `dist.members.left`
+goes up instead of `dist.members.dead`.
+
+- 200: done. Stop the node and remove it from the other nodes' seed lists.
+- 409: it is the only node. Nothing changed.
+- 503: the time ran out with keys still to deliver (`handed_over` says how far it got). The node has left and
+  keeps what it could not deliver; run the same call again.
+
+Remove one node at a time. On Kubernetes a StatefulSet scales down from the highest ordinal, so decommission
+that pod first (see the [chart guide](helm.md#scaling-down)).
 
 ### Inspect cluster state
 
 ```sh
-# Membership snapshot.
-curl http://node-A:8080/cluster/members
+# Membership as this node sees it, dead and departed members included (management port).
+curl http://node-A:8081/cluster/members
 
-# Key enumeration (paginated, shard-by-shard since Phase C.2).
-curl 'http://node-A:8080/internal/keys'
-curl 'http://node-A:8080/internal/keys?cursor=1'
-# ... follow next_cursor until empty.
+# The same for clients: members, their API URLs and the ring parameters (client API).
+curl http://node-A:8080/v1/cluster/topology
+
+# Keys across the cluster, deduplicated and paged (client API).
+curl 'http://node-A:8080/v1/cache/keys?q=user:*&limit=100'
+# ... pass next_cursor back as cursor= until it comes back empty. Each request costs every node one scan of
+# its keys and one page on the wire, however many keys match.
 ```
 
 ### Force anti-entropy sync
@@ -276,8 +315,9 @@ for runnable examples.
 - Each shard mutex is independent — write throughput scales with shard count up to CPU saturation.
 - Hint queue memory is approximately `HintedBytes` + 64 bytes of bookkeeping per queued hint. Cap via
   `WithDistHintMaxBytes` to bound total process memory under partition.
-- Merkle tree storage scales O(N/chunk) for N keys at `WithDistMerkleChunkSize` (default 128). For a million
-  keys, the default chunk gives ~8K leaf hashes per node — negligible.
+- An anti-entropy tree has a fixed number of leaves (`WithDistMerkleLeaves`, default 4096, 8 bytes each)
+  whatever the number of keys. It is built on demand for one peer at a time and not kept: about 9 ms per
+  100k keys.
 - Replication factor 3 with quorum reads/writes tolerates 1 failure; raise to 5 for tolerating 2 failures, at
   5× the storage cost.
 

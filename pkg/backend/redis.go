@@ -2,68 +2,79 @@ package backend
 
 import (
 	"context"
-	"errors"
-	"time"
+	"slices"
 
 	"github.com/hyp3rd/ewrap"
 	"github.com/redis/go-redis/v9"
 
 	"github.com/hyp3rd/hypercache/internal/constants"
-	"github.com/hyp3rd/hypercache/internal/libs/serializer"
 	"github.com/hyp3rd/hypercache/internal/sentinel"
 	cache "github.com/hyp3rd/hypercache/pkg/cache/v2"
 )
 
-const (
-	maxRetries   = 3
-	retriesDelay = 100 * time.Millisecond
-)
-
-// Redis is a cache backend that stores the items in a redis implementation.
+// Redis is a cache backend that keeps its items in a single Redis server.
+//
+// Each item is one Redis string named "<namespace>:<key>", and its
+// expiration is the TTL of that key, so Redis expires and evicts items by
+// itself. The backend writes nothing but its items, and it only ever reads,
+// counts or deletes keys inside its namespace: a database can be shared
+// with other applications and with other caches that use another namespace.
+//
+// Set, Get and Remove are one command and one round trip each. Count, List
+// and Clear scan the whole database for the namespace; their cost grows
+// with the number of keys in the database, so they do not belong on a hot
+// path.
+//
+// The backend does not own the client it is given and never closes it. It
+// needs Redis 6.0 or later.
 type Redis struct {
-	rdb             *redis.Client          // redis client to interact with the redis server
-	capacity        int                    // capacity of the cache, limits the number of items that can be stored in the cache
-	itemPoolManager *cache.ItemPoolManager // itemPoolManager is used to manage the item pool for memory efficiency
-	keysSetName     string                 // keysSetName is the name of the set that holds the keys of the items in the cache
-	Serializer      serializer.ISerializer // Serializer is the serializer used to serialize the items before storing them in the cache
+	rdb      *redis.Client // connection to the server
+	capacity int           // capacity reported to the cache; Redis itself is not limited by it
+	// keysSetName holds the namespace when it is given through
+	// WithKeysSetName, which names the same setting as WithRedisNamespace.
+	keysSetName string
+	namespace   string         // namespace as set through WithRedisNamespace
+	space       redisNamespace // maps the cache's keys to their names in Redis
+	// Serializer encodes the values the backend does not encode itself.
+	// See the Serializer type for which those are.
+	Serializer Serializer
 }
 
-// NewRedis creates a new redis cache with the given options.
+// NewRedis creates a Redis backend with the given options. A client is
+// required; the namespace defaults to DefaultRedisNamespace and the
+// serializer to JSON.
 func NewRedis(redisOptions ...Option[Redis]) (IBackend[Redis], error) {
-	rb := &Redis{
-		itemPoolManager: cache.NewItemPoolManager(),
-	}
-	// Apply the backend options
+	rb := &Redis{}
+
 	ApplyOptions(rb, redisOptions...)
 
-	// Check if the client is nil
 	if rb.rdb == nil {
 		return nil, sentinel.ErrNilClient
 	}
 
-	// Check if the `capacity` is valid
 	if rb.capacity < 0 {
 		return nil, sentinel.ErrInvalidCapacity
 	}
 
-	// Check if the `keysSetName` is empty
-	if rb.keysSetName == "" {
-		rb.keysSetName = constants.RedisBackend
-	}
+	rb.space = newRedisNamespace(rb.namespace, rb.keysSetName)
 
-	// Check if the serializer is nil
 	if rb.Serializer == nil {
-		var err error
-
-		// Set a the serializer to default to `msgpack`
-		rb.Serializer, err = serializer.New("msgpack")
-		if err != nil {
-			return nil, err
-		}
+		rb.Serializer = NewJSONSerializer()
 	}
 
-	// return the new backend
 	return rb, nil
+}
+
+// WithRedisNamespace sets the namespace of a Redis backend. Its items are
+// stored under "<namespace>:<key>", and Count, List and Clear see those
+// keys only. Two caches that share a database need different namespaces,
+// and one namespace must not be the start of another up to a colon: the
+// cache named "app" also owns every key of a cache named "app:sessions".
+// An empty namespace selects DefaultRedisNamespace.
+func WithRedisNamespace[T Redis](namespace string) Option[Redis] {
+	return func(backend *Redis) {
+		backend.namespace = namespace
+	}
 }
 
 // SetCapacity sets the capacity of the cache.
@@ -80,75 +91,123 @@ func (cacheBackend *Redis) Capacity() int {
 	return cacheBackend.capacity
 }
 
-// Count returns the number of items in the cache.
+// Count returns the number of items in the cache, or zero when they cannot
+// be counted. CountE reports why.
 func (cacheBackend *Redis) Count(ctx context.Context) int {
-	count, err := cacheBackend.rdb.DBSize(ctx).Result()
+	count, err := cacheBackend.CountE(ctx)
 	if err != nil {
 		return 0
 	}
 
-	return int(count)
+	return count
 }
 
-// Get retrieves the Item with the given key from the cacheBackend. If the item is not found, it returns nil.
+// CountE returns the number of items in the cache. It scans the database
+// for the cache's namespace; keys of other namespaces and of other
+// applications are not counted.
+func (cacheBackend *Redis) CountE(ctx context.Context) (int, error) {
+	return redisCount(ctx, cacheBackend)
+}
+
+// Get retrieves the item with the given key. It reports a miss both when
+// the key does not exist and when it cannot be read; GetE tells the two
+// apart.
 func (cacheBackend *Redis) Get(ctx context.Context, key string) (*cache.Item, bool) {
-	// Check if the key is in the set of keys
-	isMember, err := cacheBackend.rdb.SIsMember(ctx, cacheBackend.keysSetName, key).Result()
+	item, found, err := cacheBackend.GetE(ctx, key)
 	if err != nil {
 		return nil, false
 	}
 
-	if !isMember {
-		return nil, false
+	return item, found
+}
+
+// GetE retrieves the item with the given key. The boolean reports whether
+// the key exists. The error reports a server that could not be reached or
+// a stored value that could not be decoded, which Get can only show as a
+// miss.
+func (cacheBackend *Redis) GetE(ctx context.Context, key string) (*cache.Item, bool, error) {
+	return redisGet(ctx, cacheBackend.rdb, cacheBackend.space, cacheBackend.Serializer, key)
+}
+
+// Set stores the item, replacing any item with the same key along with its
+// expiration. The item's Expiration becomes the TTL of the key, rounded up
+// to the millisecond; zero means the item does not expire.
+func (cacheBackend *Redis) Set(ctx context.Context, item *cache.Item) error {
+	return redisSet(ctx, cacheBackend.rdb, cacheBackend.space, cacheBackend.Serializer, item)
+}
+
+// List returns the items of the cache that pass the given filters, in the
+// order of their keys unless a filter sorts them otherwise.
+func (cacheBackend *Redis) List(ctx context.Context, filters ...IFilter) ([]*cache.Item, error) {
+	return redisList(ctx, cacheBackend, cacheBackend.space, cacheBackend.Serializer, constants.RedisBackend, filters)
+}
+
+// Remove removes the items with the given keys. Keys that do not exist are
+// ignored.
+func (cacheBackend *Redis) Remove(ctx context.Context, keys ...string) error {
+	if len(keys) == 0 {
+		return nil
 	}
 
-	// Get a transient item from pool, but clone before returning to caller
-	pooled := cacheBackend.itemPoolManager.Get()
+	err := cacheBackend.deleteKeys(ctx, cacheBackend.space.redisKeys(keys))
 
-	data, err := cacheBackend.rdb.HGet(ctx, key, "data").Bytes()
+	return redisFailure(err, "removing items")
+}
+
+// Clear removes all items of the cache. Keys outside the cache's namespace
+// are left alone.
+func (cacheBackend *Redis) Clear(ctx context.Context) error {
+	return redisClear(ctx, cacheBackend)
+}
+
+// walkKeys visits the names of the cache's items.
+func (cacheBackend *Redis) walkKeys(ctx context.Context, visit func(names []string) error) error {
+	return redisScan(ctx, cacheBackend.rdb, cacheBackend.space, visit)
+}
+
+// readKeys reads all names with one command, which a single node allows
+// for any set of keys.
+func (cacheBackend *Redis) readKeys(ctx context.Context, names []string, visit func(name, record string) error) error {
+	records, err := cacheBackend.rdb.MGet(ctx, names...).Result()
 	if err != nil {
-		// Check if the item is not found
-		if errors.Is(err, redis.Nil) {
-			return nil, false
+		return ewrap.Wrap(err, "reading records")
+	}
+
+	if len(records) != len(names) {
+		return errRedisReplyShape
+	}
+
+	for i, value := range records {
+		// The reply has no record for a name that expired or was removed
+		// since it was found.
+		record, ok := value.(string)
+		if !ok {
+			continue
 		}
 
-		return nil, false
-	}
-
-	// Deserialize the item
-	err = cacheBackend.Serializer.Unmarshal(data, pooled)
-	if err != nil {
-		return nil, false
-	}
-
-	// Clone into a new heap object to avoid returning a pooled pointer
-	out := *pooled
-	cacheBackend.itemPoolManager.Put(pooled)
-
-	return &out, true
-}
-
-// Set stores the Item in the cacheBackend.
-func (cacheBackend *Redis) Set(ctx context.Context, item *cache.Item) error {
-	return redisSet(ctx, cacheBackend.rdb, cacheBackend.keysSetName, item, cacheBackend.Serializer)
-}
-
-// List returns a list of all the items in the cacheBackend that match the given filter options.
-func (cacheBackend *Redis) List(ctx context.Context, filters ...IFilter) ([]*cache.Item, error) {
-	return redisList(ctx, cacheBackend.rdb, cacheBackend.keysSetName, cacheBackend.Serializer, cacheBackend.itemPoolManager, filters...)
-}
-
-// Remove removes an item from the cache with the given key.
-func (cacheBackend *Redis) Remove(ctx context.Context, keys ...string) error {
-	return redisRemove(ctx, cacheBackend.rdb, cacheBackend.keysSetName, keys...)
-}
-
-// Clear removes all items from the cache.
-func (cacheBackend *Redis) Clear(ctx context.Context) error {
-	_, err := cacheBackend.rdb.FlushDB(ctx).Result()
-	if err != nil {
-		return ewrap.Wrap(err, "flushing database", ewrap.WithRetry(maxRetries, retriesDelay))
+		err = visit(names[i], record)
+		if err != nil {
+			return err
+		}
 	}
 
 	return nil
+}
+
+// deleteKeys removes names with as few commands as the batch size allows,
+// all in one round trip.
+func (cacheBackend *Redis) deleteKeys(ctx context.Context, names []string) error {
+	if len(names) <= redisBatchSize {
+		return redisFailure(cacheBackend.rdb.Del(ctx, names...).Err(), "deleting keys")
+	}
+
+	_, err := cacheBackend.rdb.Pipelined(ctx, func(pipe redis.Pipeliner) error {
+		for batch := range slices.Chunk(names, redisBatchSize) {
+			pipe.Del(ctx, batch...)
+		}
+
+		return nil
+	})
+
+	return redisFailure(err, "deleting keys")
 }

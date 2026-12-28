@@ -37,11 +37,14 @@ words:
   - Addrs
   - affordances
   - Akudx
+  - alicebob
   - aliceonly
   - ALPN
   - amortisation
+  - antientropy
   - APITLS
   - APITLSCA
+  - APIURL
   - assertable
   - autosync
   - backpressure
@@ -79,9 +82,11 @@ words:
   - contextcheck
   - cpuprofile
   - cret
+  - CROSSSLOT
   - cryptorand
   - cyclop
   - daixiang
+  - DBSIZE
   - Decr
   - dedup
   - dels
@@ -118,6 +123,7 @@ words:
   - Fprintf
   - Fprintln
   - freqs
+  - freshconn
   - frontmatter
   - funcorder
   - funlen
@@ -186,6 +192,7 @@ words:
   - maxmemory
   - memprofile
   - Merkle
+  - mget
   - metachar
   - metacharacter
   - metacharacters
@@ -194,6 +201,7 @@ words:
   - mfinal
   - Mgmt
   - microbenchmark
+  - miniredis
   - misrouted
   - mkdocs
   - mrand
@@ -225,6 +233,7 @@ words:
   - Println
   - productionization
   - protoc
+  - pttl
   - pushd
   - pyenv
   - pygments
@@ -232,6 +241,7 @@ words:
   - quiesces
   - reaad
   - readrepair
+  - readyz
   - recvcheck
   - rediscluster
   - Redocly
@@ -264,8 +274,10 @@ words:
   - superfences
   - sval
   - svcname
+  - synctest
   - tasklist
   - thelper
+  - TLSCA
   - toplevel
   - tparallel
   - traceparent
@@ -287,6 +299,7 @@ words:
   - upserted
   - upserts
   - Valkey
+  - valyala
   - varnamelen
   - venv
   - vettool

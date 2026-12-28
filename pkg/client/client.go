@@ -1,221 +1,280 @@
 package client
 
 import (
-	"bytes"
 	"context"
+	"crypto/rand"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
-	"io"
 	"log/slog"
+	"math"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
-
-	"golang.org/x/oauth2"
 )
 
-// defaultHTTPTimeout is the per-request deadline ceiling the client
-// uses when neither WithHTTPClient nor caller-side context.WithTimeout
-// constrains the call. Tuned for the synchronous-RPC shape of cache
-// commands: long enough to ride out a ~100ms primary failover, short
-// enough that a hung node doesn't pin a goroutine indefinitely.
-const defaultHTTPTimeout = 10 * time.Second
+const (
+	cachePath = "/v1/cache/"
+	// listingRouteName is the path segment that follows cachePath in the
+	// route of the key listing, which makes it the one ordinary-looking
+	// key the single-key routes cannot carry.
+	listingRouteName = "keys"
+	mePath           = "/v1/me"
+	canPath          = "/v1/me/can"
 
-// Client speaks the hypercache-server REST API. Construct via New
-// with at least one seed endpoint; use the command methods to
-// dispatch operations against the cluster. Close cleanly when done
-// to stop the topology-refresh loop.
+	// maxTTLMillis is the longest TTL, in milliseconds, that still fits
+	// a time.Duration once the server turns it back into one.
+	maxTTLMillis = math.MaxInt64 / int64(time.Millisecond)
+
+	// controlBodyLimit caps the answers of the identity routes, which
+	// are a few hundred bytes when they come from a cache node.
+	controlBodyLimit = 1 << 20
+)
+
+// Client speaks the hypercache-server REST API. Construct one with New
+// from at least one seed URL, use the command methods, and Close it
+// when done.
 //
-// Client is safe for concurrent use by multiple goroutines.
+// A Client is safe for concurrent use by multiple goroutines.
 type Client struct {
-	// seeds is the original endpoint list supplied to New. Never
-	// mutated; used as a fallback when the refreshed endpoint
-	// view is empty (e.g. all known endpoints unreachable mid-
-	// partition — see RFC 0003 open question 5).
-	seeds []string
+	// seeds are the endpoints given to New. They are part of every
+	// view as its last tier and are never dropped.
+	seeds []*endpoint
+	// tlsOnly reports that every seed is https, which the client then
+	// holds every address it learns to.
+	tlsOnly bool
 
-	// endpoints is the current working view. Updated atomically
-	// by the topology refresh loop; readers (the do() dispatch
-	// path) snapshot via Load.
-	endpoints atomic.Pointer[[]string]
+	// view is what the client currently knows about the cluster. The
+	// request path loads it without locking; a refresh publishes a new
+	// one.
+	view atomic.Pointer[view]
+	// mu serializes the refreshes that build a view. known maps a URL
+	// to its endpoint so that an address keeps its health memory from
+	// one view to the next.
+	mu    sync.Mutex
+	known map[string]*endpoint
 
-	// http is the underlying HTTP client. Auth options replace
-	// its Transport; WithHTTPClient replaces the whole thing.
+	// http is the client's own *http.Client: either built by New or a
+	// copy of the caller's. It never follows redirects.
 	http *http.Client
+	// owned is the transport New built, or nil when the caller
+	// supplied the HTTP client. Only an owned transport is closed.
+	owned *http.Transport
 
-	// failoverRand is the source we shuffle the endpoint order
-	// from. Seeded once at construction so different Clients in
-	// the same process don't synchronize on each other's failover
-	// decisions.
-	failoverRand   *failoverShuffler
-	failoverRandMu sync.Mutex
+	// authHeader is the fixed Authorization value of a static auth
+	// option; tokens supplies it instead when OIDC is in effect.
+	authHeader string
+	tokens     *tokenSource
 
-	// refreshInterval controls the topology refresh loop. 0 = disabled.
-	refreshInterval time.Duration
-	refreshStopCh   chan struct{}
-	refreshDoneCh   chan struct{}
+	// rotation moves the starting point of each call within a tier.
+	rotation atomic.Int64
+	clock    monotonic
 
-	logger *slog.Logger
+	logger   *slog.Logger
+	settings settings
+
+	// closed turns later calls away. stop ends the work the client
+	// does in the background: the refresh loop and a token exchange in
+	// progress. loopDone is closed when the refresh loop has returned.
+	closed    atomic.Bool
+	closeOnce sync.Once
+	stop      context.CancelFunc
+	loopDone  chan struct{}
 }
 
-// New constructs a Client. seeds must contain at least one base
-// URL (e.g. "https://cache.example.com:8080"); the client uses them
-// in random order and falls back to them if topology refresh ever
-// wipes its endpoint view.
+// New constructs a Client. Each seed is the base URL of a node's client
+// API, or of something in front of the cluster, for example
+// "https://cache-0.example.com:8080". A seed must be an absolute http
+// or https URL; a path prefix is allowed, a query string or fragment is
+// not. Blank entries are ignored.
 //
-// Without any auth option the client makes anonymous requests —
-// fine for dev, will 401 against any production cluster.
+// Without an auth option the client sends anonymous requests, unless a
+// seed URL carries credentials, which are then presented as Basic auth
+// to that seed only.
 func New(seeds []string, opts ...Option) (*Client, error) {
-	if len(seeds) == 0 {
-		return nil, ErrNoEndpoints
-	}
-
-	cleaned := make([]string, 0, len(seeds))
-	for _, s := range seeds {
-		trimmed := strings.TrimRight(strings.TrimSpace(s), "/")
-		if trimmed == "" {
-			continue
-		}
-
-		cleaned = append(cleaned, trimmed)
-	}
-
-	if len(cleaned) == 0 {
-		return nil, ErrNoEndpoints
-	}
-
 	c := &Client{
-		seeds:        cleaned,
-		http:         &http.Client{Timeout: defaultHTTPTimeout},
-		failoverRand: newFailoverShuffler(),
-		logger:       slog.New(slog.DiscardHandler),
+		logger: slog.New(slog.DiscardHandler),
+		clock:  monotonic{origin: time.Now()},
+		known:  map[string]*endpoint{},
 	}
-	c.endpoints.Store(&cleaned)
+
+	err := c.addSeeds(seeds)
+	if err != nil {
+		return nil, err
+	}
 
 	for _, opt := range opts {
-		err := opt(c)
+		err = opt(c)
 		if err != nil {
 			return nil, err
 		}
 	}
 
-	if c.refreshInterval > 0 {
-		c.startTopologyRefresh()
+	c.http, c.owned = buildHTTPClient(c.settings.httpClient)
+	c.authHeader = c.settings.authHeader
+	c.rotation.Store(randomRotation())
+
+	initial := &view{}
+
+	initial.tiers[tierSeed] = c.seeds
+	c.view.Store(initial)
+
+	ctx, stop := context.WithCancel(context.Background())
+
+	c.stop = stop
+
+	if c.settings.oidc != nil {
+		c.tokens = &tokenSource{
+			fetch:  newTokenFetcher(ctx, c.settings.oidc, c.http),
+			logger: c.logger,
+		}
+	}
+
+	if c.settings.refreshInterval > 0 {
+		c.loopDone = make(chan struct{})
+
+		go c.refreshLoop(ctx, c.settings.refreshInterval)
+
+		c.logger.Info(
+			"client topology refresh started",
+			slog.Duration("interval", c.settings.refreshInterval),
+			slog.Int("seeds", len(c.seeds)),
+		)
 	}
 
 	return c, nil
 }
 
-// Endpoints returns a snapshot of the current working endpoint
-// list — the seeds initially, replaced by /cluster/members entries
-// once topology refresh runs.
+// Endpoints returns the endpoints the client currently dials, in order
+// of preference: the members a topology refresh reported alive, then
+// the ones it reported suspect, then the seeds. Before the first
+// refresh that is the seeds alone.
+//
+// The URLs never include credentials, even when a seed was given with
+// some.
 func (c *Client) Endpoints() []string {
-	snap := c.endpoints.Load()
-	if snap == nil {
-		return append([]string(nil), c.seeds...)
+	endpoints := c.view.Load().endpoints()
+
+	out := make([]string, 0, len(endpoints))
+	for _, ep := range endpoints {
+		out = append(out, ep.url)
 	}
 
-	return append([]string(nil), (*snap)...)
+	return out
 }
 
-// Close stops the topology-refresh loop. Idempotent; subsequent
-// calls are no-ops. Pending requests are NOT cancelled; callers
-// should cancel via their request context if needed.
+// Close stops the client's background work and releases the idle
+// connections of a transport the client created. It may be called more
+// than once and from several goroutines.
+//
+// Close does not wait for calls in flight and does not cancel them;
+// they finish under their own contexts. Calls made after Close fail
+// with ErrClosed. An *http.Client supplied through WithHTTPClient is
+// left as it is: the caller owns it.
 func (c *Client) Close() error {
-	if c.refreshStopCh != nil {
-		select {
-		case <-c.refreshStopCh:
-			// already closed
-		default:
-			close(c.refreshStopCh)
+	c.closeOnce.Do(func() {
+		c.closed.Store(true)
+
+		var exchange *tokenFlight
+
+		if c.tokens != nil {
+			exchange = c.tokens.shut()
 		}
 
-		if c.refreshDoneCh != nil {
-			<-c.refreshDoneCh
+		// Cancelling ends a refresh or a token exchange in progress, so
+		// waiting for them to return does not wait for the network.
+		c.stop()
+
+		if c.loopDone != nil {
+			<-c.loopDone
 		}
-	}
+
+		if exchange != nil {
+			<-exchange.done
+		}
+
+		if c.owned != nil {
+			c.owned.CloseIdleConnections()
+		}
+	})
 
 	return nil
 }
 
-// --- commands ---
-
-// Set stores key=value with the given TTL. TTL <= 0 means no
-// expiration. Returns nil on success; ErrUnauthorized / ErrForbidden
-// / ErrBadRequest on auth/scope/shape problems; wrapped
-// ErrAllEndpointsFailed when failover exhausted every endpoint.
+// Set stores value under key with the given TTL. A TTL of zero or less
+// means the entry does not expire. The client sends TTLs in whole
+// milliseconds, rounded up, so a positive TTL below one millisecond
+// becomes one millisecond rather than "does not expire".
 func (c *Client) Set(ctx context.Context, key string, value []byte, ttl time.Duration) error {
-	path := "/v1/cache/" + url.PathEscape(key)
-	if ttl > 0 {
-		path += "?ttl=" + ttl.String()
-	}
-
-	resp, err := c.do(ctx, http.MethodPut, path, bytes.NewReader(value), map[string]string{
-		"Content-Type": "application/octet-stream",
-	})
+	path, err := keyPath(key)
 	if err != nil {
 		return err
 	}
-	defer closeBody(resp)
 
-	if resp.StatusCode != http.StatusOK {
-		return classifyResponse(resp)
+	millis := ttlMillis(ttl)
+	if millis > 0 {
+		path += "?ttl=" + strconv.FormatInt(millis, 10) + "ms"
 	}
 
-	return nil
+	_, err = c.do(ctx, &request{
+		method:      http.MethodPut,
+		path:        path,
+		body:        value,
+		hasBody:     true,
+		contentType: contentTypeBytes,
+		key:         key,
+		idempotent:  true,
+		discard:     true,
+	})
+
+	return err
 }
 
-// Get returns the raw bytes stored at key. Use GetItem if you need
-// metadata (version, owners, expiry) alongside the value.
+// Get returns the bytes stored under key. A key the cache does not hold
+// is reported as ErrNotFound. Use GetItem for the metadata (version,
+// owners, expiry) alongside the value.
 func (c *Client) Get(ctx context.Context, key string) ([]byte, error) {
-	resp, err := c.do(ctx, http.MethodGet, "/v1/cache/"+url.PathEscape(key), nil, nil)
+	path, err := keyPath(key)
 	if err != nil {
 		return nil, err
 	}
-	defer closeBody(resp)
 
-	if resp.StatusCode != http.StatusOK {
-		return nil, classifyResponse(resp)
-	}
-
-	body, readErr := io.ReadAll(resp.Body)
-	if readErr != nil {
-		return nil, fmt.Errorf("read body: %w", readErr)
-	}
-
-	return body, nil
+	return c.do(ctx, &request{method: http.MethodGet, path: path, key: key, idempotent: true})
 }
 
-// GetItem returns the full Item envelope (value + metadata).
-// Internally this sends Accept: application/json so the server
-// returns the JSON envelope instead of raw bytes.
+// GetItem returns the value under key together with its metadata.
 func (c *Client) GetItem(ctx context.Context, key string) (*Item, error) {
-	resp, err := c.do(ctx, http.MethodGet, "/v1/cache/"+url.PathEscape(key), nil, map[string]string{
-		"Accept": contentTypeJSON,
+	path, err := keyPath(key)
+	if err != nil {
+		return nil, err
+	}
+
+	body, err := c.do(ctx, &request{
+		method:     http.MethodGet,
+		path:       path,
+		accept:     contentTypeJSON,
+		key:        key,
+		idempotent: true,
 	})
 	if err != nil {
 		return nil, err
-	}
-	defer closeBody(resp)
-
-	if resp.StatusCode != http.StatusOK {
-		return nil, classifyResponse(resp)
 	}
 
 	var env itemEnvelope
 
-	decodeErr := json.NewDecoder(resp.Body).Decode(&env)
-	if decodeErr != nil {
-		return nil, fmt.Errorf("decode envelope: %w", decodeErr)
+	err = json.Unmarshal(body, &env)
+	if err != nil {
+		return nil, fmt.Errorf("decode envelope: %w", err)
 	}
 
-	value, valueErr := decodeEnvelopeValue(env)
-	if valueErr != nil {
-		return nil, valueErr
+	value, err := decodeEnvelopeValue(env)
+	if err != nil {
+		return nil, err
 	}
 
 	return &Item{
@@ -231,43 +290,45 @@ func (c *Client) GetItem(ctx context.Context, key string) (*Item, error) {
 	}, nil
 }
 
-// Delete removes the key from the cluster. Returns nil on success
-// (including the case where the key didn't exist — DELETE is
-// idempotent in REST terms).
+// Delete removes key from the cluster. Deleting a key that is not there
+// succeeds.
 func (c *Client) Delete(ctx context.Context, key string) error {
-	resp, err := c.do(ctx, http.MethodDelete, "/v1/cache/"+url.PathEscape(key), nil, nil)
+	path, err := keyPath(key)
 	if err != nil {
 		return err
 	}
-	defer closeBody(resp)
 
-	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusNoContent {
-		return classifyResponse(resp)
-	}
+	_, err = c.do(ctx, &request{
+		method:     http.MethodDelete,
+		path:       path,
+		key:        key,
+		idempotent: true,
+		discard:    true,
+	})
 
-	return nil
+	return err
 }
 
-// Identity returns the caller's resolved identity — the response
-// from GET /v1/me. Use at startup as a "is my token valid against
-// this cluster?" canary, or to introspect capabilities before
-// attempting scope-protected operations.
+// Identity returns the identity the cluster resolved the client's
+// credentials to: the answer of GET /v1/me. Use it at startup to check
+// that the credentials work, or to look at capabilities before trying
+// an operation that needs one.
 func (c *Client) Identity(ctx context.Context) (*Identity, error) {
-	resp, err := c.do(ctx, http.MethodGet, "/v1/me", nil, nil)
+	body, err := c.do(ctx, &request{
+		method:     http.MethodGet,
+		path:       mePath,
+		idempotent: true,
+		maxBody:    controlBodyLimit,
+	})
 	if err != nil {
 		return nil, err
-	}
-	defer closeBody(resp)
-
-	if resp.StatusCode != http.StatusOK {
-		return nil, classifyResponse(resp)
 	}
 
 	var out meResponse
 
-	decodeErr := json.NewDecoder(resp.Body).Decode(&out)
-	if decodeErr != nil {
-		return nil, fmt.Errorf("decode /v1/me: %w", decodeErr)
+	err = json.Unmarshal(body, &out)
+	if err != nil {
+		return nil, fmt.Errorf("decode %s: %w", mePath, err)
 	}
 
 	return &Identity{
@@ -277,34 +338,27 @@ func (c *Client) Identity(ctx context.Context) (*Identity, error) {
 	}, nil
 }
 
-// Can probes whether the caller's resolved identity holds the
-// given capability. Cheaper than the speculative-write pattern
-// (try the action, catch 403) and stable across future
-// scope-to-capability refactors — clients key off the capability
-// string, not the internal scope shape.
+// Can reports whether the client's identity holds the given capability,
+// without attempting the action it guards.
 //
-// Returns (true, nil) when the cluster confirms the capability,
+// It returns (true, nil) when the cluster confirms the capability,
 // (false, nil) when it confirms the capability is missing, and
-// (false, err) when the probe itself failed (network, auth,
-// unknown capability — `errors.Is(err, ErrBadRequest)` discriminates
-// the spelling-mistake case).
-//
-// Pair with the canonical at-startup canary:
+// (false, err) when the probe itself failed. An unknown capability
+// string is such a failure and matches ErrBadRequest, so a typo does
+// not read as "not allowed".
 //
 //	can, err := c.Can(ctx, "cache.write")
 //	if err != nil { log.Fatal(err) }
 //	if !can { log.Fatal("this credential cannot write") }
 func (c *Client) Can(ctx context.Context, capability string) (bool, error) {
-	path := "/v1/me/can?capability=" + url.QueryEscape(capability)
-
-	resp, err := c.do(ctx, http.MethodGet, path, nil, nil)
+	body, err := c.do(ctx, &request{
+		method:     http.MethodGet,
+		path:       canPath + "?capability=" + url.QueryEscape(capability),
+		idempotent: true,
+		maxBody:    controlBodyLimit,
+	})
 	if err != nil {
 		return false, err
-	}
-	defer closeBody(resp)
-
-	if resp.StatusCode != http.StatusOK {
-		return false, classifyResponse(resp)
 	}
 
 	var out struct {
@@ -312,78 +366,121 @@ func (c *Client) Can(ctx context.Context, capability string) (bool, error) {
 		Allowed    bool   `json:"allowed"`
 	}
 
-	decodeErr := json.NewDecoder(resp.Body).Decode(&out)
-	if decodeErr != nil {
-		return false, fmt.Errorf("decode /v1/me/can: %w", decodeErr)
+	err = json.Unmarshal(body, &out)
+	if err != nil {
+		return false, fmt.Errorf("decode %s: %w", canPath, err)
 	}
 
 	return out.Allowed, nil
 }
 
-// --- internal helpers used by options.go ---
+// addSeeds validates the seed URLs and records them. A seed that is
+// given twice is kept once.
+func (c *Client) addSeeds(seeds []string) error {
+	c.tlsOnly = true
 
-// bearerAuthTransport returns a RoundTripper that injects the
-// given bearer token on every request.
-func bearerAuthTransport(token string) http.RoundTripper {
-	return bearerLikeAuthTransport("Bearer " + token)
-}
-
-// bearerLikeAuthTransport returns a RoundTripper that injects the
-// given Authorization header value on every request. Used by both
-// bearer and Basic auth — both share the "set one header on every
-// request" shape.
-func bearerLikeAuthTransport(headerValue string) http.RoundTripper {
-	return roundTripperFunc(func(req *http.Request) (*http.Response, error) {
-		// Clone before mutating so the caller's copy stays clean.
-		cloned := req.Clone(req.Context())
-		cloned.Header.Set("Authorization", headerValue)
-
-		base := http.DefaultTransport
-
-		resp, err := base.RoundTrip(cloned)
-		if err != nil {
-			return nil, fmt.Errorf("client transport: %w", err)
+	for i, raw := range seeds {
+		if strings.TrimSpace(raw) == "" {
+			continue
 		}
 
-		return resp, nil
-	})
-}
+		ep, err := parseEndpoint(raw, true)
+		if err != nil {
+			return fmt.Errorf("hypercache: seed %d: %w", i+1, err)
+		}
 
-// httpClientWithAuth wraps the existing http.Client with an
-// authentication transport. The original client's Timeout is
-// preserved.
-func httpClientWithAuth(base *http.Client, authTransport http.RoundTripper) *http.Client {
-	out := &http.Client{Transport: authTransport}
-	if base != nil {
-		out.Timeout = base.Timeout
+		if _, dup := c.known[ep.url]; dup {
+			continue
+		}
+
+		c.known[ep.url] = ep
+		c.seeds = append(c.seeds, ep)
+		c.tlsOnly = c.tlsOnly && ep.secure
 	}
 
-	return out
-}
-
-// contextWithBaseHTTP returns a context carrying base as the
-// oauth2.HTTPClient value. Used so oauth2.NewClient's TokenSource
-// uses our base transport (custom timeout, custom mTLS Transport)
-// rather than http.DefaultClient when talking to the IdP.
-func contextWithBaseHTTP(base *http.Client) context.Context {
-	if base == nil {
-		return context.Background()
+	if len(c.seeds) == 0 {
+		return ErrNoEndpoints
 	}
 
-	return context.WithValue(context.Background(), oauth2.HTTPClient, base)
+	return nil
 }
 
-// roundTripperFunc is the function-as-RoundTripper adapter the
-// stdlib should ship but doesn't.
-type roundTripperFunc func(*http.Request) (*http.Response, error)
-
-func (f roundTripperFunc) RoundTrip(req *http.Request) (*http.Response, error) {
-	return f(req)
+// nextRotation returns a non-negative number that grows by one per
+// call.
+func (c *Client) nextRotation() int64 {
+	return c.rotation.Add(1) & math.MaxInt64
 }
 
-// decodeEnvelopeValue returns the raw bytes from an itemEnvelope.
-// The server always emits base64 in the envelope, but we tolerate
-// the (currently-unused) raw encoding for forward-compatibility.
+// buildHTTPClient returns the HTTP client the Client sends through, and
+// the transport it owns when it built one.
+//
+// A caller's client is copied, never modified: the copy keeps its
+// transport, timeout and cookie jar and replaces only the redirect
+// policy, which the caller may not relax.
+func buildHTTPClient(supplied *http.Client) (*http.Client, *http.Transport) {
+	if supplied == nil {
+		transport := newTransport()
+
+		return &http.Client{Transport: transport, Timeout: defaultHTTPTimeout, CheckRedirect: refuseRedirect}, transport
+	}
+
+	clone := *supplied
+
+	clone.CheckRedirect = refuseRedirect
+
+	return &clone, nil
+}
+
+// randomRotation picks where a client starts rotating, so that the
+// clients of a fleet started together do not all send their first
+// request to the first seed.
+func randomRotation() int64 {
+	var seed [4]byte
+
+	// crypto/rand.Read does not fail; a zero seed would be fine anyway.
+	_, _ = rand.Read(seed[:])
+
+	return int64(binary.LittleEndian.Uint32(seed[:]))
+}
+
+// keyPath returns the route of the single-key commands for key. The key
+// is escaped as one path segment, which the server decodes again.
+//
+// Four keys have no such route. An empty one names the collection. "."
+// and ".." are resolved as path segments by the server before it looks
+// at the route, however they are escaped. And "keys" is the name of the
+// listing route: a GET of it answers with the key listing, so the server
+// refuses to store a value there. No endpoint can serve them, so they
+// are refused here.
+func keyPath(key string) (string, error) {
+	switch key {
+	case "":
+		return "", fmt.Errorf("%w: %w", ErrBadRequest, errEmptyKey)
+	case ".", "..", listingRouteName:
+		return "", fmt.Errorf("%w: %w", ErrBadRequest, errRouteKey)
+	default:
+		return cachePath + url.PathEscape(key), nil
+	}
+}
+
+// ttlMillis converts a TTL to the whole milliseconds the wire carries.
+// It rounds up, so that a positive TTL never becomes zero, which the
+// server reads as "does not expire".
+func ttlMillis(ttl time.Duration) int64 {
+	if ttl <= 0 {
+		return 0
+	}
+
+	millis := int64(ttl / time.Millisecond)
+	if ttl%time.Millisecond != 0 {
+		millis++
+	}
+
+	return min(millis, maxTTLMillis)
+}
+
+// decodeEnvelopeValue returns the raw bytes from an itemEnvelope. The
+// server emits base64; any other encoding is passed through as text.
 func decodeEnvelopeValue(env itemEnvelope) ([]byte, error) {
 	switch env.ValueEncoding {
 	case "", "base64":
@@ -397,12 +494,4 @@ func decodeEnvelopeValue(env itemEnvelope) ([]byte, error) {
 	default:
 		return []byte(env.Value), nil
 	}
-}
-
-// closeBody discards the close error. The body is fully drained on
-// a successful response, and a close failure is not actionable —
-// the connection is already being returned to the pool or torn
-// down by the runtime.
-func closeBody(resp *http.Response) {
-	_ = resp.Body.Close()
 }

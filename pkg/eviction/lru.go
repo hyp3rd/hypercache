@@ -33,7 +33,7 @@ func NewLRUAlgorithm(capacity int) (*LRU, error) {
 
 	return &LRU{
 		capacity: capacity,
-		items:    make(map[string]*lruCacheItem, capacity),
+		items:    make(map[string]*lruCacheItem),
 		itemPool: sync.Pool{
 			New: func() any {
 				return &lruCacheItem{}

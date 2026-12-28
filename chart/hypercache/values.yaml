@@ -35,17 +35,38 @@ ports:
   mgmt: 8081
   dist: 7946
 
+# clusterDomain is the DNS domain of the Kubernetes cluster, used to
+# build each pod's peer address. Change it only on clusters installed
+# with a custom domain.
+clusterDomain: cluster.local
+
 # cluster bundles the dist-backend tunables. Defaults match the
 # server binary's defaults so a `helm install` produces the same
 # behavior as a bare `docker run`.
 cluster:
   replicationFactor: 3
+  # minClusterSize makes a pod stop serving cache data, and report not
+  # ready, while it sees fewer cluster members than this: it is alone or
+  # on the small side of a network partition. 0 turns the check off,
+  # which favors availability: every side of a partition keeps accepting
+  # writes and the newer write wins when it heals. Set it to a majority
+  # of replicaCount (3 of 5) so that at most one side serves.
+  minClusterSize: 0
   capacity: 100000
   heartbeat: 1s
   indirectProbeK: 2
   hintTTL: 30s
   hintReplay: 200ms
   rebalanceInterval: 250ms
+  # syncInterval is how often a node reconciles the keys it shares with
+  # each peer (0 disables). It repairs replicas that missed writes for
+  # longer than hints are kept and merges the sides of a healed
+  # partition.
+  syncInterval: 30s
+  # shutdownGrace is how long a pod keeps serving after it starts
+  # draining, so traffic already routed to it is not cut off while the
+  # endpoint removal propagates.
+  shutdownGrace: 5s
   logLevel: info
 
 # auth.token controls the bearer-token policy applied to every
@@ -90,10 +111,9 @@ resources:
     cpu: 1000m
     memory: 512Mi
 
-# probes hook into the binary's /healthz (client API) and /health
-# (mgmt) endpoints. Liveness on the binary itself, readiness on the
-# dist HTTP /health so the pod stops receiving traffic the moment
-# Drain is called (which flips /health to 503).
+# probes hook into the client API's /healthz (liveness: the binary is
+# up) and /readyz (readiness: the pod has caught up with its peers and
+# is not draining). Both are public routes; no credentials are needed.
 probes:
   liveness:
     initialDelaySeconds: 5
@@ -106,13 +126,15 @@ probes:
     timeoutSeconds: 2
     failureThreshold: 2
 
-# podDisruptionBudget keeps a quorum-safe number of pods up during
-# voluntary disruptions (node drains, rolling updates). With
-# replicaCount=5 and replicationFactor=3, minAvailable=4 keeps
-# every key reachable.
+# podDisruptionBudget limits voluntary disruptions (node drains,
+# rolling updates) to one pod at a time by default, which keeps a
+# quorum of every key's replicas up for any replicationFactor of 3 or
+# more, whatever replicaCount is. Set minAvailable instead to pin an
+# absolute number; it takes precedence when set.
 podDisruptionBudget:
   enabled: true
-  minAvailable: 4
+  maxUnavailable: 1
+  # minAvailable: 4
 
 # affinity defaults to soft anti-affinity per node — five pods
 # *prefer* to spread across five nodes but won't refuse to schedule

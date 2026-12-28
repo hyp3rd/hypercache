@@ -24,6 +24,10 @@ var (
 	// An invalid key is a key that is either empty or consists only of whitespace characters.
 	ErrInvalidKey = ewrap.New("invalid key")
 
+	// ErrKeyTooLong is returned when a key is longer than the backend can carry. The distributed backend limits
+	// keys to backend.MaxDistKeyBytes.
+	ErrKeyTooLong = ewrap.New("key is too long")
+
 	// ErrKeyNotFound is returned when a key is not found in the cache.
 	ErrKeyNotFound = ewrap.New("key not found")
 
@@ -82,6 +86,11 @@ var (
 	// because the node continues to hold data while in-flight ownership transfers complete.
 	ErrDraining = ewrap.New("dist node is draining")
 
+	// ErrNodeCatchingUp is what a dist node answers a peer's read with while it is still pulling its data back
+	// after a start. It has forgotten the writes it acknowledged before, so its answer cannot count toward a
+	// read's consistency level; the reader asks another owner.
+	ErrNodeCatchingUp = ewrap.New("dist node is still catching up after its start")
+
 	// ErrTypeMismatch is returned by the typed cache wrapper when a stored value is not assertable to the wrapper's V parameter.
 	ErrTypeMismatch = ewrap.New("cached value type mismatch")
 
@@ -90,4 +99,13 @@ var (
 
 	// ErrQuorumFailed is returned when a consistency quorum/all requirement cannot be satisfied.
 	ErrQuorumFailed = ewrap.New("consistency quorum not achieved")
+
+	// ErrClusterTooSmall is returned by Set/Remove on a dist node that sees fewer cluster members than its
+	// configured minimum (WithDistMinClusterSize): the node is alone or on the small side of a partition, and
+	// accepting the write there would let two sides of the cluster diverge. Nothing was applied.
+	ErrClusterTooSmall = ewrap.New("dist node sees fewer cluster members than the configured minimum")
+
+	// ErrNoOtherMember is returned by Decommission on a dist node that sees no other member on the ring: there
+	// is nobody to hand its data to. Nothing changed; the node keeps serving.
+	ErrNoOtherMember = ewrap.New("no other cluster member to hand the data over to")
 )

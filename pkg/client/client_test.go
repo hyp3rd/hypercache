@@ -1,177 +1,62 @@
 package client_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
-	"encoding/json"
 	"errors"
-	"fmt"
-	"io"
+	"log/slog"
 	"net/http"
-	"net/http/httptest"
+	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
-	"github.com/hyp3rd/ewrap"
-
 	"github.com/hyp3rd/hypercache/pkg/client"
 )
 
-// errEnvelope is the canonical 4xx/5xx body shape the cache emits.
-// Duplicated here so the test fixtures don't pull on internal
-// client/types.go — tests run against the public surface.
-type errEnvelope struct {
-	Code    string `json:"code"`
-	Error   string `json:"error"`
-	Details string `json:"details,omitempty"`
+// lockedBuffer is a log sink that background goroutines may write to
+// while the test reads it.
+type lockedBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
 }
 
-// errMissingBearer is a fixture sentinel — we need a static error to
-// return from the bearer-validation stub. err113 forbids inlined
-// ewrap.New so a top-level var is the path.
-var errMissingBearer = ewrap.New("missing or invalid bearer")
+func (b *lockedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
 
-// stubNode is the canonical fixture node ID. Extracted as a const
-// because the test stubs reference it six times and goconst flags
-// the repetition.
-const stubNode = "stub-node"
+	// bytes.Buffer.Write always returns a nil error.
+	n, _ := b.buf.Write(p)
 
-// writeError writes the canonical envelope. Centralized so each
-// fixture's error-path branch is one line. The envelope's fields
-// are all primitive strings so json.Marshal cannot fail; we still
-// check the error so errchkjson is satisfied.
-func writeError(w http.ResponseWriter, status int, code, msg string) {
-	body, err := json.Marshal(errEnvelope{Code: code, Error: msg})
-	if err != nil {
-		http.Error(w, "marshal err envelope: "+err.Error(), http.StatusInternalServerError)
-
-		return
-	}
-
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(status)
-
-	_, _ = w.Write(body)
+	return n, nil
 }
 
-// newCacheStub returns a tiny in-memory cache that speaks the parts
-// of the cache REST API the client uses. Each test customizes via
-// the options. Returns the *httptest.Server (caller closes it) and
-// a hits counter the test can assert against.
-type cacheStub struct {
-	server *httptest.Server
-	store  map[string][]byte
-	hits   atomic.Int64
+func (b *lockedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	return b.buf.String()
 }
 
-//nolint:revive
-func newCacheStub(t *testing.T) *cacheStub {
-	t.Helper()
-
-	cs := &cacheStub{store: map[string][]byte{}}
-
-	mux := http.NewServeMux()
-
-	mux.HandleFunc("/v1/me", func(w http.ResponseWriter, _ *http.Request) {
-		cs.hits.Add(1)
-		w.Header().Set("Content-Type", "application/json")
-
-		err := json.NewEncoder(w).Encode(map[string]any{
-			"id":           "test-identity",
-			"scopes":       []string{"read", "write"},
-			"capabilities": []string{"cache.read", "cache.write"},
-		})
-		if err != nil {
-			t.Fatalf("encode me response: %v", err)
-		}
-	})
-
-	mux.HandleFunc("/v1/cache/", func(w http.ResponseWriter, r *http.Request) {
-		cs.hits.Add(1)
-
-		key := strings.TrimPrefix(r.URL.Path, "/v1/cache/")
-
-		switch r.Method {
-		case http.MethodPut:
-			body, _ := io.ReadAll(r.Body)
-
-			cs.store[key] = body
-
-			err := json.NewEncoder(w).Encode(map[string]any{
-				jsonKey:    key,
-				jsonStored: true,
-				"bytes":    len(body),
-				jsonNode:   stubNode,
-				jsonOwners: []string{stubNode},
-			})
-			if err != nil {
-				t.Fatalf("encode set response: %v", err)
-			}
-
-		case http.MethodGet:
-			val, ok := cs.store[key]
-			if !ok {
-				writeError(w, http.StatusNotFound, "NOT_FOUND", "key not found")
-
-				return
-			}
-
-			if strings.Contains(r.Header.Get("Accept"), "application/json") {
-				w.Header().Set("Content-Type", "application/json")
-
-				err := json.NewEncoder(w).Encode(map[string]any{
-					jsonKey:          key,
-					"value":          base64.StdEncoding.EncodeToString(val),
-					"value_encoding": "base64",
-					"version":        1,
-					jsonNode:         stubNode,
-					jsonOwners:       []string{stubNode},
-				})
-				if err != nil {
-					t.Fatalf("encode get response: %v", err)
-				}
-
-				return
-			}
-
-			_, _ = w.Write(val)
-
-		case http.MethodDelete:
-			delete(cs.store, key)
-			w.WriteHeader(http.StatusNoContent)
-
-		default:
-			writeError(w, http.StatusMethodNotAllowed, "BAD_REQUEST", "unsupported method")
-		}
-	})
-
-	cs.server = httptest.NewServer(mux)
-	t.Cleanup(cs.server.Close)
-
-	return cs
+// debugLogger returns a logger that records every level into buf.
+func debugLogger(buf *lockedBuffer) *slog.Logger {
+	return slog.New(slog.NewTextHandler(buf, &slog.HandlerOptions{Level: slog.LevelDebug}))
 }
 
-// TestClient_SetGetDelete pins the canonical happy-path round-trip
-// against the cache stub. No auth, no failover, no topology — just
-// proves the wire protocol the client speaks matches what the cache
-// serves.
+// TestClient_SetGetDelete pins the round trip against handlers that
+// answer like the real ones: a PUT and a DELETE both return 200 with a
+// JSON body, a GET returns the raw bytes.
 func TestClient_SetGetDelete(t *testing.T) {
 	t.Parallel()
 
-	cs := newCacheStub(t)
-
-	c, err := client.New([]string{cs.server.URL})
-	if err != nil {
-		t.Fatalf("New: %v", err)
-	}
-
-	t.Cleanup(func() { _ = c.Close() })
-
+	sc := newStubCluster(t, nodeOne)
+	c := newClient(t, sc.urls())
 	ctx := context.Background()
 
-	err = c.Set(ctx, "k1", []byte("hello"), time.Minute)
+	err := c.Set(ctx, "k1", []byte("hello"), time.Minute)
 	if err != nil {
 		t.Fatalf("Set: %v", err)
 	}
@@ -182,7 +67,7 @@ func TestClient_SetGetDelete(t *testing.T) {
 	}
 
 	if string(got) != "hello" {
-		t.Errorf("Get: got %q, want %q", string(got), "hello")
+		t.Errorf("Get: got %q, want %q", got, "hello")
 	}
 
 	err = c.Delete(ctx, "k1")
@@ -194,21 +79,52 @@ func TestClient_SetGetDelete(t *testing.T) {
 	if !errors.Is(err, client.ErrNotFound) {
 		t.Fatalf("Get after delete: want ErrNotFound, got %v", err)
 	}
+
+	// Deleting a key that is not there is still a success: the server
+	// answers 200 either way.
+	err = c.Delete(ctx, "k1")
+	if err != nil {
+		t.Fatalf("Delete of a missing key: %v", err)
+	}
 }
 
-// TestClient_GetItem verifies the JSON-envelope path returns the
-// full Item, with base64 value decoded back to raw bytes.
+// TestClient_EmptyValue pins that an empty value round-trips as an
+// empty, present value rather than a miss.
+func TestClient_EmptyValue(t *testing.T) {
+	t.Parallel()
+
+	sc := newStubCluster(t, nodeOne)
+	c := newClient(t, sc.urls())
+	ctx := context.Background()
+
+	err := c.Set(ctx, "empty", nil, 0)
+	if err != nil {
+		t.Fatalf("Set: %v", err)
+	}
+
+	got, err := c.Get(ctx, "empty")
+	if err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+
+	if len(got) != 0 {
+		t.Errorf("Get: got %q, want an empty value", got)
+	}
+}
+
+// TestClient_GetItem verifies the JSON-envelope path returns the full
+// Item, with the base64 value decoded back to raw bytes.
 func TestClient_GetItem(t *testing.T) {
 	t.Parallel()
 
-	cs := newCacheStub(t)
-
-	c, _ := client.New([]string{cs.server.URL})
-	t.Cleanup(func() { _ = c.Close() })
-
+	sc := newStubCluster(t, nodeOne)
+	c := newClient(t, sc.urls())
 	ctx := context.Background()
 
-	_ = c.Set(ctx, "k1", []byte("binary\x00data"), 0)
+	err := c.Set(ctx, "k1", []byte("binary\x00data"), 0)
+	if err != nil {
+		t.Fatalf("Set: %v", err)
+	}
 
 	item, err := c.GetItem(ctx, "k1")
 	if err != nil {
@@ -219,33 +135,128 @@ func TestClient_GetItem(t *testing.T) {
 		t.Errorf("Value: got %q, want %q", item.Value, "binary\x00data")
 	}
 
-	if item.Node != stubNode {
-		t.Errorf("Node: got %q, want stub-node", item.Node)
+	if item.Key != "k1" || item.Node != nodeOne || item.Version != 1 {
+		t.Errorf("envelope: got key=%q node=%q version=%d", item.Key, item.Node, item.Version)
 	}
 
-	if len(item.Owners) != 1 || item.Owners[0] != stubNode {
-		t.Errorf("Owners: got %v, want [stub-node]", item.Owners)
+	if !slices.Equal(item.Owners, []string{nodeOne}) {
+		t.Errorf("Owners: got %v, want [node-1]", item.Owners)
+	}
+
+	_, err = c.GetItem(ctx, "absent")
+	if !errors.Is(err, client.ErrNotFound) {
+		t.Errorf("GetItem of a missing key: want ErrNotFound, got %v", err)
+	}
+}
+
+// TestClient_KeysAreEscapedInThePath pins that a key travels intact
+// through the path segment: the server percent-decodes it, so a key
+// with reserved characters must reach the store unchanged.
+func TestClient_KeysAreEscapedInThePath(t *testing.T) {
+	t.Parallel()
+
+	sc := newStubCluster(t, nodeOne)
+	c := newClient(t, sc.urls())
+	ctx := context.Background()
+
+	keys := []string{"a/b", "with space", "q?x=1", "100%", "user@example.com", "café/naïve", "a+b&c=d#e"}
+
+	for _, key := range keys {
+		err := c.Set(ctx, key, []byte("v:"+key), 0)
+		if err != nil {
+			t.Fatalf("Set(%q): %v", key, err)
+		}
+
+		stored, ok := sc.value(key)
+		if !ok || string(stored) != "v:"+key {
+			t.Errorf("store[%q] = %q, %v; the key did not reach the server intact", key, stored, ok)
+		}
+
+		got, err := c.Get(ctx, key)
+		if err != nil || string(got) != "v:"+key {
+			t.Errorf("Get(%q) = %q, %v", key, got, err)
+		}
+
+		err = c.Delete(ctx, key)
+		if err != nil {
+			t.Errorf("Delete(%q): %v", key, err)
+		}
+	}
+}
+
+// TestClient_KeysWithoutARouteAreRejectedBeforeSending pins that a call
+// no endpoint could serve fails locally. An empty key names no route,
+// the server resolves "." and ".." as path segments, and "keys" is the
+// listing route, whose GET would hand back a key listing as if it were
+// the value. The single-key routes cannot carry them; the batch routes
+// can.
+func TestClient_KeysWithoutARouteAreRejectedBeforeSending(t *testing.T) {
+	t.Parallel()
+
+	for _, key := range []string{"", ".", "..", "keys"} {
+		sc := newStubCluster(t, nodeOne, "node-2")
+		c := newClient(t, sc.urls())
+		ctx := context.Background()
+
+		_, getErr := c.Get(ctx, key)
+		_, itemErr := c.GetItem(ctx, key)
+
+		calls := map[string]error{
+			"Set":     c.Set(ctx, key, []byte("v"), 0),
+			"Get":     getErr,
+			"GetItem": itemErr,
+			"Delete":  c.Delete(ctx, key),
+		}
+
+		for name, err := range calls {
+			if !errors.Is(err, client.ErrBadRequest) || errors.Is(err, client.ErrAllEndpointsFailed) {
+				t.Errorf("%s(%q): want ErrBadRequest without asking the endpoints, got %v", name, key, err)
+			}
+		}
+
+		for _, node := range sc.nodes {
+			if got := len(node.requests()); got != 0 {
+				t.Errorf("%s received %d requests for single-key calls on %q, want 0", node.id, got, key)
+			}
+		}
+	}
+}
+
+// TestClient_DotKeysWorkInBatches pins the way around for the two keys
+// the single-key routes cannot carry.
+func TestClient_DotKeysWorkInBatches(t *testing.T) {
+	t.Parallel()
+
+	sc := newStubCluster(t, nodeOne)
+	c := newClient(t, sc.urls())
+	ctx := context.Background()
+
+	puts, err := c.BatchSet(ctx, []client.BatchSetItem{{Key: ".", Value: []byte("dot")}, {Key: "..", Value: []byte("dots")}})
+	if err != nil || len(puts) != 2 || !puts[0].Stored || !puts[1].Stored {
+		t.Fatalf("BatchSet: %v, %+v", err, puts)
+	}
+
+	gets, err := c.BatchGet(ctx, []string{".", ".."})
+	if err != nil || len(gets) != 2 || !gets[0].Found || string(gets[1].Item.Value) != "dots" {
+		t.Fatalf("BatchGet: %v, %+v", err, gets)
 	}
 }
 
 // TestClient_Identity pins the /v1/me round-trip including the
-// capabilities field. HasCapability is the public introspection
-// path SDK consumers will use most.
+// capabilities field.
 func TestClient_Identity(t *testing.T) {
 	t.Parallel()
 
-	cs := newCacheStub(t)
-
-	c, _ := client.New([]string{cs.server.URL})
-	t.Cleanup(func() { _ = c.Close() })
+	sc := newStubCluster(t, nodeOne)
+	c := newClient(t, sc.urls())
 
 	id, err := c.Identity(context.Background())
 	if err != nil {
 		t.Fatalf("Identity: %v", err)
 	}
 
-	if id.ID != "test-identity" {
-		t.Errorf("ID: got %q, want test-identity", id.ID)
+	if id.ID != "stub-identity" {
+		t.Errorf("ID: got %q, want stub-identity", id.ID)
 	}
 
 	if !id.HasCapability("cache.read") {
@@ -257,368 +268,34 @@ func TestClient_Identity(t *testing.T) {
 	}
 }
 
-// TestClient_BearerAuth pins that WithBearerAuth wires the
-// Authorization header into every request. The fixture validates
-// the header and 401s anything missing or wrong.
-func TestClient_BearerAuth(t *testing.T) {
+// TestClient_Can pins the three answers of the capability probe: held,
+// not held (a successful probe, not an error), and an unknown
+// capability, which the server rejects as a bad request.
+func TestClient_Can(t *testing.T) {
 	t.Parallel()
 
-	const expected = "Bearer super-secret"
-
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("Authorization") != expected {
-			writeError(w, http.StatusUnauthorized, "UNAUTHORIZED", errMissingBearer.Error())
-
-			return
-		}
-
-		w.Header().Set("Content-Type", "application/json")
-
-		err := json.NewEncoder(w).Encode(map[string]any{
-			"id":           "bearer-id",
-			"scopes":       []string{"read"},
-			"capabilities": []string{"cache.read"},
-		})
-		if err != nil {
-			t.Fatalf("encode bearer auth response: %v", err)
-		}
-	}))
-	t.Cleanup(srv.Close)
-
-	c, _ := client.New(
-		[]string{srv.URL},
-		client.WithBearerAuth("super-secret"),
-	)
-	t.Cleanup(func() { _ = c.Close() })
-
-	id, err := c.Identity(context.Background())
-	if err != nil {
-		t.Fatalf("Identity: %v", err)
-	}
-
-	if id.ID != "bearer-id" {
-		t.Errorf("ID: got %q, want bearer-id", id.ID)
-	}
-}
-
-// TestClient_BasicAuth pins WithBasicAuth: the Authorization header
-// must encode user:pass in base64 with the Basic prefix.
-func TestClient_BasicAuth(t *testing.T) {
-	t.Parallel()
-
-	const (
-		username = "alice"
-		password = "correct-horse"
-	)
-
-	wantHeader := "Basic " + base64.StdEncoding.EncodeToString([]byte(username+":"+password))
-
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("Authorization") != wantHeader {
-			writeError(w, http.StatusUnauthorized, "UNAUTHORIZED", "basic auth required")
-
-			return
-		}
-
-		w.Header().Set("Content-Type", "application/json")
-
-		err := json.NewEncoder(w).Encode(map[string]any{
-			"id":           "alice",
-			"scopes":       []string{"read"},
-			"capabilities": []string{"cache.read"},
-		})
-		if err != nil {
-			t.Fatalf("encode basic auth response: %v", err)
-		}
-	}))
-	t.Cleanup(srv.Close)
-
-	c, _ := client.New(
-		[]string{srv.URL},
-		client.WithBasicAuth(username, password),
-	)
-	t.Cleanup(func() { _ = c.Close() })
-
-	id, err := c.Identity(context.Background())
-	if err != nil {
-		t.Fatalf("Identity: %v", err)
-	}
-
-	if id.ID != "alice" {
-		t.Errorf("ID: got %q, want alice", id.ID)
-	}
-}
-
-// TestClient_FailsOverOn5xx pins the F2 random-failover behavior:
-// when an endpoint returns 500, the client retries on the next
-// endpoint without surfacing the failure to the caller. Success
-// on the second endpoint resolves the call.
-//
-// We use two stubs: one always 500s, the other always succeeds.
-// Failover is random, so over enough calls we exercise both
-// orderings; this test asserts both orderings eventually succeed.
-func TestClient_FailsOverOn5xx(t *testing.T) {
-	t.Parallel()
-
-	bad := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		writeError(w, http.StatusInternalServerError, "INTERNAL", "boom")
-	}))
-	t.Cleanup(bad.Close)
-
-	good := newCacheStub(t)
-
-	c, _ := client.New([]string{bad.URL, good.server.URL})
-	t.Cleanup(func() { _ = c.Close() })
-
-	// Random failover means we can't predict which endpoint we pick
-	// first. Loop a few times — at least one call hits bad first
-	// and falls over to good; at least one hits good directly. Both
-	// succeed regardless. If failover were broken, ~50% of calls
-	// would fail.
-	const iterations = 8
-
+	sc := newStubCluster(t, nodeOne)
+	c := newClient(t, sc.urls())
 	ctx := context.Background()
-	for i := range iterations {
-		err := c.Set(ctx, fmt.Sprintf("k%d", i), []byte("v"), time.Minute)
-		if err != nil {
-			t.Fatalf("Set iteration %d: %v", i, err)
-		}
+
+	allowed, err := c.Can(ctx, "cache.write")
+	if err != nil || !allowed {
+		t.Errorf("Can(cache.write) = %v, %v; want true, nil", allowed, err)
 	}
 
-	if good.hits.Load() < int64(iterations) {
-		t.Errorf("good endpoint hits = %d, want >= %d", good.hits.Load(), iterations)
-	}
-}
-
-// TestClient_NoFailoverOn4xx pins the conservative half of F2: 4xx
-// answers (auth, scope, not-found, bad-request) are deterministic
-// across the cluster; retrying on the next endpoint would only
-// slow the caller down without changing the outcome.
-func TestClient_NoFailoverOn4xx(t *testing.T) {
-	t.Parallel()
-
-	var bad401Hits, good200Hits atomic.Int64
-
-	bad := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		bad401Hits.Add(1)
-		writeError(w, http.StatusUnauthorized, "UNAUTHORIZED", "bad creds")
-	}))
-	t.Cleanup(bad.Close)
-
-	good := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		good200Hits.Add(1)
-		w.WriteHeader(http.StatusOK)
-
-		err := json.NewEncoder(w).Encode(map[string]any{
-			"id":           "noop",
-			"scopes":       []string{"read"},
-			"capabilities": []string{"cache.read"},
-		})
-		if err != nil {
-			t.Fatalf("encode identity response: %v", err)
-		}
-	}))
-	t.Cleanup(good.Close)
-
-	// bad is the only endpoint. We pin behavior by giving the
-	// client only bad; if failover incorrectly retried 401s on
-	// good, we'd see good get hit too.
-	c, _ := client.New([]string{bad.URL})
-	t.Cleanup(func() { _ = c.Close() })
-
-	_, err := c.Identity(context.Background())
-	if !errors.Is(err, client.ErrUnauthorized) {
-		t.Fatalf("Identity: want ErrUnauthorized, got %v", err)
+	allowed, err = c.Can(ctx, "cache.admin")
+	if err != nil || allowed {
+		t.Errorf("Can(cache.admin) = %v, %v; want false, nil", allowed, err)
 	}
 
-	// Bad was hit exactly once; failover did NOT walk to a next.
-	if bad401Hits.Load() != 1 {
-		t.Errorf("bad hits = %d, want 1 (no retry)", bad401Hits.Load())
+	_, err = c.Can(ctx, "cache.reaad")
+	if !errors.Is(err, client.ErrBadRequest) {
+		t.Errorf("Can(unknown): want ErrBadRequest, got %v", err)
 	}
 }
 
-// TestClient_AllEndpointsFailed pins the exhaustive-failure path:
-// every endpoint 500s, and the client returns ErrAllEndpointsFailed
-// wrapping the last cause.
-func TestClient_AllEndpointsFailed(t *testing.T) {
-	t.Parallel()
-
-	bad := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		writeError(w, http.StatusInternalServerError, "INTERNAL", "broken")
-	}))
-	t.Cleanup(bad.Close)
-
-	c, _ := client.New([]string{bad.URL, bad.URL, bad.URL})
-	t.Cleanup(func() { _ = c.Close() })
-
-	_, err := c.Get(context.Background(), "k")
-	if !errors.Is(err, client.ErrAllEndpointsFailed) {
-		t.Fatalf("want ErrAllEndpointsFailed, got %v", err)
-	}
-
-	// The wrapped cause should also be reachable as *StatusError —
-	// callers that want the original Code can errors.As.
-	var se *client.StatusError
-
-	if !errors.As(err, &se) {
-		t.Fatalf("expected wrapped *StatusError; got %v", err)
-	}
-
-	if se.Code != "INTERNAL" {
-		t.Errorf("wrapped Code: got %q, want INTERNAL", se.Code)
-	}
-}
-
-// TestClient_StatusErrorIs pins the errors.Is shortcuts that the
-// sentinel set is supposed to provide.
-func TestClient_StatusErrorIs(t *testing.T) {
-	t.Parallel()
-
-	tests := []struct {
-		name   string
-		err    *client.StatusError
-		target error
-		want   bool
-	}{
-		{"NOT_FOUND code → ErrNotFound", &client.StatusError{HTTPStatus: 404, Code: "NOT_FOUND"}, client.ErrNotFound, true},
-		{"404 without code → ErrNotFound", &client.StatusError{HTTPStatus: 404}, client.ErrNotFound, true},
-		{"UNAUTHORIZED → ErrUnauthorized", &client.StatusError{HTTPStatus: 401, Code: "UNAUTHORIZED"}, client.ErrUnauthorized, true},
-		{"403 → ErrForbidden", &client.StatusError{HTTPStatus: 403}, client.ErrForbidden, true},
-		{"DRAINING → ErrDraining", &client.StatusError{HTTPStatus: 503, Code: "DRAINING"}, client.ErrDraining, true},
-		{"BAD_REQUEST → ErrBadRequest", &client.StatusError{HTTPStatus: 400, Code: "BAD_REQUEST"}, client.ErrBadRequest, true},
-		{"500 → ErrInternal", &client.StatusError{HTTPStatus: 500, Code: "INTERNAL"}, client.ErrInternal, true},
-		{"404 ≠ ErrInternal", &client.StatusError{HTTPStatus: 404}, client.ErrInternal, false},
-		{"401 ≠ ErrNotFound", &client.StatusError{HTTPStatus: 401}, client.ErrNotFound, false},
-	}
-
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-
-			got := errors.Is(tc.err, tc.target)
-			if got != tc.want {
-				t.Errorf("errors.Is(%v, %v) = %v, want %v", tc.err, tc.target, got, tc.want)
-			}
-		})
-	}
-}
-
-// TestClient_TopologyRefresh exercises the M2 path: client picks up
-// new endpoints from /cluster/members on the refresh tick.
-//
-// Setup: cache stub A returns members = [A, B]. The client starts
-// with just [A] as a seed. After manual RefreshTopology, the
-// client's view includes B.
-func TestClient_TopologyRefresh(t *testing.T) {
-	t.Parallel()
-
-	var stubA *httptest.Server
-
-	stubB := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.WriteHeader(http.StatusOK)
-	}))
-	t.Cleanup(stubB.Close)
-
-	stubA = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/cluster/members" {
-			w.WriteHeader(http.StatusOK)
-
-			return
-		}
-
-		// Strip "http://" → bare host:port (matches HYPERCACHE_API_ADDR shape)
-		hostA := strings.TrimPrefix(stubA.URL, "http://")
-		hostB := strings.TrimPrefix(stubB.URL, "http://")
-
-		w.Header().Set("Content-Type", "application/json")
-
-		err := json.NewEncoder(w).Encode(map[string]any{
-			"members": []map[string]any{
-				{"id": "A", "address": hostA, "state": "alive"},
-				{"id": "B", "address": hostB, "state": "alive"},
-			},
-		})
-		if err != nil {
-			t.Fatalf("encode cluster members response: %v", err)
-		}
-	}))
-	t.Cleanup(stubA.Close)
-
-	c, _ := client.New([]string{stubA.URL})
-	t.Cleanup(func() { _ = c.Close() })
-
-	// Before refresh: only the seed.
-	got := c.Endpoints()
-	if len(got) != 1 {
-		t.Fatalf("pre-refresh endpoints: got %d, want 1", len(got))
-	}
-
-	err := c.RefreshTopology(context.Background())
-	if err != nil {
-		t.Fatalf("RefreshTopology: %v", err)
-	}
-
-	// After refresh: both members.
-	got = c.Endpoints()
-	if len(got) != 2 {
-		t.Fatalf("post-refresh endpoints: got %d (%v), want 2", len(got), got)
-	}
-
-	hostA := strings.TrimPrefix(stubA.URL, "http://")
-	hostB := strings.TrimPrefix(stubB.URL, "http://")
-
-	gotHosts := make(map[string]bool, len(got))
-	for _, e := range got {
-		gotHosts[strings.TrimPrefix(e, "http://")] = true
-	}
-
-	if !gotHosts[hostA] || !gotHosts[hostB] {
-		t.Errorf("post-refresh: want both %s and %s, got %v", hostA, hostB, got)
-	}
-}
-
-// TestClient_TopologyRefreshKeepsSeedFallback pins the
-// partition-during-refresh failsafe: if refresh produces an empty
-// member list, the client keeps its previous endpoint view rather
-// than wiping it.
-func TestClient_TopologyRefreshKeepsSeedFallback(t *testing.T) {
-	t.Parallel()
-
-	stub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/cluster/members" {
-			w.Header().Set("Content-Type", "application/json")
-
-			err := json.NewEncoder(w).Encode(map[string]any{"members": []map[string]any{}})
-			if err != nil {
-				t.Fatalf("encode empty members response: %v", err)
-			}
-
-			return
-		}
-
-		w.WriteHeader(http.StatusOK)
-	}))
-	t.Cleanup(stub.Close)
-
-	c, _ := client.New([]string{stub.URL})
-	t.Cleanup(func() { _ = c.Close() })
-
-	before := c.Endpoints()
-
-	err := c.RefreshTopology(context.Background())
-	if err != nil {
-		t.Fatalf("RefreshTopology: %v", err)
-	}
-
-	after := c.Endpoints()
-	if len(after) != len(before) || (len(after) > 0 && after[0] != before[0]) {
-		t.Errorf("empty refresh wiped endpoints: before=%v after=%v", before, after)
-	}
-}
-
-// TestClient_New_EmptySeeds pins the constructor's input-validation
-// posture: an empty seed list fails fast with ErrNoEndpoints rather
-// than returning a Client that 500s on every call.
+// TestClient_New_EmptySeeds pins that a seed list with nothing in it
+// fails at construction.
 func TestClient_New_EmptySeeds(t *testing.T) {
 	t.Parallel()
 
@@ -629,7 +306,7 @@ func TestClient_New_EmptySeeds(t *testing.T) {
 
 	_, err = client.New([]string{"", "  "})
 	if !errors.Is(err, client.ErrNoEndpoints) {
-		t.Errorf("New(whitespace seeds): want ErrNoEndpoints, got %v", err)
+		t.Errorf("New(blank seeds): want ErrNoEndpoints, got %v", err)
 	}
 }
 
@@ -642,6 +319,7 @@ func TestClient_New_OptionErrors(t *testing.T) {
 		opt  client.Option
 	}{
 		{"bearer empty", client.WithBearerAuth("")},
+		{"bearer with a line break", client.WithBearerAuth("tok\r\nX-Injected: 1")},
 		{"basic empty user", client.WithBasicAuth("", "pass")},
 		{"basic empty pass", client.WithBasicAuth("user", "")},
 		{"refresh too fast", client.WithTopologyRefresh(time.Millisecond)},
@@ -652,105 +330,185 @@ func TestClient_New_OptionErrors(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
-			_, err := client.New([]string{"http://x"}, tc.opt)
+			c, err := client.New([]string{"http://cache-0.invalid:8080"}, tc.opt)
 			if err == nil {
+				_ = c.Close()
+
 				t.Errorf("%s: want error, got nil", tc.name)
 			}
 		})
 	}
 }
 
-// TestClient_Can_Allowed pins the happy path: the server says
-// allowed=true and the SDK surfaces it as `true, nil`.
-func TestClient_Can_Allowed(t *testing.T) {
+// TestClient_New_RejectsMalformedSeeds pins that a seed the client
+// could never dial is refused at construction instead of failing every
+// later call as "all endpoints failed".
+func TestClient_New_RejectsMalformedSeeds(t *testing.T) {
 	t.Parallel()
 
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/v1/me/can" {
-			http.Error(w, "wrong route", http.StatusNotFound)
-
-			return
-		}
-
-		w.Header().Set("Content-Type", "application/json")
-
-		err := json.NewEncoder(w).Encode(map[string]any{
-			"capability": r.URL.Query().Get("capability"),
-			"allowed":    true,
-		})
-		if err != nil {
-			t.Fatalf("encode can response: %v", err)
-		}
-	}))
-
-	t.Cleanup(srv.Close)
-
-	c, _ := client.New([]string{srv.URL})
-	t.Cleanup(func() { _ = c.Close() })
-
-	allowed, err := c.Can(context.Background(), "cache.write")
-	if err != nil {
-		t.Fatalf("Can: %v", err)
+	tests := []struct {
+		name string
+		seed string
+	}{
+		{"host and port without a scheme", "cache-0:8080"},
+		{"localhost without a scheme", "localhost:8080"},
+		{"bare host", "cache-0"},
+		{"unsupported scheme", "ftp://cache-0:8080"},
+		{"scheme without a host", "https://"},
+		{"port without a host", "http://:8080"},
+		{"query string", "http://cache-0:8080/?x=1"},
+		{"fragment", "http://cache-0:8080/#frag"},
+		{"invalid port", "http://cache-0:80:80"},
 	}
 
-	if !allowed {
-		t.Errorf("Can(cache.write): got allowed=false, want true")
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			c, err := client.New([]string{"http://cache-ok.invalid:8080", tc.seed})
+			if err == nil {
+				_ = c.Close()
+
+				t.Fatalf("New accepted the seed %q", tc.seed)
+			}
+
+			if errors.Is(err, client.ErrNoEndpoints) {
+				t.Errorf("a malformed seed must be reported as such, got %v", err)
+			}
+		})
 	}
 }
 
-// TestClient_Can_Denied pins the inverse: when the server says
-// allowed=false, the SDK surfaces `false, nil` — denial is not
-// an error. The caller decides whether the missing capability is
-// fatal at the application layer.
-func TestClient_Can_Denied(t *testing.T) {
+// TestClient_New_NormalizesSeeds pins what a well-formed seed becomes:
+// surrounding space and trailing slashes go, a path prefix stays, and
+// a repeated seed is kept once.
+func TestClient_New_NormalizesSeeds(t *testing.T) {
 	t.Parallel()
 
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
+	c := newClient(t, []string{
+		"  http://cache-0.invalid:8080/  ",
+		"HTTPS://cache-1.invalid",
+		"http://[::1]:8080",
+		"https://gw.invalid/hypercache/",
+		"http://cache-0.invalid:8080",
+		"",
+	})
 
-		err := json.NewEncoder(w).Encode(map[string]any{
-			"capability": r.URL.Query().Get("capability"),
-			"allowed":    false,
-		})
-		if err != nil {
-			t.Fatalf("encode can response: %v", err)
-		}
-	}))
-
-	t.Cleanup(srv.Close)
-
-	c, _ := client.New([]string{srv.URL})
-	t.Cleanup(func() { _ = c.Close() })
-
-	allowed, err := c.Can(context.Background(), "cache.admin")
-	if err != nil {
-		t.Fatalf("Can: %v", err)
+	want := []string{
+		"http://cache-0.invalid:8080",
+		"https://cache-1.invalid",
+		"http://[::1]:8080",
+		"https://gw.invalid/hypercache",
 	}
 
-	if allowed {
-		t.Errorf("Can(cache.admin): got allowed=true, want false (denial path)")
+	if got := c.Endpoints(); !slices.Equal(got, want) {
+		t.Errorf("Endpoints() = %v, want %v", got, want)
 	}
 }
 
-// TestClient_Can_UnknownCapability pins the spelling-mistake
-// discrimination: an unknown capability comes back as
-// ErrBadRequest, not (false, nil). Callers writing
-// `if allowed, _ := c.Can(ctx, "cache.reaad")` should see the
-// typo surface rather than silently degrade to "I guess I can't".
-func TestClient_Can_UnknownCapability(t *testing.T) {
+// TestClient_SeedPathPrefix pins that a seed may carry a path prefix,
+// as it does behind a path-routing gateway.
+func TestClient_SeedPathPrefix(t *testing.T) {
 	t.Parallel()
 
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		writeError(w, http.StatusBadRequest, "BAD_REQUEST", "unknown capability 'cache.reaad'")
-	}))
+	var paths []string
 
-	t.Cleanup(srv.Close)
+	var mu sync.Mutex
 
-	c, _ := client.New([]string{srv.URL})
-	t.Cleanup(func() { _ = c.Close() })
+	srv := handlerServer(t, func(w http.ResponseWriter, r *http.Request) {
+		path := r.Method + " " + r.URL.Path
 
-	_, err := c.Can(context.Background(), "cache.reaad")
-	if !errors.Is(err, client.ErrBadRequest) {
-		t.Errorf("Can(unknown): want errors.Is(_, ErrBadRequest), got %v", err)
+		mu.Lock()
+
+		paths = append(paths, path)
+
+		mu.Unlock()
+
+		writeJSON(w, http.StatusOK, map[string]any{jsonKey: "k", jsonStored: true})
+	})
+
+	c := newClient(t, []string{srv.URL + "/gateway/cache/"})
+
+	err := c.Set(context.Background(), "k", []byte("v"), 0)
+	if err != nil {
+		t.Fatalf("Set: %v", err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+
+	if !slices.Equal(paths, []string{"PUT /gateway/cache/v1/cache/k"}) {
+		t.Errorf("request paths = %v, want the prefix kept in front of the route", paths)
+	}
+}
+
+// TestClient_SeedCredentialsAuthenticateThatSeed pins that userinfo in
+// a seed URL still authenticates requests to that seed.
+func TestClient_SeedCredentialsAuthenticateThatSeed(t *testing.T) {
+	t.Parallel()
+
+	want := "Basic " + base64.StdEncoding.EncodeToString([]byte("svc-user:seed-pass"))
+
+	var seen atomic.Pointer[string]
+
+	srv := handlerServer(t, func(w http.ResponseWriter, r *http.Request) {
+		header := r.Header.Get("Authorization")
+		seen.Store(&header)
+
+		writeJSON(w, http.StatusOK, map[string]any{"id": "svc-user"})
+	})
+
+	seed := strings.Replace(srv.URL, "http://", "http://svc-user:seed-pass@", 1)
+	c := newClient(t, []string{seed})
+
+	_, err := c.Identity(context.Background())
+	if err != nil {
+		t.Fatalf("Identity: %v", err)
+	}
+
+	if got := seen.Load(); got == nil || *got != want {
+		t.Errorf("Authorization = %v, want the seed's credentials as Basic auth", got)
+	}
+}
+
+// TestClient_SeedCredentialsStayOutOfErrorsAndLogs pins that
+// credentials embedded in a seed URL never appear in anything the
+// client formats: errors, log lines, or the endpoint list.
+func TestClient_SeedCredentialsStayOutOfErrorsAndLogs(t *testing.T) {
+	t.Parallel()
+
+	const (
+		seedUser   = "svc-user"
+		seedSecret = "seed-pass-do-not-print"
+	)
+
+	logs := &lockedBuffer{}
+	seed := strings.Replace(refusedURL(), "http://", "http://"+seedUser+":"+seedSecret+"@", 1)
+	c := newClient(t, []string{seed}, client.WithLogger(debugLogger(logs)))
+
+	_, err := c.Get(context.Background(), "k")
+	if err == nil {
+		t.Fatal("Get against a closed port succeeded")
+	}
+
+	outputs := map[string]string{
+		"error":     err.Error(),
+		"log":       logs.String(),
+		"Endpoints": strings.Join(c.Endpoints(), " "),
+	}
+
+	for where, text := range outputs {
+		if strings.Contains(text, seedSecret) {
+			t.Errorf("the seed's password appears in the %s: %s", where, text)
+		}
+
+		if strings.Contains(text, seedUser) {
+			t.Errorf("the seed's username appears in the %s: %s", where, text)
+		}
+	}
+
+	_, err = client.New([]string{"http://" + seedUser + ":" + seedSecret + "@cache-0.invalid:80:80"})
+	if err == nil || strings.Contains(err.Error(), seedSecret) || strings.Contains(err.Error(), seedUser) {
+		t.Errorf("New on a malformed seed with credentials: got %v, want an error without them", err)
 	}
 }

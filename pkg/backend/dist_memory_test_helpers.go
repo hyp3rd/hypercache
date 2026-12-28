@@ -61,18 +61,7 @@ func (dm *DistMemory) HintedQueueSize(nodeID string) int {
 
 // StartHintReplayForTest forces starting hint replay loop (testing helper).
 func (dm *DistMemory) StartHintReplayForTest(ctx context.Context) {
-	if dm.hintReplayInt <= 0 || dm.hintTTL <= 0 {
-		return
-	}
-
-	if dm.hintStopCh != nil { // already running
-		return
-	}
-
-	stopCh := make(chan struct{})
-
-	dm.hintStopCh = stopCh
-	go dm.hintReplayLoop(ctx, stopCh)
+	dm.startHintReplayIfEnabled(ctx)
 }
 
 // ReplayHintsForTest triggers a single synchronous replay cycle (testing helper).

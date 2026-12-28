@@ -6,6 +6,14 @@ import (
 	"github.com/hyp3rd/hypercache/internal/sentinel"
 )
 
+const (
+	// JSONName selects the JSON serializer in a registry.
+	JSONName = "json"
+	// DefaultName selects the serializer a backend uses when none is
+	// configured. It is the JSON serializer.
+	DefaultName = "default"
+)
+
 // ISerializer is the interface that wraps the basic serializer methods.
 type ISerializer interface {
 	// Marshal serializes the given value into a byte slice.
@@ -19,15 +27,13 @@ type Registry struct {
 	serializers map[string]func() ISerializer
 }
 
-// getDefaultSerializers returns the default set of serializers.
+// getDefaultSerializers returns the default set of serializers. Every name
+// in it yields a serializer that works: a name is only worth registering if
+// selecting it cannot fail later, on the first value.
 func getDefaultSerializers() map[string]func() ISerializer {
 	return map[string]func() ISerializer{
-		"default": func() ISerializer {
-			return &DefaultJSONSerializer{}
-		},
-		"msgpack": func() ISerializer {
-			return &MsgpackSerializer{}
-		},
+		DefaultName: NewJSON,
+		JSONName:    NewJSON,
 	}
 }
 

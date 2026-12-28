@@ -30,7 +30,7 @@ type writeValueResult struct {
 func runWriteValue(t *testing.T, value any) writeValueResult {
 	t.Helper()
 
-	app := fiber.New()
+	app := newTestApp()
 	app.Get("/probe", func(c fiber.Ctx) error { return writeValue(c, value) })
 
 	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/probe", nil)

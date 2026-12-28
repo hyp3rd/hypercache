@@ -79,7 +79,7 @@ func (dm *DistMemory) startHeartbeatEventPublisher() {
 		return
 	}
 
-	go func() {
+	dm.loops.Go(func() {
 		ticker := time.NewTicker(heartbeatPublishInterval)
 		defer ticker.Stop()
 
@@ -94,7 +94,7 @@ func (dm *DistMemory) startHeartbeatEventPublisher() {
 				})
 			}
 		}
-	}()
+	})
 }
 
 // membersSnapshot builds the wire payload for a `members` event,

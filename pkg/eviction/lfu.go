@@ -81,7 +81,7 @@ func NewLFUAlgorithm(capacity int) (*LFUAlgorithm, error) {
 	}
 
 	return &LFUAlgorithm{
-		items:  make(map[string]*Node, capacity),
+		items:  make(map[string]*Node),
 		freqs:  &FrequencyHeap{},
 		length: 0,
 		cap:    capacity,

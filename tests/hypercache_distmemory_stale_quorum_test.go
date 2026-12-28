@@ -9,19 +9,6 @@ import (
 	cache "github.com/hyp3rd/hypercache/pkg/cache/v2"
 )
 
-// pickNonAheadRequester returns the first cluster node that is not the
-// `ahead` replica — quorum-read tests need the read to come from a lagging
-// or correct node so the quorum fan-out forces reconciliation.
-func pickNonAheadRequester(dc *DistCluster, ahead *backend.DistMemory) *backend.DistMemory {
-	for _, n := range dc.Nodes {
-		if n.LocalNodeID() != ahead.LocalNodeID() {
-			return n
-		}
-	}
-
-	return dc.Nodes[0]
-}
-
 // TestDistMemoryStaleQuorum ensures quorum read returns newest version and repairs stale replicas.
 func TestDistMemoryStaleQuorum(t *testing.T) {
 	t.Parallel()
@@ -62,7 +49,12 @@ func TestDistMemoryStaleQuorum(t *testing.T) {
 	})
 	dc.ByID(owners[2]).DebugDropLocal(key)
 
-	got, ok := pickNonAheadRequester(dc, ahead).Get(context.Background(), key)
+	// Read through owners[0]: a quorum of three owners is the reader's
+	// own answer and that of the next owner in ring order, the one that
+	// is ahead. A write held by one replica was never acknowledged by a
+	// quorum, and a read that did not include that replica would rightly
+	// not see it.
+	got, ok := dc.ByID(owners[0]).Get(context.Background(), key)
 	if !ok {
 		t.Fatalf("quorum get failed")
 	}
@@ -72,8 +64,8 @@ func TestDistMemoryStaleQuorum(t *testing.T) {
 		t.Fatalf("expected quorum to return newer version v2, got=%v (type %T)", got.Value, got.Value)
 	}
 
-	// A sequential quorum read consults owners[0] and owners[1]: the
-	// stale primary must have been repaired to the newer write. Assert
+	// The read consulted owners[0] and owners[1]: the stale primary
+	// must have been repaired to the newer write. Assert
 	// on each node's own store — a Get would be answered by a peer and
 	// prove nothing about this replica. owners[2] was not consulted, so
 	// the read must not have written to it.

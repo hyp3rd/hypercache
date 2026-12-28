@@ -3,6 +3,7 @@ package tests
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strconv"
 	"sync"
 	"testing"
@@ -531,6 +532,58 @@ func TestDistExpiryIsAbsoluteAndLocal(t *testing.T) {
 
 		if tombs := node.Metrics().TombstonesActive; tombs != 0 {
 			t.Fatalf("node %s holds %d tombstones after expiry, want 0", node.LocalNodeID(), tombs)
+		}
+	}
+}
+
+// TestDistConcurrentWritesToOneKeyConverge hammers a single key from
+// many goroutines through every node at once. Whatever the interleaving,
+// every owner must end up holding the same write: the one with the
+// highest stamp.
+func TestDistConcurrentWritesToOneKeyConverge(t *testing.T) {
+	t.Parallel()
+
+	const (
+		writers        = 12
+		writesEach     = 150
+		contendedKey   = "contended"
+		settleInterval = 5 * time.Millisecond
+	)
+
+	ctx := context.Background()
+	dc := SetupInProcessCluster(t, 3)
+
+	var wg sync.WaitGroup
+
+	for w := range writers {
+		wg.Go(func() {
+			for i := range writesEach {
+				node := dc.Nodes[(w+i)%len(dc.Nodes)]
+
+				_ = node.Set(ctx, &cache.Item{Key: contendedKey, Value: fmt.Sprintf("writer-%d-write-%d", w, i)})
+			}
+		})
+	}
+
+	wg.Wait()
+
+	time.Sleep(settleInterval)
+
+	reference, held := dc.Nodes[0].LocalItem(contendedKey)
+	if !held {
+		t.Fatalf("the key is missing on %s after %d writes", dc.Nodes[0].LocalNodeID(), writers*writesEach)
+	}
+
+	for _, node := range dc.Nodes[1:] {
+		got, ok := node.LocalItem(contendedKey)
+		if !ok {
+			t.Fatalf("the key is missing on %s", node.LocalNodeID())
+		}
+
+		if got.Version != reference.Version || got.Origin != reference.Origin || got.Value != reference.Value {
+			t.Fatalf("owners diverged: %s holds %v@%d/%s, %s holds %v@%d/%s",
+				dc.Nodes[0].LocalNodeID(), reference.Value, reference.Version, reference.Origin,
+				node.LocalNodeID(), got.Value, got.Version, got.Origin)
 		}
 	}
 }

@@ -6,10 +6,12 @@ GO_VERSION ?= 1.27.5
 GCI_PREFIX ?= github.com/hyp3rd/hypercache
 PROTO_ENABLED ?= true
 
-GOFILES = $(shell find . -type f -name '*.go' -not -path "./pkg/api/*" -not -path "./vendor/*" -not -path "./.gocache/*" -not -path "./.git/*")
+GOFILES = $(shell find . -type f -name '*.go' -not -path "./pkg/api/*" -not -path "./vendor/*" -not -path "./.gocache/*" -not -path "./.git/*" -not -path "./.claude/*")
 
 init:
-	./setup-project.sh --module $(shell grep "^module " go.mod | awk '{print $$2}')
+	@if [ -x ./setup-project.sh ]; then \
+		./setup-project.sh --module $(shell grep "^module " go.mod | awk '{print $$2}'); \
+	fi
 	$(MAKE) prepare-toolchain
 	@if [ "$(PROTO_ENABLED)" = "true" ]; then $(MAKE) prepare-proto-tools; fi
 
@@ -21,11 +23,29 @@ test-race:
 
 typecheck:
 	@echo "Running go vet..."
-	go vet ./...
+	go vet -tags test ./...
 
 build:
 	@echo "Building..."
 	go build -v ./...
+
+# examples checks the programs under __examples. The ./... patterns of the
+# other targets skip that directory, because its name starts with an
+# underscore, so nothing else notices when a change to the API breaks one.
+# An example is what a user copies: it may use the module's public API
+# only, and it builds, vets and lints like the rest of the code.
+EXAMPLES = $(patsubst %/,./%,$(sort $(dir $(wildcard __examples/*/*.go))))
+
+examples:
+	@echo "Checking the examples ($(words $(EXAMPLES)) programs)..."
+	@if grep -rn '"$(GCI_PREFIX)/internal/' __examples/; then \
+		echo "an example imports an internal package: code outside the module cannot do that"; \
+		exit 1; \
+	fi
+	go build $(EXAMPLES)
+	go vet $(EXAMPLES)
+	staticcheck $(EXAMPLES)
+	golangci-lint run $(EXAMPLES)
 
 start-dev-cluster: stop-dev-cluster
 	@echo "building and lifting a new hypercache stack"
@@ -65,9 +85,10 @@ clean-oidc:
 # stragglers. The shell-script's exit code is propagated so CI can
 # fail the build on any regression of the bugs that escaped Phase D
 # initial review (factory dropped options, seeds without IDs,
-# json.RawMessage on non-owner GET).
+# json.RawMessage on non-owner GET). The resilience phase stops and
+# restarts one node; the last phase decommissions one for good.
 test-cluster: stop-dev-cluster
-	@echo "spinning up cluster + running cross-node smoke + resilience"
+	@echo "spinning up cluster + running cross-node smoke + resilience + decommission"
 	@echo
 	docker compose -f docker-compose.cluster.yml up --build -d
 	@bash scripts/tests/wait-for-cluster.sh
@@ -76,21 +97,31 @@ test-cluster: stop-dev-cluster
 			echo ""; echo "smoke ok — running resilience phase"; echo ""; \
 			bash scripts/tests/20-test-cluster-resilience.sh || rc=$$?; \
 		fi; \
+		if [ $$rc -eq 0 ]; then \
+			echo ""; echo "resilience ok — running decommission phase"; echo ""; \
+			bash scripts/tests/40-test-cluster-decommission.sh || rc=$$?; \
+		fi; \
 		echo ""; echo "tearing down cluster (rc=$$rc)"; \
 		docker compose -f docker-compose.cluster.yml down -v --rmi local --remove-orphans >/dev/null 2>&1 || true; \
 		exit $$rc
 
 # ci aggregates the gates required before declaring a task done (see AGENTS.md).
-ci: lint typecheck test-race pre-commit sec build
+ci: lint typecheck test-race pre-commit sec build examples
 	@echo "All CI gates passed."
 
-# bench runs the benchmark tests in the benchmark subpackage of the tests package.
-bench:
-	cd tests/benchmark && go test -bench=. -benchmem -benchtime=4s ./... -timeout 30m
+# bench runs every benchmark in the module and no tests. BENCH narrows the
+# selection (a -bench regexp), BENCHTIME changes how long each one runs:
+#   make bench BENCH='DistGet' BENCHTIME=3s
+BENCH ?= .
+BENCHTIME ?= 1s
 
-# bench-baseline captures the current benchmark output to bench-baseline.txt for benchstat comparison.
+bench:
+	go test -tags test -run '^$$' -bench='$(BENCH)' -benchmem -benchtime=$(BENCHTIME) -timeout 30m ./...
+
+# bench-baseline records five runs of every benchmark in bench-baseline.txt,
+# the input benchstat compares a later run against.
 bench-baseline:
-	cd tests/benchmark && go test -bench=. -benchmem -benchtime=4s -count=5 . -timeout 30m | tee ../../bench-baseline.txt
+	go test -tags test -run '^$$' -bench='$(BENCH)' -benchmem -benchtime=$(BENCHTIME) -count=5 -timeout 60m ./... | tee bench-baseline.txt
 
 # run-example runs the example specified in the example variable with the optional arguments specified in the ARGS variable.
 run-example:
@@ -125,7 +156,7 @@ prepare-base-tools:
 	$(call check_command_exists,gofumpt) || go install mvdan.cc/gofumpt@latest
 
 	@echo "Installing golangci-lint $(GOLANGCI_LINT_VERSION)...\n"
-	$(call check_command_exists,golangci-lint) || curl -sSfL https://raw.githubusercontent.com/golangci/golangci-lint/HEAD/install.sh | sh -s -- -b "$(go env GOPATH)/bin" $(GOLANGCI_LINT_VERSION)
+	$(call check_command_exists,golangci-lint) || curl -sSfL https://raw.githubusercontent.com/golangci/golangci-lint/HEAD/install.sh | sh -s -- -b "$$(go env GOPATH)/bin" $(GOLANGCI_LINT_VERSION)
 
 	@echo "Installing staticcheck...\n"
 	$(call check_command_exists,staticcheck) || go install honnef.co/go/tools/cmd/staticcheck@latest
@@ -195,7 +226,7 @@ lint: prepare-toolchain
 	gofumpt -l -w ${GOFILES}
 
 	@echo "\nRunning staticcheck..."
-	staticcheck ./...
+	staticcheck -tags test ./...
 
 	@echo "\nRunning golangci-lint $(GOLANGCI_LINT_VERSION)..."
 	golangci-lint run -v --fix ./...
@@ -205,9 +236,7 @@ vet:
 
 	$(call check_command_exists,shadow) || go install golang.org/x/tools/go/analysis/passes/shadow/cmd/shadow@latest
 
-	@for file in ${GOFILES}; do \
-		go vet -vettool=$(shell which shadow) $$file; \
-	done
+	go vet -tags test -vettool=$$(which shadow) ./...
 
 sec:
 	@echo "Running govulncheck..."
@@ -225,19 +254,22 @@ docs-publish: docs-build
 docs-serve: docs-build
 	PYENV_VERSION=mkdocs mkdocs serve
 
+# pre-commit runs the repository hooks over every tracked file. It uses the
+# pyenv environment named "pre-commit" when there is one, and fails when
+# pre-commit cannot be found: a gate that cannot run has not passed.
 pre-commit:
 	@if command -v pyenv >/dev/null 2>&1; then \
-		eval "$$(pyenv init -)" && \
-		pyenv activate pre-commit && \
-		pre-commit run -a trailing-whitespace && \
-		pre-commit run -a end-of-file-fixer && \
-		pre-commit run -a markdownlint && \
-		pre-commit run -a yamllint && \
-		pre-commit run -a cspell && \
-		pre-commit run -a cspell; \
-	else \
-		echo "pyenv command not found"; \
-	fi
+		eval "$$(pyenv init -)" && pyenv activate pre-commit 2>/dev/null || true; \
+	fi; \
+	if ! command -v pre-commit >/dev/null 2>&1; then \
+		echo "pre-commit command not found"; \
+		exit 1; \
+	fi; \
+	pre-commit run -a trailing-whitespace && \
+	pre-commit run -a end-of-file-fixer && \
+	pre-commit run -a markdownlint && \
+	pre-commit run -a yamllint && \
+	pre-commit run -a cspell
 
 # help prints a list of available targets and their descriptions.
 help:
@@ -250,8 +282,8 @@ help:
 	@echo "Testing commands:"
 	@echo "  test\t\t\t\tRun all tests in the project"
 	@echo "  test-race\t\t\tRun tests with -race -count=10 -shuffle=on"
-	@echo "  bench\t\t\t\tRun benchmarks in tests/benchmark"
-	@echo "  bench-baseline\t\tCapture benchmark baseline to bench-baseline.txt"
+	@echo "  bench\t\t\t\tRun every benchmark (BENCH=<regexp> BENCHTIME=<duration> to narrow)"
+	@echo "  bench-baseline\t\tRecord five runs of every benchmark in bench-baseline.txt"
 	@echo
 	@echo "Code quality commands:"
 	@echo "  ci\t\t\t\tRun the full quality gate (lint typecheck test-race sec build)"
@@ -271,5 +303,5 @@ help:
 	@echo
 	@echo "For more information, see the project README."
 
-.PHONY: init prepare-toolchain prepare-base-tools update-toolchain test test-race typecheck build ci bench bench-baseline vet update-deps lint sec help \
+.PHONY: init prepare-toolchain prepare-base-tools update-toolchain test test-race typecheck build examples ci bench bench-baseline vet update-deps lint sec help \
 	start-dev-cluster stop-dev-cluster start-oidc stop-oidc clean-oidc

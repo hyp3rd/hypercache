@@ -46,6 +46,14 @@ func WithMaxRetries(maxRetries int) Option {
 	}
 }
 
+// WithDialTimeout sets DialTimeout, the limit for establishing a connection
+// to a node. With a TLS configuration it covers the handshake as well.
+func WithDialTimeout(dialTimeout time.Duration) Option {
+	return func(opt *redis.ClusterOptions) {
+		opt.DialTimeout = dialTimeout
+	}
+}
+
 // WithReadTimeout sets ReadTimeout.
 func WithReadTimeout(readTimeout time.Duration) Option {
 	return func(opt *redis.ClusterOptions) {

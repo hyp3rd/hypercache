@@ -35,6 +35,20 @@ const (
 	ShardCount32 uint32 = uint32(ShardCount)
 )
 
+// ReadStatus says what a read of a key found.
+type ReadStatus uint8
+
+const (
+	// ReadMiss means no item is stored under the key.
+	ReadMiss ReadStatus = iota
+	// ReadHit means an item is stored under the key and is still valid.
+	ReadHit
+	// ReadExpired means an item is stored under the key, but its time to
+	// live has run out. The item is left in place for the owner of the
+	// map to remove.
+	ReadExpired
+)
+
 // ConcurrentMap is a "thread" safe map of type string:*cache.Item.
 // To avoid lock bottlenecks this map is divided into several (ShardCount) map shards.
 type ConcurrentMap struct {
@@ -100,6 +114,28 @@ func (cm *ConcurrentMap) Set(key string, value *Item) {
 	shard.Unlock()
 }
 
+// Swap sets the given value under the specified key and returns the item
+// it replaced, if there was one.
+//
+// The returned item is no longer reachable through the map. Readers copy
+// what they need while they hold the shard, so once Swap returns nobody
+// else holds the replaced item unless the caller handed out the pointer
+// itself.
+func (cm *ConcurrentMap) Swap(key string, value *Item) (*Item, bool) {
+	shard := cm.GetShard(key)
+	shard.Lock()
+
+	previous, existed := shard.items[key]
+	if !existed {
+		shard.count.Add(1)
+	}
+
+	shard.items[key] = value
+	shard.Unlock()
+
+	return previous, existed
+}
+
 // Get retrieves an element from map under given key.
 func (cm *ConcurrentMap) Get(key string) (*Item, bool) {
 	// Get shard
@@ -148,6 +184,121 @@ func (cm *ConcurrentMap) Touch(key string) bool {
 	item.AccessCount++
 
 	return true
+}
+
+// Read returns the value stored under key and records the access: the
+// item's last access time becomes the current time and its access count
+// goes up by one. Nothing is copied and nothing is allocated.
+//
+// The clock is read only when an item is stored under key, so a miss
+// costs a lookup under the read lock and nothing else. An item whose
+// time to live has run out is not touched and is reported as
+// ReadExpired.
+func (cm *ConcurrentMap) Read(key string) (any, ReadStatus) {
+	shard := cm.GetShard(key)
+	if !shard.holds(key) {
+		return nil, ReadMiss
+	}
+
+	return shard.read(key, time.Now())
+}
+
+// ReadAt is Read for a caller that has read the clock already. The
+// lookup, the expiry check and the update happen under one lock.
+func (cm *ConcurrentMap) ReadAt(key string, now time.Time) (any, ReadStatus) {
+	return cm.GetShard(key).read(key, now)
+}
+
+// ReadItem is Read for callers that need more than the value. It returns
+// a copy of the item taken after the access was recorded.
+func (cm *ConcurrentMap) ReadItem(key string) (Item, ReadStatus) {
+	shard := cm.GetShard(key)
+	if !shard.holds(key) {
+		return Item{}, ReadMiss
+	}
+
+	now := time.Now()
+
+	shard.Lock()
+
+	item, status := shard.access(key, now)
+	if status != ReadHit {
+		shard.Unlock()
+
+		return Item{}, status
+	}
+
+	cloned := *item
+
+	shard.Unlock()
+
+	return cloned, ReadHit
+}
+
+// SizeOf returns the size recorded for the item stored under key.
+func (cm *ConcurrentMap) SizeOf(key string) (int64, bool) {
+	shard := cm.GetShard(key)
+	shard.RLock()
+
+	item, ok := shard.items[key]
+	if !ok {
+		shard.RUnlock()
+
+		return 0, false
+	}
+
+	size := item.Size
+
+	shard.RUnlock()
+
+	return size, true
+}
+
+// holds reports whether an item is stored under key.
+func (s *ConcurrentMapShard) holds(key string) bool {
+	s.RLock()
+
+	_, ok := s.items[key]
+
+	s.RUnlock()
+
+	return ok
+}
+
+// read returns the value stored under key after recording the access.
+func (s *ConcurrentMapShard) read(key string, now time.Time) (any, ReadStatus) {
+	s.Lock()
+
+	item, status := s.access(key, now)
+	if status != ReadHit {
+		s.Unlock()
+
+		return nil, status
+	}
+
+	value := item.Value
+
+	s.Unlock()
+
+	return value, ReadHit
+}
+
+// access looks key up and, when its item is still valid at now, records
+// the access on it. The caller holds the shard's write lock.
+func (s *ConcurrentMapShard) access(key string, now time.Time) (*Item, ReadStatus) {
+	item, ok := s.items[key]
+	if !ok {
+		return nil, ReadMiss
+	}
+
+	if item.ExpiredAt(now) {
+		return nil, ReadExpired
+	}
+
+	item.LastAccess = now
+	item.AccessCount++
+
+	return item, ReadHit
 }
 
 // Has checks if key is present in the map.
@@ -237,6 +388,66 @@ func (cm *ConcurrentMap) Remove(key string) {
 	}
 
 	shard.Unlock()
+}
+
+// RemoveExpired removes the item stored under key if its time to live
+// has run out at now, and returns the removed item. The check and the
+// removal happen under one lock, so an item that was replaced or read
+// after the caller saw it expired is judged again and left alone.
+func (cm *ConcurrentMap) RemoveExpired(key string, now time.Time) (*Item, bool) {
+	shard := cm.GetShard(key)
+	shard.Lock()
+
+	item, ok := shard.items[key]
+	if !ok || !item.ExpiredAt(now) {
+		shard.Unlock()
+
+		return nil, false
+	}
+
+	delete(shard.items, key)
+	shard.count.Add(-1)
+	shard.Unlock()
+
+	return item, true
+}
+
+// Expired finds the items whose time to live has run out at now and
+// passes their keys to visit, one batch per shard that has any.
+//
+// Nothing is copied: a shard is scanned under its read lock and only the
+// expired keys are collected. visit runs after the lock is released, so
+// it may modify the map; an item it finds changed in the meantime is not
+// necessarily expired any more, which is what RemoveExpired checks. The
+// slice passed to visit is reused for the next batch and must not be
+// kept. Iteration stops when visit returns false.
+func (cm *ConcurrentMap) Expired(now time.Time, visit func(keys []string) bool) {
+	var keys []string
+
+	for _, shard := range cm.shards {
+		keys = shard.expiredKeys(now, keys[:0])
+		if len(keys) == 0 {
+			continue
+		}
+
+		if !visit(keys) {
+			return
+		}
+	}
+}
+
+// expiredKeys appends the keys of the shard's expired items to keys.
+func (s *ConcurrentMapShard) expiredKeys(now time.Time, keys []string) []string {
+	s.RLock()
+	defer s.RUnlock()
+
+	for key, item := range s.items {
+		if item.ExpiredAt(now) {
+			keys = append(keys, key)
+		}
+	}
+
+	return keys
 }
 
 // Clear removes all items from map.

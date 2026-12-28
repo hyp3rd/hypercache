@@ -8,6 +8,98 @@ All notable changes to HyperCache are recorded here. The format follows
 
 ### Added
 
+- **Decommissioning: a node can leave the cluster for good without losing what it holds.**
+  [`DistMemory.Decommission`](pkg/backend/dist_decommission.go), `HyperCache.DistDecommission`, and
+  `POST /cluster/decommission` on the server's management port. Until now a node removed from a cluster was
+  noticed like one that crashed: its peers waited out the failure detector and rebuilt its copies from the
+  replicas that remained, and with a replication factor of 1 its keys were gone. A decommissioned node
+  drains, announces its own departure, and hands every key it holds to the key's new owners before the call
+  returns. Its peers take it off their rings at once, without counting a death. Writes made during the
+  hand-over are kept: the node stops taking new items under the same lock a store takes, so nothing can land
+  behind the hand-over, and the receivers keep the newer of what they hold and what they are handed.
+   - Membership has a fourth state, `left`, ordered above `dead`. Only the member itself declares it, under a
+     raised incarnation, so peers take it as said where a death notice from a third party is first checked as
+     a suspicion. The record is kept and forgotten like a dead member's; a node started again under the same
+     ID rejoins.
+   - A call that cannot deliver every key in time returns an error and keeps those keys; calling again
+     resumes. The only node of a cluster refuses with the new `ErrNoOtherMember`.
+   - A decommissioned member is not listed by `GET /v1/cluster/topology`, and the Go client now uses only
+     members reported `alive` or `suspect`. New metric `MembersLeft` (`dist.members.left`).
+   - A node of an earlier version ignores the announcement and notices the departure through its failure
+     detector, as before.
+- **A minimum cluster size, for a cluster that must not serve from the small side of a partition.**
+  [`WithDistMinClusterSize`](pkg/backend/dist_memory.go) (`HYPERCACHE_MIN_CLUSTER_SIZE`,
+  `cluster.minClusterSize` in the chart; off by default). A node cut off from its peers declares them dead
+  and carries on with the members it still sees, so without this both sides of a partition accept writes and
+  a side that missed a delete keeps serving the deleted value. With a minimum, a node that sees fewer members
+  stops coordinating: writes and deletes return the new `ErrClusterTooSmall` and apply nothing, and reads
+  miss. The server answers its data routes with 503 and the new code `CLUSTER_TOO_SMALL`, reads included,
+  and fails `/readyz`; the Go client rests such an endpoint, asks the others, and reports
+  `client.ErrClusterTooSmall` when none serves. Set it to a majority of the intended cluster size. New metric
+  `RefusedClusterTooSmall` (`dist.refused.cluster_too_small`). The docs claimed that `QUORUM` or `ALL` kept a
+  minority from accepting writes; that holds only until the failure detector takes the other side off the
+  ring, and the docs now say so.
+- **The Go client replaces an OIDC token the cache refuses.** A cache stops accepting a token before its
+  expiry when its signing keys rotate or the token is revoked; the client used to return `ErrUnauthorized`
+  until the token expired by itself. It now drops the token, fetches another and repeats the request once.
+  Requests refused together share one exchange, and a token refused within 30 seconds of its issue is not
+  replaced, so a cache that refuses every token costs the identity provider one exchange per 30 seconds.
+- **`hypercache.ErrKeyTooLong` and `hypercache.ErrClusterTooSmall`.** The distributed backend returned the
+  first since keys were limited, but an application could not match it: the error lived in an internal
+  package only.
+- **A restarted node recovers its data before it reports ready.** A node that starts with peers pulls the
+  keys it shares with each of them and only then reports ready ([`DistMemory.Ready`](pkg/backend/dist_antientropy.go),
+  the server's new public `GET /readyz`). An orchestrator that waits for readiness between restarts therefore
+  keeps the cache's content through a rolling restart when the replication factor is 2 or more; before, each
+  restarted node came back empty and five nodes restarted in turn ended with nothing. Peers that have never
+  answered are not waited for, so the first nodes of a new cluster are ready at once.
+  `WithDistHydration(false)` starts a node empty on purpose; `WithDistHydrationTimeout` bounds the wait.
+- **Capacity on the distributed backend.** [`WithDistCapacity`](pkg/backend/dist_capacity.go) bounds the items
+  a node holds, primaries and replicas together, and the server applies `HYPERCACHE_CAPACITY`, which it used
+  to parse and ignore. A node over its bound evicts the least recently used of a few sampled items. An
+  eviction leaves no tombstone; the other owners are told and drop their copies, so replicas stay aligned.
+  New metrics `Evictions` and `EvictionsFromPeers` (`dist.evictions`, `dist.evictions.from_peers`).
+- **`GET /v1/cluster/topology`** on the client API returns every member with the base URL of its client API
+  and the ring parameters, so a client can learn where the other nodes are and route by key. Nodes announce
+  their API URL through membership ([`WithDistAPIURL`](pkg/backend/dist_membership.go),
+  `HYPERCACHE_API_ADVERTISE`, derived from the peer address when unset).
+- **Server settings:** `HYPERCACHE_DIST_ADVERTISE` (address peers dial when it differs from the listen
+  address), `HYPERCACHE_DIST_TOKEN`, `HYPERCACHE_DIST_TLS_CERT` / `_KEY` / `_CA` (TLS and mutual TLS on the
+  peer port), `HYPERCACHE_DIST_ALLOW_INSECURE`, `HYPERCACHE_SYNC_INTERVAL` (anti-entropy, 30 s by default; the
+  server did not run it before) and `HYPERCACHE_SHUTDOWN_GRACE`.
+- **Backend options:** `WithDistAdvertiseAddr`, `WithDistDeadMemberRetention`, `WithDistMerkleLeaves`. New
+  metric `RebalanceScans` (`dist.rebalance.scans`).
+- **Redis backends: namespaces, typed values and reads that report errors.**
+  [`WithRedisNamespace` / `WithRedisClusterNamespace`](pkg/backend/redis.go) name a cache inside a database it
+  may share (default `hypercache`). [`backend.Serializer`](pkg/backend/redis_common.go) is the exported
+  serializer interface, with `NewJSONSerializer`, `NewTypedJSONSerializer[V]` (structs come back as `V`, which
+  makes `hypercache.NewTyped` usable on Redis) and `NewSerializer(name)`. `GetE` and `CountE` on `*Redis` and
+  `*RedisCluster` return the error that `Get` and `Count` can only show as a miss and a zero.
+  `rediscluster.WithDialTimeout` is new.
+- **`HYPERCACHE_API_TLS_CLIENT_AUTH=optional`** lets callers without a client certificate through the TLS
+  handshake of the client API, to authenticate with a token, a password or OIDC. With a client CA configured
+  the listener required a certificate from everyone, which locked every other kind of caller out; `require`
+  stays the default.
+- **Root package: errors, backend names and sort fields without internal imports.** The `Err*` values, the
+  backend names (`InMemoryBackend`, `RedisBackend`, `RedisClusterBackend`, `DistMemoryBackend`), the
+  `Default*` settings and `SortBy*` are exported from `hypercache`, so a program can match an error or name a
+  backend without importing `internal/...`. `WithEvictionAlgorithmRegistry` makes an algorithm registered by
+  the application usable by name, and `New` validates the name.
+- **`eviction.Tracker`** ([`pkg/eviction/tracker.go`](pkg/eviction/tracker.go)) orders the keys a cache holds
+  and names the one to evict, across shards; `backend.EvictionOwner` and `backend.ExpirationOwner` mark
+  backends that enforce their own capacity or drop expired items by themselves.
+- **Middleware: a `log/slog` logging middleware and options for the metrics one.**
+  [`NewSlogLoggingMiddleware`](pkg/middleware/logging.go) logs through a `*slog.Logger` (success at Debug,
+  failure at Error; `WithLogLevel`, `WithKeyLogging`). `NewOTelMetricsMiddleware` takes `WithMetricsBackend`
+  and `WithMetricsAttributes`. The metric and attribute names are exported constants.
+- **Stats: collectors can be implemented outside the module.** `stats.Name` and the `stats.Stat*` constants
+  are exported, so `ICollector` no longer mentions a type from an internal package. `Stat` gains `Kind` and
+  `Value`.
+- **Go client: owner-aware routing and four new error values.** With the topology known, single-key commands
+  go to the key's owners first, primary first ([`pkg/client/routing.go`](pkg/client/routing.go)); the client
+  builds its ring with the same code as the nodes. New sentinels `ErrRedirect`, `ErrTokenAcquisition`,
+  `ErrTopologyUnsupported` and `ErrClosed`.
+
 - **Cluster-wide key browser (`GET /v1/cache/keys`).** New v1 client-API endpoint that fans out across every
   alive peer, dedupes replicas, sorts, and returns a paged slice — designed for the operator-debug workflow of
   "browse / refine a search" rather than as a primary data-access path. The `q` parameter switches between two
@@ -250,6 +342,207 @@ All notable changes to HyperCache are recorded here. The format follows
 
 ### Changed
 
+- **The key listing pages by key, and a page costs each node one page.**
+  ([`pkg/backend/dist_keys.go`](pkg/backend/dist_keys.go)) `GET /v1/cache/keys` used to ask every node for
+  every matching key on every request, merge them all and cut the page out by position: on three nodes
+  holding 100,000 keys, 13.5 ms and 32 MB per page in process, and every key over the wire. Each node now
+  returns only its own page after the cursor, found in one scan with a bounded heap, and the pages are
+  merged: 7.5 ms and 21 KB for the same page. New `DistMemory.ListKeysAfter` and
+  `HyperCache.ClusterKeysPage`; `ListKeys` reads pages. **Breaking:**
+   - `next_cursor` is opaque and stands for the last key of the page, so a key deleted between two requests
+     no longer makes the next page skip one. A numeric cursor built by the client is refused with 400.
+   - `total_matched` counts every matching key in the cluster instead of stopping at `max`; `max` is accepted
+     and ignored, and `truncated` is gone from the response. An empty page is `[]`, not `null`.
+   - `DistTransport.ListKeys` takes a cursor and a limit and returns a `KeyPage`. Nodes list through the new
+     peer route `GET /internal/keys/after`; a node of an earlier version does not serve it and is reported in
+     `partial_nodes`.
+- **`Clear` on the distributed backend empties the cluster, and what it cleared stays cleared.**
+  ([`pkg/backend/dist_clear.go`](pkg/backend/dist_clear.go)) It used to drop the copies of the node it was
+  called on; the other owners kept theirs and anti-entropy brought everything back, so the call, and the
+  management port's `POST /clear`, changed nothing that lasted. A clear is now recorded as a version: every
+  write and delete up to that mark is gone on every node that knows it, a node that adopts the mark drops
+  what it holds up to it and refuses anything older from then on, and two nodes that reconcile exchange
+  their marks first. A node that could not be reached therefore cannot hand the data back, and drops its own
+  copies at its next reconciliation. Writes made after the clear are kept. **Breaking:** code that called
+  `Clear` on one node to empty that node alone now empties the cluster; a draining node, and one below its
+  minimum cluster size, refuse the call. A node of an earlier version ignores a clear.
+- **A write that misses its consistency level is answered 503 `QUORUM_FAILED`, not 500 `INTERNAL`.**
+  ([`cmd/hypercache-server/main.go`](cmd/hypercache-server/main.go)) The node that answers is working; the
+  cluster is short of reachable owners for the key. An alert on `INTERNAL` no longer fires for it, and a
+  caller can tell it from a defect. Batch items carry the same code. The Go client reports it as the new
+  `client.ErrQuorumFailed`, asks the other endpoints and keeps the endpoint in rotation. The write itself is
+  unchanged: it stays on the owners that took it and is hinted to the rest. **Breaking** for callers that
+  matched status 500 or `client.ErrInternal` for this case.
+- **The Redis and Redis Cluster backends store one Redis string per item and nothing else.**
+  ([`pkg/backend/redis_common.go`](pkg/backend/redis_common.go)) An item is the key `<namespace>:<key>` holding
+  a compact binary record, with the item's expiration as the key's own TTL. There is no index of keys any
+  more: Redis expires and evicts keys by itself and an index beside them could not follow, and on a cluster
+  an item and a shared index live in different hash slots. `Set`, `Get` and `Remove` are one command and one
+  round trip (`Set` was 5 commands, a `Get` hit 2 round trips). **Breaking:**
+   - Data written by earlier versions is neither read nor deleted; remove the old hashes and the index set by
+     hand.
+   - `Clear` deletes the cache's own keys (it sent `FLUSHDB`). `Count` counts them by scanning (it sent
+     `DBSIZE`): its cost now grows with the keys in the database, as `List` and `Clear` do.
+   - `[]byte` comes back as `[]byte` (it came back as a base64 string) and integers as their own type (they
+     came back as `float64`). Other values go through the serializer, which now receives the value, not the
+     whole item.
+   - TTLs are milliseconds, rounded up (they were whole seconds); writing an item without a TTL clears the
+     TTL of the item it replaces.
+   - `List` is sorted by key and fails on a record it cannot decode instead of skipping it. Redis 6.0 or
+     later is required. `WithKeysSetName` / `WithClusterKeysSetName` are deprecated and name the namespace.
+- **The default Redis serializer is JSON.** The default named a msgpack serializer that had been disabled, so
+  a Redis backend built with default options failed every `Set`. `"msgpack"` is no longer a registered name.
+- **Go client ([`pkg/client`](pkg/client)): failover with a memory, and stricter answers.**
+   - An endpoint that failed is left alone for 500 ms, doubling to 30 s, and is then tried by one caller;
+     before, every call paid for every dead endpoint again. A call ends with its context's error when the
+     context ends.
+   - Its own HTTP transport keeps up to 256 idle connections per node (it shared `http.DefaultTransport` and
+     its two): 12,800 reads from 144 goroutines opened 168 connections instead of about 3,000.
+   - The topology refresh uses `GET /v1/cluster/topology`, asks up to three endpoints and keeps the widest
+     answer; the seeds stay as the last resort of every view.
+   - **Breaking:** `BatchPutResult.Err` / `BatchDeleteResult.Err` are `error`; commands after `Close` return
+     `ErrClosed`; `New` rejects seeds without an `http(s)` scheme and host; redirects are never followed;
+     `ErrNotFound` matches only the server's `NOT_FOUND`, so a 404 from a wrong address is no longer a miss;
+     the keys `""`, `"."`, `".."` and `"keys"` are refused locally on single-key commands (use the batch
+     commands for the last three).
+- **The cache enforces its capacity, and evicts what its algorithm ranks lowest.**
+  ([`hypercache_io.go`](hypercache_io.go), [`hypercache_eviction.go`](hypercache_eviction.go)) The cache
+  tracks keys only and decides itself when to evict; the store, the tracker and the byte count change under
+  one lock per key. **Breaking** changes of behavior:
+   - A capacity of 0 means unlimited (it evicted everything). `WithMaxEvictionCount(0)` means no cap per
+     pass. `SetCapacity` is synchronous and evicts before it returns.
+   - With the sharded algorithms the victim is the lowest-ranked key of the whole cache; it was the next
+     shard's turn, whatever that shard held. "lru" ranks by write and "lfu" counts writes; reads do not move
+     a key, as before.
+   - `GetOrSet` is one step on the in-memory backend and replaces an expired item instead of returning
+     `ErrKeyExpired`. `Remove` and `Clear` with a context that is done remove nothing.
+   - `Allocation()` and `Item.Size` are computed only while `WithMaxCacheSize` is set, and `Allocation()` is
+     then exactly the sum of the sizes stored.
+   - `New` returns no cache on an error, and rejects an unknown algorithm or a shard count that is not a
+     power of two. `Stop` is idempotent. `WithExpirationTriggerBuffer` no longer does anything: one pending
+     request is all there is.
+   - Capacity, the byte limit and eviction do not apply to Redis, Redis Cluster or the distributed backend,
+     which enforce their own; no expiration pass runs for the Redis backends, which expire keys themselves.
+  Measured on an Apple M5 Pro, old and new binaries run alternately: `Set` into a full cache 936 ns and 5
+  allocations to 232 ns and none; `Get` hit 132 ns to 66 ns; `Set` then `Remove` 574 ns to 111 ns; an idle
+  expiration pass over a million items 61 ms and 136 MB to 23 ms and 104 bytes. Two parallel write
+  benchmarks read slower: many goroutines writing into a full cache (196 ns to 220 ns) and
+  `HyperCache_SetParallel` (162 ns to 184 ns). In both, the old code did less than it owed: it did not bring
+  the cache back within its capacity.
+- **Statistics mean what their names say** ([`pkg/stats`](pkg/stats)). **Breaking** for readers of `GetStats`
+  and of the management `/stats` JSON:
+   - A counter (`Incr`/`Decr`) reports its running total in `Value`, a gauge the value last set; neither
+     keeps samples (`Values` is `null`). Every kind used to append to one shared ring of samples.
+   - Timings and histograms keep the most recent 4096 samples, and none is dropped: under contention the
+     collector skipped recordings (1870 of 4096 samples survived a concurrent run).
+   - Percentiles are nearest-rank (P50 of 1..100 is 50; it was 51), variance is about the window's own mean,
+     the median of large values no longer overflows and `Sum` clamps instead of wrapping.
+   - One name recorded through several kinds is one statistic per kind.
+   - Recording a counter from 18 goroutines went from 52 ns to 2 ns; `GetStats` of 3 statistics from 27.5 µs
+     and 98.8 KB to 10.5 µs and 33.4 KB. `Mean` of a timing now takes the snapshot locks: 8 ns to 96 ns.
+- **OpenTelemetry metrics follow one contract** ([`pkg/middleware/otel_metrics.go`](pkg/middleware/otel_metrics.go)).
+  **Breaking:** `hypercache.calls` and `hypercache.duration.ms` are replaced by
+  `hypercache.operation.duration` (seconds, float: a call under a millisecond was recorded as zero), with the
+  attributes `cache.operation` and `cache.outcome`. Key lengths and item counts are histograms of their own
+  and no longer attributes, which made 1050 series per instrument in a test bounded at 64. A call allocates
+  nothing (`Get`: 656 ns and 9 allocations to 132 ns and none).
+- **The logging middleware writes one line per call and never a value.** **Breaking** for anything that
+  parses its output: it wrote two lines per call, the first with the key and the value. Keys are logged only
+  with `WithKeyLogging()`; an error is logged as its message, not with the metadata an error type may carry.
+- **Tracing: failed calls end their span with status Error**, and `TriggerEviction` and `Stop` run inside
+  their span. Per-call attributes are set when the call returns.
+- **Client API errors always carry the envelope.** A request the auth layer turns away is answered with the
+  JSON `{error, code}` body and the code `UNAUTHORIZED` or `FORBIDDEN`, as the OpenAPI document said; it was
+  plain text.
+- **Batch requests are bounded and work on several items at once.** A batch holds at most 10,000 items (it
+  was bounded only by the 4 MiB body, room for over a hundred thousand), has 30 seconds, and the node works on
+  up to 16 of its items side by side instead of one after another; a batch that writes one key more than once
+  is still applied in order. 200 replicated writes in one batch against three nodes on loopback: 19.0 ms to
+  10.5 ms. Results keep the order of the request.
+- **`make bench` runs every benchmark in the module** (it ran 9 of 44). `BENCH` and `BENCHTIME` narrow it.
+  The distributed benchmarks under `tests/benchmarkdist` now measure a cluster: the three nodes they started
+  never met, so the figures described a local map.
+- **`QUORUM` and `ALL` reads ask the local replica first.** ([`pkg/backend/dist_read.go`](pkg/backend/dist_read.go))
+  When the node serving a read owns the key, its own answer is counted before any peer is asked; the other
+  owners follow in ring order. Reads used to follow ring order alone, so a node last in that order fetched
+  from two peers a read it could settle with one. With three nodes and three replicas that is one peer read
+  per quorum read instead of 1.33 on average: 113 to 86 allocations and 10.2 KB to 7.8 KB per read over HTTP.
+  A consequence: which replicas a read compares, and therefore repairs, depends on the node serving it.
+- **Cluster membership follows one set of rules on every node, and nodes that lose each other meet again.**
+  ([`internal/cluster/membership.go`](internal/cluster/membership.go),
+  [`pkg/backend/dist_membership.go`](pkg/backend/dist_membership.go),
+  [`pkg/backend/dist_liveness.go`](pkg/backend/dist_liveness.go))
+   - Claims about a member are ordered by incarnation, then state (`alive` < `suspect` < `dead`). Only the
+     member itself raises its incarnation, to contradict a suspicion or a death notice about itself.
+   - A dead member is taken off the ring and stays listed as `dead` for a retention period (ten times the
+     dead timeout, at least a minute) instead of being erased. `/cluster/members` and `MembersDead` show it.
+   - A member's state changes only on evidence from a probe just sent. Probes run concurrently; every suspect
+     is probed every tick; a peer's report that a member is dead is checked before it is believed.
+   - Seeds are contacted at startup and again whenever the node is not in touch with them. A bare `host:port`
+     seed is asked who it is rather than entered as a member under an ID made up from the address.
+     `AddPeer` does the same.
+   - Gossip is an exchange: one call sends a node's view and returns the peer's.
+   - Peers probe `GET /internal/ping`, which names the node that answered and keeps answering while the node
+     drains. `/health` on the peer port still reports a drain; load balancers in front of the client API use
+     its `/readyz`.
+   - **Breaking:** `DistTransport.Gossip` returns the peer's members; `DistTransport.Join(ctx, address,
+     members)` is new; `Membership.Refute` takes the claimed incarnation; `Membership.Mark` no longer raises
+     the incarnation. Custom transports must be updated.
+- **Anti-entropy reconciles the keys two nodes share, in both directions, at a cost that follows what
+  differs.** ([`pkg/backend/dist_antientropy.go`](pkg/backend/dist_antientropy.go)) The tree is cut into a
+  fixed number of slices of the key hash space (`WithDistMerkleLeaves`, default 4096) over the keys both nodes
+  own, so one changed key changes one leaf, and two nodes in sync exchange one tree and stop. It used to be
+  cut every N keys in sorted order over everything a node held: one extra key changed every chunk, and with
+  more nodes than replicas no two nodes ever compared equal. `SyncWith` now leaves both sides with the newer
+  copy of every shared key; items move in batches bounded in count and bytes. Auto-sync rotates through
+  peers when limited per tick.
+   - **Breaking:** `DistTransport.FetchMerkle` is replaced by `Sync(ctx, nodeID, *SyncRequest)`;
+     `MerkleTree` has fields `Leaves`, `Root` and `Entries`; the peer route `/internal/merkle` is replaced by
+     `POST /internal/sync`. `WithDistMerkleChunkSize` is deprecated and has no effect.
+- **Rebalancing works when the ring changes instead of scanning every key on every tick.**
+  ([`pkg/backend/dist_rebalance.go`](pkg/backend/dist_rebalance.go)) A pass runs when the ring was rebuilt,
+  when the previous pass left work undone, and occasionally as a safety net. An idle tick on a node with 60k
+  keys went from 35 ms and 16 MB to about 27 µs amortized with no allocation.
+- **A read at consistency ONE is answered by one owner.** When the node serving the read owns the key and
+  has caught up with its peers, it answers itself, hit or miss. A miss used to be followed by a read on every
+  other owner, which made the commonest read of a cache the most expensive: over HTTP, two extra round trips
+  per miss on a three-replica key. A node that does not own the key, or is still pulling its data after a
+  start, asks the owners in turn as before. Use QUORUM for reads that must see every acknowledged write; the
+  server now takes `HYPERCACHE_READ_CONSISTENCY` and `HYPERCACHE_WRITE_CONSISTENCY`.
+- **The distributed data path does no tracing work unless a tracer provider is configured.** With the
+  default no-op tracer every operation still built its span options and attributes. Without them a quorum
+  write on three in-process nodes went from 1,084 ns and 22 allocations to 777 ns and 8, a read at ONE from
+  196 ns and 6 allocations to 102 ns and 1, and a miss at ONE to 108 ns with no allocation. Spans are
+  unchanged when `WithDistTracerProvider` is set.
+- **A node that cannot bind its peer address fails construction** (`NewDistMemory` returns the error) instead
+  of running without a listener. An address that is not `host:port` still labels a node without opening one.
+  The server binds its client API before reporting success and rejects listen addresses that are not
+  `host:port`.
+- **`Stop` waits for the distributed backend's background work**, which all ends with the lifecycle context;
+  the per-loop stop channels are gone.
+- **Server.** Batch writes to a draining node fail as a whole with HTTP 503 and code `DRAINING`, like single
+  writes, instead of 200 around per-item failures. `ttl_ms`, `expires_at` and the `X-Cache-TTL-Ms` header
+  count from the write, so they shrink as the item ages. A node with client auth configured refuses to start
+  with an unauthenticated peer port (see Security). Routes are registered from one table that the OpenAPI and
+  auth-coverage tests read, so a route cannot be added without being documented and checked.
+- **Server startup is strict about its settings.** A number or duration that does not parse, a negative
+  value, or a consistency level that is not `one`, `quorum` or `all` stops the node with an error naming
+  every offending variable. These used to be replaced by the default without a word.
+- **Errors the client API raises itself use the API's JSON error shape:** an unknown path or method answers
+  with code `NO_ROUTE` (so it cannot be mistaken for `NOT_FOUND`, a key that is not in the cache), an
+  oversized body with `BAD_REQUEST`, a failure inside a handler with `INTERNAL` and no internal detail.
+- **Build and CI.** `make ci` fails when `pre-commit` is not installed instead of skipping the hooks;
+  `make vet` vets packages instead of single files; the tool install path in `prepare-base-tools` is no
+  longer empty; formatting, vet and staticcheck include files behind the `test` build tag; the lint workflow
+  pins golangci-lint to the project's version and fails when gci or gofumpt had something to rewrite.
+- **Helm chart.** Readiness probes the public `/readyz` on the API port. The image tag default drops the `v`
+  of the app version to match the published tags. `clusterDomain` is a value. The disruption budget defaults
+  to `maxUnavailable: 1`, which is right for any cluster size, instead of `minAvailable: 4`.
+- **Ring placement for more than 256 virtual nodes per node changes** (see Fixed). Placement for 256 or fewer
+  is unchanged.
+- `NewDistMemoryWithConfig` is deprecated and now equals `NewDistMemory`; the unused `internal/dist` and
+  `internal/transport` packages are removed.
+
 - **Replication is last-write-wins on a hybrid-clock version — for writes and deletes, through any node.**
   Versions used to come from a per-node counter that restarted at zero, was never merged with versions seen
   from peers, and was only assigned when a write entered through the key's primary; replicas stored whatever
@@ -363,6 +656,134 @@ All notable changes to HyperCache are recorded here. The format follows
   both directions (matching CN → 200, non-matching CN → 401).
 
 ### Fixed
+
+- **Numbers keep their Go type and their value between nodes.**
+  ([`pkg/backend/dist_http_types.go`](pkg/backend/dist_http_types.go)) Only `[]byte` and `string` were tagged
+  on the wire. Every number arrived on a replica as a `float64`, which fails the type assertion of the code
+  that stored an `int`, and an integer past 2^53 arrived as a different number (`9007199254740993` became
+  `9007199254740992`). A forwarded read returned raw JSON instead. `NaN` and the infinities could not be
+  replicated at all. `bool`, every integer type and both float types now carry their type and arrive exact.
+  Structs, maps and slices still travel as JSON. A node of an earlier version reads the new tags as it read
+  untagged numbers before.
+- **Stopping a node no longer waits five seconds for connections that never sent anything.**
+  ([`internal/freshconn`](internal/freshconn/freshconn.go)) The HTTP server library keeps such a connection
+  for five seconds from the moment it was accepted before it will close it at shutdown, and HTTP clients
+  leave them behind routinely: a connection dialed for a request that another connection served first.
+  `DistMemory.Stop` waited for its peers' unused connections, the client API for its clients', and
+  `HyperCache.Stop` with a management port returned `context deadline exceeded` after two seconds. The three
+  listeners now close the connections that are still silent 100 ms into a shutdown; requests in progress
+  finish as before.
+- **The examples are checked, and six of them needed it.** Nothing built or linted `__examples`: the `./...`
+  patterns skip a directory whose name starts with an underscore. `make examples`, part of `make ci` and of
+  the lint workflow, now builds, vets and lints them. Six imported `internal/constants`, which code outside
+  the module cannot do; they use the names the root package exports. The stats example waited ten seconds
+  for an eviction cycle that runs every ten minutes and printed "should be 100 items" over 300; the service
+  example deferred `Stop` on a cache that could be nil; the observability example ignored the error of the
+  metrics middleware and used a deprecated provider; the README linked two files that do not exist.
+- **`List` applies its filters in the same order on every backend.** The distributed and the Redis backends
+  ran them in the order given, so a sort direction named before the sort field was lost and a selection
+  given last sorted items it was about to drop. They now do what the in-memory backend does: select, sort,
+  then apply the direction.
+- **The in-memory cache did not hold its capacity and lost track of what it stored.** Eviction algorithms
+  dropped keys the cache still held and kept keys it had removed; the interval mode stayed over capacity and
+  evicted the newest keys; `SetCapacity` never resized; the clock algorithm evicted nothing while keys were
+  fresh and took time in proportion to the capacity (3.98 ms per insert at a million keys, now 399 ns).
+- **The byte count only grew.** A rejected `Set` and every overwrite added to `Allocation()` without ever
+  giving anything back, so a cache with `WithMaxCacheSize` eventually refused every write.
+- **The expiration pass copied every item and could delete one that had just been rewritten.** It scans in
+  place and removes an item only if it is still expired when the removal happens. Requests for a pass are
+  folded together: one running and one waiting, however many readers hit expired items.
+- **A cache on Redis scanned the whole database on every write** when it evicted on the write path, and on
+  every expiration tick: the wrapper asked the backend for its count, which for Redis is a scan. A cache on
+  Redis now sends one `SET` per write, one `GET` per read and nothing else.
+- **`Item.SetSize` crashed the process on a value that refers to itself;** it returns `ErrInvalidSize`.
+- **Data races in `Stop`, `SetCapacity` and options applied to a running cache; a failed `New` left
+  goroutines behind; the context given to `New` ended the cache when it ended.**
+- **Redis Cluster: every write failed.** A write was a transaction over the item and a shared index, two keys
+  in different hash slots, which a cluster refuses (`CROSSSLOT`): 50 of 50 writes failed. No command of the
+  backend spans slots now, which a test checks for every operation against three masters.
+- **Redis: an overwritten item kept the old TTL, and expired items stayed in the index** as ghost members
+  that `List` and `Count` reported.
+- **A long key could be written and then neither read through another node nor deleted on its replicas.**
+  Nodes send each other the key of a read or a delete in the request line, and a write in the body: over
+  HTTP a key of about 2.7 KB of non-ASCII bytes (9 KB of ASCII) was stored by every owner and then failed
+  every peer read and peer delete. Keys are now at most 1024 bytes
+  ([`backend.MaxDistKeyBytes`](pkg/backend/dist_key_limit.go)), the size the client API has always
+  documented: `Set` returns `sentinel.ErrKeyTooLong`, the client API answers 400, and the peer listener's
+  read buffer is sized for the longest key at its worst-case encoding. **Breaking** for keys over 1024 bytes.
+- **Cache keys appeared in the errors of failed peer calls,** and from there in logs and traces: `net/http`
+  reports a failed request with its full URL, and reads and deletes carry the key in theirs. The query
+  string is cut from those errors.
+- **Requests the cache refuses for what they ask were answered 500.** A negative TTL, an empty value or an
+  invalid key is answered 400 `BAD_REQUEST`, on the single-key routes and per item in a batch.
+- **A key named `keys` could be written through the client API and never read back.** `GET /v1/cache/keys`
+  is the key listing, so the value came back as a listing with status 200. The single-key routes refuse the
+  name with 400 and the batch routes carry it.
+- **A peer write with a TTL too large for a duration was stored without expiry** (the conversion wrapped
+  negative). It is refused, like a negative one.
+- **Compressing a replication body allocated about a megabyte.** The gzip writer was built per request;
+  it is reused now (1.08 MB and 17 allocations per body down to 1.3 KB and 2).
+- **The key listing's glob stopped at slashes.** `GET /v1/cache/keys?q=` matched with `path.Match`, whose
+  `*` and `?` do not cross a `/`: `user*` did not find `user/42/profile`, and `*` alone listed only keys
+  without a slash. A slash is now a character like any other; the pattern syntax is unchanged. The listing
+  also reported `truncated` when it met a replica's copy of a key it already held at the cap, and skipped
+  suspected members without listing them under `partial_nodes`.
+- **A node could learn a dead member again just after forgetting it.** Whether a death notice was still
+  worth learning was decided before the merge, outside the membership's lock; a forgetting that landed in
+  between brought the member back for another moment. The rule now sits in the merge itself, a death seen by
+  several nodes takes the earliest of their dates, and a death in the last tenth of its retention is not
+  learned by a node that holds no record of it.
+- **Four counters reported the wrong thing.** `NodesRemoved` (`dist.nodes.removed`) moved together with
+  `NodesDead` when a peer was declared dead; it now counts dead peers forgotten after their retention.
+  `MerkleSyncs` (`dist.merkle.syncs`) counted only rounds that found something to repair, so a healthy
+  cluster looked as if it never synced; it counts every completed round. `ReplicaGetMiss`
+  (`dist.replica.get.miss`) was never incremented; it counts reads that found an owner without a key another
+  owner holds.
+- **New files under `cmd/hypercache-server/` were ignored by git.** The ignore patterns for the two binaries
+  built at the repository root also matched the source directories of the same name.
+- **A restarted node could make a quorum read return a value that had been overwritten.** A node that comes
+  back empty has forgotten the writes it acknowledged, yet it was counted toward `QUORUM` and `ALL` reads
+  like any other owner: with a write acknowledged by two of three owners, the restart of one of them let a
+  read reach its quorum on the restarted node and the owner that had missed the write. A node still catching
+  up now abstains, as the node serving the read and when a peer asks it
+  ([`ErrNodeCatchingUp`](internal/sentinel/sentinel.go), HTTP 503 on `/internal/get`); the read goes to the
+  other owners and reports a miss when they cannot reach the level without it.
+- **A node cut off for longer than the dead timeout never rejoined.** Each side erased the other and seeds
+  were only read at construction, so the two halves stayed apart after the network healed. Dead members are
+  now remembered and contacted, and seeds are retried: both sides find each other again, and anti-entropy
+  merges what each accepted meanwhile.
+- **Dead members were brought back by gossip.** Erasing a member left nothing to reject a peer still listing
+  it as alive; in a 13-node cluster a killed node was still listed after 757 removals.
+- **The failure detector removed healthy members.** The timeout was judged before the probe, so with
+  heartbeat sampling, or a tick slowed by unreachable peers, members that were never probed timed out. One
+  sampled probe per tick over eight healthy peers produced 71 suspicions and 35 removals in a few seconds.
+- **A suspected node could not clear the suspicion.** The observer raised the member's incarnation when it
+  suspected it, so the member's own refutation only tied with the claim. Also a data race between the
+  refutation and the membership.
+- **The ring and the membership could disagree for good** after concurrent changes: the ring was rebuilt
+  outside the membership lock, so two changes could install their rings in the wrong order.
+- **Seeds without an ID created members that did not exist.** A bare `host:port` seed was entered under an ID
+  hashed from the address while the real node used its own; rings disagreed and 87 of 300 acknowledged writes
+  were stored nowhere. The server's documentation showed that format.
+- **A draining node flapped between suspect and alive** in every peer, because peers probed the route that
+  answers 503 while draining.
+- **Another process at a member's address kept the member alive.** Probes now check who answered.
+- **Malformed gossip created members:** an entry with no ID, no address or an unknown state (read as alive)
+  was added to the view.
+- **More than 256 virtual nodes per node collapsed onto 256 ring positions** (the index was one byte).
+- **Rebalancing dropped keys that were never delivered when a removal grace was configured.** The grace
+  started when a node noticed it no longer owned a key, not when the new owner confirmed it: with the new
+  owner unreachable, 153 of 300 keys were dropped when the grace ran out. The same early bookkeeping re-sent
+  every such key on every tick until the grace expired.
+- **Replicas skipped by the per-tick limit were never sent their keys**, and a key handed to its new primary
+  through a hint never reached that primary's replicas.
+- **A rebalance pass hung** when its batch size had not been set by the loop that normally starts it.
+- **`NewDistMemoryWithConfig` lowered the write consistency to ONE** as a side effect of not recognizing its
+  configuration.
+- **A panic in a request handler took the node down.** The client API, the peer port and the management
+  port now recover it and answer 500 for that request.
+- **Helm: pods never became ready with auth enabled.** The readiness probe sent the literal text
+  `$(HYPERCACHE_AUTH_TOKEN)` as its credential.
 
 - **Concurrent deletes no longer crash the node.** The per-shard tombstone map was written without a lock by
   deletes, by anti-entropy and by the tombstone sweeper; two deletes landing in the same shard aborted the
@@ -520,6 +941,47 @@ All notable changes to HyperCache are recorded here. The format follows
   ([tests/integration/dist_rebalance_replica_diff_throttle_test.go](tests/integration/dist_rebalance_replica_diff_throttle_test.go))
 
 ### Security
+
+- **`allow_anonymous` next to credentials gave every caller every scope.** A caller with no credential, or
+  with a wrong one, was served as an anonymous identity holding read, write and admin, which made the
+  configured tokens decorative. Anonymous callers now hold what `anonymous_scopes` says
+  ([`Policy.AnonymousScopes`](pkg/httpauth/policy.go)); a policy file with credentials and `allow_anonymous`
+  but no `anonymous_scopes` is refused at start, and a request that presents a credential nothing accepts is
+  answered 401 instead of being served as anonymous. With no credential configured at all (the zero-config
+  development posture) anonymous callers keep every scope. **Breaking** for policy files that combine the two.
+- **Ambiguous policy entries are refused**: one token under two identities, a username or certificate name
+  listed twice, a token containing whitespace, a username containing a colon. Which identity a caller became
+  used to depend on the order of the file.
+- **HTTP Basic no longer costs a bcrypt per request.** A verified password is recognized afterwards by a
+  keyed digest kept in memory ([`pkg/httpauth/verified.go`](pkg/httpauth/verified.go)), so a caller pays
+  bcrypt once instead of tens of milliseconds of CPU on every request; wrong passwords still pay it in full,
+  on at most half of the processors, so a stream of guesses cannot take the whole node.
+- **A 401 carries `WWW-Authenticate`** naming the schemes the policy accepts, as HTTP requires.
+- **OIDC: a forged token no longer makes the node call the identity provider, and a silent provider no
+  longer hangs requests.** The verifier fetched the provider's keys again for every token that did not
+  verify, through a client with no timeout: 40 forged tokens were 41 requests to the provider, and each
+  request that needed the keys waited for as long as the provider stayed silent. Requests to the provider
+  now time out after 10 s, its documents are fetched at most every 30 s, and one verification is bounded
+  as a whole ([`cmd/hypercache-server/oidc_guard.go`](cmd/hypercache-server/oidc_guard.go)). A verified
+  token is remembered until it expires, for a minute at most, instead of having its signature checked on
+  every request.
+- **The Redis stores ignored their TLS configuration.** Both installed their own dialer, which go-redis uses
+  in place of TLS: a store built with `WithTLSConfig` connected in plaintext and sent the password in the
+  clear. The stores now leave dialing to go-redis; a TLS configuration encrypts the connection and
+  credentials are sent after the handshake.
+- **Go client: credentials stay where they were meant to go.** Redirects are not followed, so a bearer token
+  or Basic credential cannot be carried to another host; cache credentials are never sent to the identity
+  provider's token endpoint; a member address learned from the cluster is refused when it is plaintext and
+  every seed is `https`; seed credentials are kept out of errors and logs.
+- **The peer port is no longer left open next to a protected client API.** The peer token came only from
+  `HYPERCACHE_AUTH_TOKEN`, so a node configured with a policy file or OIDC served its peer port, which
+  carries every read, write and membership change, without authentication. `HYPERCACHE_DIST_TOKEN` now sets
+  the peer token (falling back to `HYPERCACHE_AUTH_TOKEN`), the binary can enable TLS and mutual TLS on the
+  peer port, and a node whose client API is protected **refuses to start** without a peer token or peer
+  mutual TLS unless `HYPERCACHE_DIST_ALLOW_INSECURE=true`. Deployments using `HYPERCACHE_AUTH_CONFIG` or OIDC
+  without `HYPERCACHE_AUTH_TOKEN` must set one of these.
+- **Gossip entries are validated** before they can add a member: an identity, an address that can be dialed, a known
+  state and a non-zero incarnation are required.
 
 - **An OIDC-only deployment is no longer open to anonymous callers.** Anonymous mode was decided before the
   OIDC verifier was attached, so a node configured with only `HYPERCACHE_OIDC_ISSUER` served every request —

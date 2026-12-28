@@ -32,6 +32,10 @@ func (dm *DistMemory) setImpl(ctx context.Context, item *cache.Item, span trace.
 		return sentinel.ErrDraining
 	}
 
+	if dm.refuseBelowMinimum() {
+		return sentinel.ErrClusterTooSmall
+	}
+
 	dm.metrics.writeAttempts.Add(1)
 
 	owners := dm.lookupOwners(item.Key)
@@ -39,7 +43,9 @@ func (dm *DistMemory) setImpl(ctx context.Context, item *cache.Item, span trace.
 		return sentinel.ErrNotOwner
 	}
 
-	span.SetAttributes(attribute.Int("dist.owners.count", len(owners)))
+	if dm.traced {
+		span.SetAttributes(attribute.Int("dist.owners.count", len(owners)))
+	}
 
 	item.Version = dm.clock.next()
 	item.Origin = string(dm.localNode.ID)
@@ -53,7 +59,10 @@ func (dm *DistMemory) setImpl(ctx context.Context, item *cache.Item, span trace.
 	acks, failed := dm.replicateSet(ctx, item, owners)
 
 	dm.metrics.writeAcks.Add(int64(acks))
-	span.SetAttributes(attribute.Int("dist.acks", acks))
+
+	if dm.traced {
+		span.SetAttributes(attribute.Int("dist.acks", acks))
+	}
 
 	if primaryIsRemote && acks > 0 && slices.Contains(failed, owners[0]) {
 		// The primary did not take the write; the remaining owners did.
@@ -78,9 +87,17 @@ func (dm *DistMemory) removeImpl(ctx context.Context, keys []string) error {
 		return sentinel.ErrDraining
 	}
 
+	if dm.refuseBelowMinimum() {
+		return sentinel.ErrClusterTooSmall
+	}
+
 	var result error
 
 	for _, key := range keys {
+		if len(key) > MaxDistKeyBytes {
+			continue // no such key can have been stored
+		}
+
 		owners := dm.lookupOwners(key)
 		if len(owners) == 0 {
 			continue
@@ -120,9 +137,9 @@ func (dm *DistMemory) removeImpl(ctx context.Context, keys []string) error {
 func (dm *DistMemory) replicateSet(ctx context.Context, item *cache.Item, owners []cluster.NodeID) (int, []cluster.NodeID) {
 	acks := 0
 
-	if slices.Contains(owners, dm.localNode.ID) {
-		dm.storeItem(item)
-
+	// A node that left between the owner lookup and the store keeps
+	// nothing, and does not count as an owner that took the write.
+	if slices.Contains(owners, dm.localNode.ID) && dm.storeItem(item) != applyRefused {
 		acks = 1
 	}
 
@@ -350,7 +367,12 @@ func (dm *DistMemory) applyForwardedSet(ctx context.Context, item *cache.Item, r
 		item = &stamped
 	}
 
-	dm.storeItem(item)
+	if dm.storeItem(item) == applyRefused {
+		// The node left the cluster after the ownership check above.
+		dm.metrics.writeApplyRefused.Add(1)
+
+		return sentinel.ErrNotOwner
+	}
 
 	if replicate {
 		dm.sendSetToPeers(ctx, item, dm.lookupOwners(item.Key))
@@ -388,6 +410,10 @@ func (dm *DistMemory) applyForwardedRemove(ctx context.Context, key string, stam
 // returns the transport error for callers that count acks or queue
 // hints.
 func (dm *DistMemory) replicateSetWithSpan(ctx context.Context, transport DistTransport, oid cluster.NodeID, item *cache.Item) error {
+	if !dm.traced {
+		return transport.ForwardSet(ctx, string(oid), item, false)
+	}
+
 	ctx, span := dm.tracer.Start(
 		ctx, "dist.replicate.set",
 		trace.WithAttributes(attribute.String("peer.id", string(oid))),
@@ -412,6 +438,10 @@ func (dm *DistMemory) replicateRemoveWithSpan(
 	key string,
 	stamp writeStamp,
 ) error {
+	if !dm.traced {
+		return transport.ForwardRemove(ctx, string(oid), key, stamp.version, stamp.origin, false)
+	}
+
 	ctx, span := dm.tracer.Start(
 		ctx, "dist.replicate.remove",
 		trace.WithAttributes(attribute.String("peer.id", string(oid))),

@@ -1,326 +1,355 @@
 package stats
 
 import (
+	"cmp"
 	"math"
 	"slices"
-	"sync"
-	"sync/atomic"
 
-	"github.com/hyp3rd/hypercache/internal/constants"
+	"github.com/hyp3rd/sectools/pkg/converters"
 )
 
-// DefaultSampleCapacity is the per-stat ring buffer size used by
-// NewHistogramStatsCollector. Bounded so memory does not grow without bound
-// under sustained recording.
+// DefaultSampleCapacity is the size of the sample window that
+// NewHistogramStatsCollector gives every timing and histogram. The window is
+// bounded so that memory does not grow with the number of recordings.
 const DefaultSampleCapacity = 4096
 
-// HistogramStatsCollector records statistics with per-stat atomic aggregates
-// and a bounded per-stat sample window for percentile computation.
+// kindSeparator joins a name and a kind in the key GetStats reports a
+// statistic under when another kind already uses the plain name.
+const kindSeparator = ":"
+
+// HistogramStatsCollector is the collector the cache uses by default. It
+// keeps every statistic in memory and is safe for concurrent use.
 //
-// Hot-path Incr/Decr/Timing/Gauge/Histogram updates use atomic counters and a
-// best-effort TryLock around a fixed-size ring buffer. There is no global
-// lock on the recording path; the shard map uses sync.Map for read-mostly
-// lookup. Memory usage is bounded.
+// There are four kinds of statistic, and each recording method records one:
 //
-// Mean, Min, Max, Sum, and Count are exact lifetime aggregates. Median,
-// Percentile, Variance, and the Values slice exposed by GetStats are
-// computed over a recent-window snapshot whose size is configurable via
-// NewHistogramStatsCollectorWithCapacity (default DefaultSampleCapacity).
+//   - Incr and Decr move a counter up and down. Its value is the running
+//     total.
+//   - Gauge sets a gauge. Its value is the value it was last set to.
+//   - Timing and Histogram add a sample to a timing or to a histogram. These
+//     keep a window of their most recent samples, as many as the sample
+//     capacity of the collector, from which the median, the percentiles and
+//     the variance are taken.
 //
-// Performance characteristics: contention is now partitioned per stat key
-// rather than globally serialized. A worst-case microbenchmark with all
-// goroutines hammering a single stat key sees ~150 ns/op due to cache-line
-// ping-pong on the shard's atomics; in realistic workloads where calls
-// spread across multiple stats (cache_hits, evictions, set_count, etc.)
-// throughput scales with the number of distinct keys.
+// Every recording counts: none is dropped, whatever the number of goroutines
+// recording at once. For all four kinds the count, sum, minimum, maximum and
+// mean cover every recording since the collector was created; see Stat for
+// the exact definition of each figure.
+//
+// A name identifies a statistic within its kind. Recording one name through
+// methods of different kinds is not an error, and makes one statistic per
+// kind; GetStats then reports that name once per kind.
+//
+// A window holds the samples of the most recent recordings, counted in the
+// order in which the recordings began. A sample leaves it only when the
+// recording that began one whole window later stores its own, whatever the
+// number of goroutines and the order in which they get to store. A recording
+// that is held up can find its place in the window gone, which happens only
+// once a recording that began a whole window or more after it has stored its
+// sample; it still counts in the figures that cover every recording.
 type HistogramStatsCollector struct {
-	stats     sync.Map // map[string]*statShard
-	sampleCap int
+	counters   registry[cells]
+	gauges     registry[cells]
+	timings    registry[distribution]
+	histograms registry[distribution]
+	// hints spreads the recorders of a contended counter or gauge over its
+	// cells.
+	hints *hintPool
 }
 
-// statShard holds the per-stat lock-free aggregates and the sample ring buffer.
-type statShard struct {
-	count atomic.Int64
-	sum   atomic.Int64
-	// minV/maxV track the lifetime extremes. They start at the int64 sentinels
-	// MaxInt64/MinInt64; the first recorded value will CAS-update both.
-	minV atomic.Int64
-	maxV atomic.Int64
-
-	samplesMu sync.Mutex
-	samples   []int64 // pre-allocated to sampleCap
-	pos       int     // next write index
-	written   int     // number of samples actually written, capped at len(samples)
-}
-
-// NewHistogramStatsCollector creates a collector with the default sample window.
+// NewHistogramStatsCollector creates a collector whose timings and histograms
+// keep a window of DefaultSampleCapacity samples.
 func NewHistogramStatsCollector() *HistogramStatsCollector {
 	return NewHistogramStatsCollectorWithCapacity(DefaultSampleCapacity)
 }
 
-// NewHistogramStatsCollectorWithCapacity creates a collector with a custom
-// per-stat sample window. capacity <= 0 falls back to DefaultSampleCapacity.
+// NewHistogramStatsCollectorWithCapacity creates a collector whose timings
+// and histograms keep a window of capacity samples. A capacity of zero or
+// less selects DefaultSampleCapacity.
+//
+// The window is split into as many as 16 parts that are recorded to
+// independently, as far as that number divides the capacity evenly; a
+// capacity that is a multiple of 16 gives concurrent recorders the most room.
 func NewHistogramStatsCollectorWithCapacity(capacity int) *HistogramStatsCollector {
 	if capacity <= 0 {
 		capacity = DefaultSampleCapacity
 	}
 
-	return &HistogramStatsCollector{sampleCap: capacity}
+	newCells := func() *cells { return new(cells) }
+	newWindow := func() *distribution { return newDistribution(capacity) }
+
+	c := &HistogramStatsCollector{hints: newHintPool()}
+
+	c.counters.build = newCells
+	c.gauges.build = newCells
+	c.timings.build = newWindow
+	c.histograms.build = newWindow
+
+	return c
 }
 
-// Incr increments the count of a statistic by the given value.
-func (c *HistogramStatsCollector) Incr(stat constants.Stat, value int64) {
-	c.record(stat.String(), value)
+// Incr adds value to the counter named stat.
+func (c *HistogramStatsCollector) Incr(stat Name, value int64) {
+	c.counters.get(stat.String()).add(value, c.hints)
 }
 
-// Decr decrements the count of a statistic by the given value.
-func (c *HistogramStatsCollector) Decr(stat constants.Stat, value int64) {
-	c.record(stat.String(), -value)
+// Decr subtracts value from the counter named stat. Subtracting
+// math.MinInt64, whose opposite is not an int64, adds math.MaxInt64.
+func (c *HistogramStatsCollector) Decr(stat Name, value int64) {
+	c.counters.get(stat.String()).add(negated(value), c.hints)
 }
 
-// Timing records the time it took for an event to occur.
-func (c *HistogramStatsCollector) Timing(stat constants.Stat, value int64) {
-	c.record(stat.String(), value)
+// Timing adds a duration to the timing named stat. The collector does not
+// interpret the unit; the cache records nanoseconds.
+func (c *HistogramStatsCollector) Timing(stat Name, value int64) {
+	c.timings.get(stat.String()).observe(value)
 }
 
-// Gauge records the current value of a statistic.
-func (c *HistogramStatsCollector) Gauge(stat constants.Stat, value int64) {
-	c.record(stat.String(), value)
+// Gauge sets the gauge named stat to value.
+func (c *HistogramStatsCollector) Gauge(stat Name, value int64) {
+	c.gauges.get(stat.String()).set(value, c.hints)
 }
 
-// Histogram records the statistical distribution of a set of values.
-func (c *HistogramStatsCollector) Histogram(stat constants.Stat, value int64) {
-	c.record(stat.String(), value)
+// Histogram adds a sample to the histogram named stat.
+func (c *HistogramStatsCollector) Histogram(stat Name, value int64) {
+	c.histograms.get(stat.String()).observe(value)
 }
 
-// snapshotSorted returns a sorted copy of the recent sample window for shard.
-// The shared backing array is never mutated; callers can sort/scan freely.
-func (s *statShard) snapshotSorted() []int64 {
-	s.samplesMu.Lock()
+// Mean returns the mean of every observation of the statistic named stat, or
+// 0 when nothing was recorded under that name. When several kinds share the
+// name, the first that has observations answers, in the order counter, gauge,
+// timing, histogram.
+func (c *HistogramStatsCollector) Mean(stat Name) float64 {
+	seen := c.aggregateOf(stat.String())
 
-	written := s.written
-	out := make([]int64, written)
-
-	if written > 0 {
-		if written < len(s.samples) {
-			copy(out, s.samples[:written])
-		} else {
-			// ring buffer is full; reorder oldest-first so the slice is a
-			// faithful temporal window (not strictly required for sort, but
-			// useful for any consumer that scans Values directly).
-			tail := s.samples[s.pos:]
-			head := s.samples[:s.pos]
-
-			copy(out, tail)
-			copy(out[len(tail):], head)
-		}
-	}
-
-	s.samplesMu.Unlock()
-
-	if written > 0 {
-		slices.Sort(out)
-	}
-
-	return out
+	return seen.mean()
 }
 
-// Mean returns the lifetime mean of all recorded values.
-func (c *HistogramStatsCollector) Mean(stat constants.Stat) float64 {
-	shard := c.shard(stat.String())
-
-	count := shard.count.Load()
-	if count == 0 {
-		return 0
-	}
-
-	return float64(shard.sum.Load()) / float64(count)
+// Median returns the median of the sample window of the timing or histogram
+// named stat: the middle sample in ascending order, or the mean of the two
+// middle samples when the window holds an even number of them. It returns 0
+// when no sample was recorded under that name.
+func (c *HistogramStatsCollector) Median(stat Name) float64 {
+	return medianOf(c.windowOf(stat.String()))
 }
 
-// Median returns the median of the recent sample window.
-func (c *HistogramStatsCollector) Median(stat constants.Stat) float64 {
-	shard := c.shard(stat.String())
-
-	return medianOf(shard.snapshotSorted())
+// Percentile returns a percentile of the sample window of the timing or
+// histogram named stat, by the nearest-rank definition. The percentile is
+// given as a fraction: 0.99 asks for the smallest sample that at least 99% of
+// the samples do not exceed. The result is always one of the samples, so for
+// an even number of them Percentile(stat, 0.5) is the lower of the two middle
+// samples, where Median is their mean.
+//
+// A fraction of 0 or less gives the smallest sample and a fraction of 1 or
+// more the largest. Percentile returns 0 when no sample was recorded under
+// that name, and NaN when the fraction is not a number.
+func (c *HistogramStatsCollector) Percentile(stat Name, percentile float64) float64 {
+	return percentileOf(c.windowOf(stat.String()), percentile)
 }
 
-// Percentile returns the pth percentile of the recent sample window.
-// percentile must be in [0, 1]; values outside that range are clamped.
-func (c *HistogramStatsCollector) Percentile(stat constants.Stat, percentile float64) float64 {
-	shard := c.shard(stat.String())
-	sorted := shard.snapshotSorted()
-
-	return percentileOf(sorted, percentile)
-}
-
-// GetStats returns aggregated statistics. Mean, Min, Max, Sum, and Count are
-// exact lifetime values; Median, Variance, and Values are over the recent
-// sample window.
+// GetStats returns a snapshot of every statistic that has been recorded.
+//
+// The figures of one statistic belong together: they describe the statistic
+// as it was at one moment, even while other goroutines keep recording.
+//
+// A statistic is reported under its name. When several kinds share a name,
+// the first of them in the order counter, gauge, timing, histogram keeps the
+// plain name and each other one is reported under "name:kind". Should another
+// statistic bear that very name, the kind is appended once more.
 func (c *HistogramStatsCollector) GetStats() Stats {
-	out := make(Stats)
+	result := report{out: make(Stats)}
 
-	c.stats.Range(func(key, value any) bool {
-		k, ok := key.(string)
-		if !ok {
-			return true
-		}
+	c.counters.each(func(name string, state *cells) {
+		seen, _ := state.snapshot()
 
-		shard, ok := value.(*statShard)
-		if !ok {
-			return true
-		}
-
-		count := shard.count.Load()
-		if count == 0 {
-			return true
-		}
-
-		sum := shard.sum.Load()
-		minVal := shard.minV.Load()
-		maxVal := shard.maxV.Load()
-		sorted := shard.snapshotSorted()
-		mean := float64(sum) / float64(count)
-
-		out[k] = &Stat{
-			Mean:     mean,
-			Median:   medianOf(sorted),
-			Min:      minVal,
-			Max:      maxVal,
-			Values:   sorted,
-			Count:    int(count),
-			Sum:      sum,
-			Variance: varianceOf(sorted, mean),
-		}
-
-		return true
+		// The value of a counter is the sum of what was added to it.
+		result.add(name, describe(KindCounter, seen, seen.sum.clamped()))
 	})
 
-	return out
+	c.gauges.each(func(name string, state *cells) {
+		seen, latest := state.snapshot()
+
+		result.add(name, describe(KindGauge, seen, latest))
+	})
+
+	c.timings.each(func(name string, state *distribution) {
+		result.add(name, describeWindow(KindTiming, state.view(true)))
+	})
+
+	c.histograms.each(func(name string, state *distribution) {
+		result.add(name, describeWindow(KindHistogram, state.view(true)))
+	})
+
+	return result.finish()
 }
 
-// shard returns (and lazily creates) the statShard for a key. Hot path uses
-// sync.Map.Load to avoid the cache-line ping-pong of an RWMutex.RLock.
-func (c *HistogramStatsCollector) shard(key string) *statShard {
-	if existing, ok := c.stats.Load(key); ok {
-		shard, ok := existing.(*statShard)
-		if !ok {
-			panic(errCorruptStatsMap)
+// aggregateOf returns the aggregate of the statistic with the given name: of
+// the first kind, in the order counter, gauge, timing, histogram, that has
+// observations under it.
+func (c *HistogramStatsCollector) aggregateOf(name string) aggregate {
+	for _, kind := range []*registry[cells]{&c.counters, &c.gauges} {
+		state := kind.find(name)
+		if state == nil {
+			continue
 		}
 
-		return shard
+		if seen, _ := state.snapshot(); seen.count > 0 {
+			return seen
+		}
 	}
 
-	fresh := &statShard{samples: make([]int64, c.sampleCap)}
-	fresh.minV.Store(math.MaxInt64)
-	fresh.maxV.Store(math.MinInt64)
+	for _, kind := range []*registry[distribution]{&c.timings, &c.histograms} {
+		state := kind.find(name)
+		if state == nil {
+			continue
+		}
 
-	actual, _ := c.stats.LoadOrStore(key, fresh)
-
-	shard, ok := actual.(*statShard)
-	if !ok {
-		panic(errCorruptStatsMap)
+		if view := state.view(false); view.seen.count > 0 {
+			return view.seen
+		}
 	}
 
-	return shard
+	return aggregate{}
 }
 
-// errCorruptStatsMap signals a programming error: the stats sync.Map only
-// stores *statShard values; a failed assertion means an unrelated writer
-// has corrupted it.
-const errCorruptStatsMap = "histogramcollector: stats map contains non-*statShard value"
-
-// record is the hot path: atomic aggregate update + bounded ring write.
-//
-// The aggregates (count, sum, min, max) are always exact. The sample ring
-// buffer is best-effort: when samplesMu is contended we TryLock and drop the
-// sample silently. Under heavy concurrent recording this trades a fraction of
-// percentile fidelity (samples are skipped, not blocked) for stable hot-path
-// latency. Percentiles remain statistically meaningful because the dropped
-// samples are uniformly distributed across recorders.
-func (c *HistogramStatsCollector) record(key string, value int64) {
-	shard := c.shard(key)
-
-	shard.count.Add(1)
-	shard.sum.Add(value)
-
-	for {
-		cur := shard.minV.Load()
-		if value >= cur || shard.minV.CompareAndSwap(cur, value) {
-			break
+// windowOf returns, in ascending order, the samples of the window of the
+// timing with the given name or, when there is none, of the histogram with
+// that name.
+func (c *HistogramStatsCollector) windowOf(name string) []int64 {
+	for _, kind := range []*registry[distribution]{&c.timings, &c.histograms} {
+		state := kind.find(name)
+		if state == nil {
+			continue
 		}
+
+		samples := state.view(true).samples
+		if len(samples) == 0 {
+			continue
+		}
+
+		slices.Sort(samples)
+
+		return samples
 	}
 
-	for {
-		cur := shard.maxV.Load()
-		if value <= cur || shard.maxV.CompareAndSwap(cur, value) {
-			break
-		}
-	}
+	return nil
+}
 
-	if !shard.samplesMu.TryLock() {
+// report builds the snapshot GetStats returns.
+type report struct {
+	out Stats
+	// shadowed holds the statistics whose name a kind reported before them
+	// uses. It stays empty unless one name is recorded through several kinds.
+	shadowed []shadowedStat
+}
+
+// shadowedStat is a statistic that cannot be reported under its own name.
+type shadowedStat struct {
+	name     string
+	snapshot *Stat
+}
+
+// add reports a statistic under its name, or sets it aside when a kind added
+// before it holds that name. A nil statistic is one that has no observation
+// yet and is left out.
+func (r *report) add(name string, snapshot *Stat) {
+	if snapshot == nil {
 		return
 	}
 
-	shard.samples[shard.pos] = value
-	shard.pos = (shard.pos + 1) % len(shard.samples)
+	if _, taken := r.out[name]; taken {
+		r.shadowed = append(r.shadowed, shadowedStat{name: name, snapshot: snapshot})
 
-	if shard.written < len(shard.samples) {
-		shard.written++
+		return
 	}
 
-	shard.samplesMu.Unlock()
+	r.out[name] = snapshot
 }
 
-// medianOf returns the median of a sorted slice. Empty slice returns 0.
-func medianOf(sorted []int64) float64 {
-	n := len(sorted)
-	if n == 0 {
-		return 0
+// finish gives the statistics that were set aside a key of their own and
+// returns the snapshot.
+//
+// They are keyed only now, after every statistic that has its own name to
+// itself, so that none of those is pushed off its name by a key made up here.
+// They are taken in a fixed order, because the kinds are walked in an order
+// that changes from call to call and a key must not.
+func (r *report) finish() Stats {
+	slices.SortFunc(r.shadowed, func(a, b shadowedStat) int {
+		return cmp.Or(cmp.Compare(a.name, b.name), cmp.Compare(a.snapshot.Kind, b.snapshot.Kind))
+	})
+
+	for _, late := range r.shadowed {
+		key := late.name + kindSeparator + string(late.snapshot.Kind)
+
+		// Suffixing until the key is free keeps every statistic in the
+		// snapshot, even when another one is literally named "name:kind".
+		for {
+			if _, taken := r.out[key]; !taken {
+				break
+			}
+
+			key += kindSeparator + string(late.snapshot.Kind)
+		}
+
+		r.out[key] = late.snapshot
 	}
 
-	if n%2 == 1 {
-		return float64(sorted[n/2])
-	}
-
-	return float64(sorted[n/2-1]+sorted[n/2]) / 2
+	return r.out
 }
 
-// percentileOf returns the pth percentile of a sorted slice using
-// nearest-rank. Empty slice returns 0; p is clamped to [0, 1].
-func percentileOf(sorted []int64, percentile float64) float64 {
-	n := len(sorted)
-	if n == 0 {
-		return 0
+// describe turns an aggregate into the snapshot of a statistic that keeps no
+// sample window. It returns nil for an aggregate without observations.
+func describe(kind Kind, seen aggregate, value int64) *Stat {
+	if seen.count == 0 {
+		return nil
 	}
 
-	switch {
-	case percentile <= 0:
-		return float64(sorted[0])
-	case percentile >= 1:
-		return float64(sorted[n-1])
+	return &Stat{
+		Kind:  kind,
+		Value: value,
+		Mean:  seen.mean(),
+		Min:   seen.smallest,
+		Max:   seen.largest,
+		Count: countOf(seen),
+		Sum:   seen.sum.clamped(),
 	}
-
-	idx := int(float64(n) * percentile)
-	if idx >= n {
-		idx = n - 1
-	}
-
-	return float64(sorted[idx])
 }
 
-// varianceOf returns the population variance of values around mean.
-func varianceOf(values []int64, mean float64) float64 {
-	if len(values) == 0 {
-		return 0
+// describeWindow turns the view of a distribution into the snapshot of a
+// timing or of a histogram. It returns nil for a distribution without
+// samples.
+func describeWindow(kind Kind, view windowView) *Stat {
+	snapshot := describe(kind, view.seen, view.latest)
+	if snapshot == nil {
+		return nil
 	}
 
-	var acc float64
+	slices.Sort(view.samples)
 
-	for _, value := range values {
-		diff := float64(value) - mean
+	snapshot.Values = view.samples
+	snapshot.Median = medianOf(view.samples)
+	snapshot.Variance = varianceOf(view.samples)
 
-		acc += diff * diff
+	return snapshot
+}
+
+// countOf returns the number of observations of an aggregate as an int. The
+// count is an int64; on a platform whose int is narrower, a count that does
+// not fit is reported as the largest int.
+func countOf(seen aggregate) int {
+	count, err := converters.ToInt(seen.count)
+	if err != nil {
+		return math.MaxInt
 	}
 
-	return acc / float64(len(values))
+	return count
+}
+
+// negated returns -value. The opposite of the smallest int64 does not fit in
+// an int64, so it is taken to be the largest one.
+func negated(value int64) int64 {
+	if value == math.MinInt64 {
+		return math.MaxInt64
+	}
+
+	return -value
 }

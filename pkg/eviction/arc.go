@@ -165,10 +165,10 @@ func NewARCAlgorithm(capacity int) (*ARC, error) {
 	return &ARC{
 		capacity: capacity,
 		p:        0,
-		t1Idx:    make(map[string]*arcNode, capacity),
-		t2Idx:    make(map[string]*arcNode, capacity),
-		b1Idx:    make(map[string]*arcGhostNode, capacity),
-		b2Idx:    make(map[string]*arcGhostNode, capacity),
+		t1Idx:    make(map[string]*arcNode),
+		t2Idx:    make(map[string]*arcNode),
+		b1Idx:    make(map[string]*arcGhostNode),
+		b2Idx:    make(map[string]*arcGhostNode),
 	}, nil
 }
 

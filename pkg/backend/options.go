@@ -2,8 +2,6 @@ package backend
 
 import (
 	"github.com/redis/go-redis/v9"
-
-	"github.com/hyp3rd/hypercache/internal/libs/serializer"
 )
 
 // iConfigurableBackend is an interface that defines the methods that a backend should implement to be configurable.
@@ -12,9 +10,10 @@ type iConfigurableBackend interface {
 	setBackendCapacity(capacity int)
 }
 
-// setCapacity sets the `Capacity` field of the `InMemory` backend.
+// setCapacity sets the `Capacity` field of the `InMemory` backend. A
+// negative value is stored as given so that NewInMemory can reject it.
 func (inm *InMemory) setBackendCapacity(capacity int) {
-	inm.capacity = capacity
+	inm.capacity.Store(int64(capacity))
 }
 
 // setCapacity sets the `Capacity` field of the `Redis` backend.
@@ -53,18 +52,24 @@ func WithRedisClient[T Redis](client *redis.Client) Option[Redis] {
 	}
 }
 
-// WithKeysSetName is an option that sets the name of the set that holds the keys of the items in the cache.
+// WithKeysSetName names the cache's namespace: its items are stored under
+// "<name>:<key>". The option dates from when the backend kept a set of the
+// cache's keys under this name; it no longer does. WithRedisNamespace wins
+// when both are given.
+//
+// Deprecated: use WithRedisNamespace.
 func WithKeysSetName[T Redis](keysSetName string) Option[Redis] {
 	return func(backend *Redis) {
 		backend.keysSetName = keysSetName
 	}
 }
 
-// WithSerializer is an option that sets the serializer to use. The serializer is used to serialize and deserialize the items in the cache.
-//   - The default serializer is `serializer.MsgpackSerializer`.
-//   - The `serializer.JSONSerializer` can be used to serialize and deserialize the items in the cache as JSON.
-//   - The interface `serializer.ISerializer` can be implemented to use a custom serializer.
-func WithSerializer[T Redis](backendSerializer serializer.ISerializer) Option[Redis] {
+// WithSerializer sets the serializer for the values the backend does not
+// encode itself; see Serializer for which those are.
+//   - The default is NewJSONSerializer.
+//   - NewTypedJSONSerializer returns structs as the type they were stored as.
+//   - Any implementation of Serializer can be used.
+func WithSerializer[T Redis](backendSerializer Serializer) Option[Redis] {
 	return func(backend *Redis) {
 		backend.Serializer = backendSerializer
 	}
@@ -77,15 +82,20 @@ func WithRedisClusterClient[T RedisCluster](client *redis.ClusterClient) Option[
 	}
 }
 
-// WithClusterKeysSetName sets the name of the set for cluster backend keys.
+// WithClusterKeysSetName names the cache's namespace, as WithKeysSetName
+// does for the single-node backend. WithRedisClusterNamespace wins when
+// both are given.
+//
+// Deprecated: use WithRedisClusterNamespace.
 func WithClusterKeysSetName[T RedisCluster](keysSetName string) Option[RedisCluster] {
 	return func(backend *RedisCluster) {
 		backend.keysSetName = keysSetName
 	}
 }
 
-// WithClusterSerializer sets the serializer for the cluster backend.
-func WithClusterSerializer[T RedisCluster](ser serializer.ISerializer) Option[RedisCluster] {
+// WithClusterSerializer sets the serializer of the cluster backend, as
+// WithSerializer does for the single-node one.
+func WithClusterSerializer[T RedisCluster](ser Serializer) Option[RedisCluster] {
 	return func(backend *RedisCluster) {
 		backend.Serializer = ser
 	}

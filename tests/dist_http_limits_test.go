@@ -1,8 +1,11 @@
 package tests
 
 import (
+	"bytes"
+	"compress/gzip"
 	"context"
 	"errors"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -75,6 +78,99 @@ func TestDistHTTPServer_RejectsOversizedBody(t *testing.T) {
 	}
 }
 
+// gzipped returns plain compressed with gzip.
+func gzipped(tb testing.TB, plain string) *bytes.Buffer {
+	tb.Helper()
+
+	var compressed bytes.Buffer
+
+	zw := gzip.NewWriter(&compressed)
+
+	_, err := zw.Write([]byte(plain))
+	if err != nil {
+		tb.Fatalf("compress: %v", err)
+	}
+
+	err = zw.Close()
+	if err != nil {
+		tb.Fatalf("finish compressing: %v", err)
+	}
+
+	return &compressed
+}
+
+// TestDistHTTPServer_RejectsBodyThatInflatesPastTheLimit sends a write
+// that is small on the wire and large once decompressed. The limit on
+// request bodies has to hold for what the node ends up holding in memory,
+// not only for what crossed the network: otherwise a few kilobytes from a
+// peer make a node allocate without bound.
+func TestDistHTTPServer_RejectsBodyThatInflatesPastTheLimit(t *testing.T) {
+	t.Parallel()
+
+	const (
+		bodyLimit    = 64 << 10
+		inflatedSize = 8 << 20
+		key          = "inflated"
+	)
+
+	ctx := context.Background()
+
+	bi, err := backend.NewDistMemory(
+		ctx,
+		backend.WithDistNode("inflating-server", AllocatePort(t)),
+		backend.WithDistReplication(1),
+		backend.WithDistHTTPLimits(backend.DistHTTPLimits{BodyLimit: bodyLimit}),
+	)
+	if err != nil {
+		t.Fatalf("new dist memory: %v", err)
+	}
+
+	dm, ok := bi.(*backend.DistMemory)
+	if !ok {
+		t.Fatalf("expected *backend.DistMemory, got %T", bi)
+	}
+
+	StopOnCleanup(t, dm)
+
+	if !waitForHealth(ctx, "http://"+dm.LocalNodeAddr(), 5*time.Second) {
+		t.Fatal("dist HTTP server never came up")
+	}
+
+	// A well-formed write: were it decompressed in full it would be applied.
+	plain := `{"key":"` + key + `","value":"` + strings.Repeat("x", inflatedSize) + `","expiration":0,"version":1,"origin":"t"}`
+
+	compressed := gzipped(t, plain)
+	if compressed.Len() >= bodyLimit {
+		t.Fatalf("the compressed body is %d bytes, not under the %d-byte limit: the test would prove nothing", compressed.Len(), bodyLimit)
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://"+dm.LocalNodeAddr()+"/internal/set", compressed)
+	if err != nil {
+		t.Fatalf("build request: %v", err)
+	}
+
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Content-Encoding", "gzip")
+
+	client := &http.Client{Timeout: 5 * time.Second}
+
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatalf("do request: %v", err)
+	}
+
+	defer func() { _ = resp.Body.Close() }()
+
+	if resp.StatusCode < http.StatusBadRequest || resp.StatusCode >= http.StatusInternalServerError {
+		t.Fatalf("a body that inflates to %d bytes under a %d-byte limit was answered %d, want a refusal (4xx)",
+			inflatedSize, bodyLimit, resp.StatusCode)
+	}
+
+	if _, found := dm.Get(ctx, key); found {
+		t.Fatal("the write was applied although its body exceeded the limit once decompressed")
+	}
+}
+
 // TestDistHTTPClient_RejectsOversizedResponse verifies the dist HTTP
 // transport bounds inbound response bodies — a malicious or compromised
 // peer cannot OOM the requester via a giant payload.
@@ -100,7 +196,7 @@ func TestDistHTTPClient_RejectsOversizedResponse(t *testing.T) {
 		func(_ string) (string, bool) { return srv.URL, true },
 	)
 
-	_, err := transport.ListKeys(context.Background(), "ignored", "")
+	_, err := transport.ListKeys(context.Background(), "ignored", "", "", 10)
 	if err == nil {
 		t.Fatalf("expected ListKeys to fail when response exceeds limit, got nil")
 	}
@@ -195,6 +291,61 @@ func TestDistHTTPServer_StopRespectsCanceledContext(t *testing.T) {
 	// a second indicates ShutdownWithContext honored the ctx.
 	if elapsed > time.Second {
 		t.Errorf("Stop took %v with already-canceled ctx; expected sub-second exit", elapsed)
+	}
+}
+
+// TestDistHTTPServer_StopDoesNotWaitForConnectionsThatSentNothing opens a
+// connection to a node's peer port and sends nothing on it, which is what
+// an HTTP client does when it dials ahead of need and then finds another
+// connection free. Such a connection carries no request to finish, so it
+// must not hold the node's Stop: the server library alone would wait five
+// seconds from the moment the connection was accepted.
+func TestDistHTTPServer_StopDoesNotWaitForConnectionsThatSentNothing(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+
+	bi, err := backend.NewDistMemory(
+		ctx,
+		backend.WithDistNode("idle-conn", AllocatePort(t)),
+		backend.WithDistReplication(1),
+	)
+	if err != nil {
+		t.Fatalf("new dist memory: %v", err)
+	}
+
+	dm, ok := bi.(*backend.DistMemory)
+	if !ok {
+		t.Fatalf("expected *backend.DistMemory, got %T", bi)
+	}
+
+	StopOnCleanup(t, dm)
+
+	if !waitForHealth(ctx, "http://"+dm.LocalNodeAddr(), 5*time.Second) {
+		t.Fatal("dist HTTP server never came up")
+	}
+
+	var dialer net.Dialer
+
+	silent, err := dialer.DialContext(ctx, "tcp", dm.LocalNodeAddr())
+	if err != nil {
+		t.Fatalf("dial the peer port: %v", err)
+	}
+
+	defer func() { _ = silent.Close() }()
+
+	// Long enough for the server to have accepted the connection.
+	time.Sleep(50 * time.Millisecond)
+
+	start := time.Now()
+
+	err = dm.Stop(ctx)
+	if err != nil {
+		t.Fatalf("stop: %v", err)
+	}
+
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("Stop took %v with one connection open that never sent a request; it has nothing to wait for", elapsed)
 	}
 }
 

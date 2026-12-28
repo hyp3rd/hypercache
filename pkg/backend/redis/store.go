@@ -1,8 +1,6 @@
 package redis
 
 import (
-	"context"
-	"net"
 	"strings"
 
 	"github.com/hyp3rd/ewrap"
@@ -16,18 +14,15 @@ type Store struct {
 	Client *redis.Client
 }
 
-// New create redis store instance with given options and config
-// @param opts.
+// New creates a redis store from the given options.
+//
+// The options are handed to go-redis as they are. In particular the store
+// installs no dialer of its own: go-redis builds the connection from
+// DialTimeout and TLSConfig, so a TLS configuration is what makes the
+// connection encrypted, and credentials are only sent once the handshake
+// has completed.
 func New(opts ...Option) (*Store, error) {
-	// Setup redis client
 	opt := &redis.Options{
-		Dialer: func(ctx context.Context, network, addr string) (net.Conn, error) {
-			dialer := &net.Dialer{
-				Timeout: constants.RedisDialTimeout,
-			}
-
-			return dialer.DialContext(ctx, network, addr)
-		},
 		DB:           0,
 		MaxRetries:   constants.RedisClientMaxRetries,
 		DialTimeout:  constants.RedisDialTimeout,

@@ -1,19 +1,36 @@
 package client
 
 import (
-	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"strconv"
 	"time"
 )
 
-// BatchSetItem is one entry in a BatchSet call. Each item carries
-// its own TTL so callers can mix expiring and non-expiring writes
-// in a single batch — TTL <= 0 means no expiry, matching Set's
-// single-key semantics.
+const (
+	batchPutPath    = "/v1/cache/batch/put"
+	batchGetPath    = "/v1/cache/batch/get"
+	batchDeletePath = "/v1/cache/batch/delete"
+
+	msgAllItemsDraining = "the node is draining: it refused every item of the batch"
+
+	batchPutOpen  = `{"items":[`
+	batchPutClose = `]}`
+	// batchPutItemOverhead is room for what surrounds one item's key and
+	// value: the field names, the punctuation, a TTL of any length, and
+	// the escapes a key usually needs.
+	batchPutItemOverhead = 96
+
+	decimal = 10
+)
+
+// BatchSetItem is one entry in a BatchSet call. Each item carries its
+// own TTL, with the same meaning as in Set: zero or less means the
+// entry does not expire, and a positive TTL below one millisecond is
+// rounded up to one.
 type BatchSetItem struct {
 	Key   string
 	Value []byte
@@ -21,10 +38,8 @@ type BatchSetItem struct {
 }
 
 // BatchGetResult is the per-key result of a BatchGet call. Found
-// flags whether the key existed; Item carries the full envelope
-// when Found is true and is nil otherwise. The HTTP request itself
-// can succeed even when some keys are missing — partial misses are
-// the normal shape of a bulk-read call.
+// reports whether the key existed; Item carries the value and its
+// metadata when it did and is nil otherwise.
 type BatchGetResult struct {
 	Key   string
 	Found bool
@@ -32,30 +47,29 @@ type BatchGetResult struct {
 }
 
 // BatchPutResult is the per-key result of a BatchSet call. Stored
-// flags whether the item was written; Bytes / Owners are populated
-// on success. Err is non-nil when the per-item write failed (e.g.
-// the cluster was draining for that key's primary) and matches the
-// SDK's standard *StatusError shape so callers can errors.Is /
-// errors.As against the failure mode.
+// reports whether the item was written; Bytes and Owners are set when
+// it was.
+//
+// Err is nil for a stored item. For a refused one it holds the server's
+// reason as a *StatusError: match it with errors.Is against the
+// sentinels, or reach the code and message with errors.As.
 type BatchPutResult struct {
 	Key    string
 	Stored bool
 	Bytes  int
 	Owners []string
-	Err    *StatusError
+	Err    error
 }
 
 // BatchDeleteResult is the per-key result of a BatchDelete call.
-// Deleted flags whether the item was removed; on the cache's
-// idempotent-delete semantics, deleting a missing key is still
-// reported as Deleted=true (it's idempotent in REST terms — the
-// post-state is "key does not exist"). Err is non-nil only when
-// the cluster could not service the delete at all.
+// Deleted is true for a key that is gone afterwards, whether or not it
+// existed before. Err is nil for a deleted item and holds the server's
+// reason, as a *StatusError, for one it could not delete.
 type BatchDeleteResult struct {
 	Key     string
 	Deleted bool
 	Owners  []string
-	Err     *StatusError
+	Err     error
 }
 
 // --- wire shapes ---
@@ -80,17 +94,6 @@ type batchGetResultWire struct {
 type batchGetResponse struct {
 	Results []batchGetResultWire `json:"results"`
 	Node    string               `json:"node"`
-}
-
-type batchPutItemWire struct {
-	Key           string `json:"key"`
-	Value         string `json:"value"`
-	ValueEncoding string `json:"value_encoding,omitempty"`
-	TTLMs         int64  `json:"ttl_ms,omitempty"`
-}
-
-type batchPutRequest struct {
-	Items []batchPutItemWire `json:"items"`
 }
 
 type batchPutResultWire struct {
@@ -126,56 +129,47 @@ type batchDeleteResponse struct {
 
 // --- commands ---
 
-// BatchSet stores multiple key/value pairs in a single round-trip.
-// Each item's TTL is honored independently (TTL <= 0 = no expiry).
+// BatchSet stores several key/value pairs in one round trip.
 //
-// The returned slice mirrors items in order. Per-item failures
-// (cluster draining, oversize value, etc.) surface via the result's
-// Err field; the method itself returns nil error as long as the
-// HTTP call succeeded. Empty input is a no-op that returns an
-// empty slice and nil error.
+// The returned slice mirrors items in order. An item the server refused
+// carries its reason in Err while the call itself succeeds. The call
+// fails when the request as a whole did, which includes a node that is
+// draining: the batch then goes to another node, and only when every
+// node refuses does the call return an error, matching ErrDraining.
+//
+// Empty input sends nothing and returns an empty slice.
 func (c *Client) BatchSet(ctx context.Context, items []BatchSetItem) ([]BatchPutResult, error) {
 	if len(items) == 0 {
 		return []BatchPutResult{}, nil
 	}
 
-	body := batchPutRequest{Items: make([]batchPutItemWire, 0, len(items))}
-	for _, it := range items {
-		wire := batchPutItemWire{
-			Key:           it.Key,
-			Value:         base64.StdEncoding.EncodeToString(it.Value),
-			ValueEncoding: "base64",
-		}
-		if it.TTL > 0 {
-			wire.TTLMs = it.TTL.Milliseconds()
-		}
-
-		body.Items = append(body.Items, wire)
-	}
-
-	encoded, err := json.Marshal(body)
-	if err != nil {
-		return nil, fmt.Errorf("marshal batch set: %w", err)
-	}
-
-	resp, err := c.do(ctx, http.MethodPost, "/v1/cache/batch/put", bytes.NewReader(encoded), map[string]string{
-		"Content-Type": contentTypeJSON,
-	})
+	encoded, err := encodeBatchPut(items)
 	if err != nil {
 		return nil, err
 	}
 
-	defer closeBody(resp)
-
-	if resp.StatusCode != http.StatusOK {
-		return nil, classifyResponse(resp)
-	}
-
 	var out batchPutResponse
 
-	decodeErr := json.NewDecoder(resp.Body).Decode(&out)
-	if decodeErr != nil {
-		return nil, fmt.Errorf("decode batch set response: %w", decodeErr)
+	_, err = c.do(ctx, &request{
+		method:      http.MethodPost,
+		path:        batchPutPath,
+		body:        encoded,
+		hasBody:     true,
+		contentType: contentTypeJSON,
+		idempotent:  true,
+		inspect: func(answer []byte) error {
+			out = batchPutResponse{}
+
+			decodeErr := json.Unmarshal(answer, &out)
+			if decodeErr != nil {
+				return &terminalError{err: fmt.Errorf("decode batch set response: %w", decodeErr)}
+			}
+
+			return drainingBatch(len(out.Results), func(i int) string { return out.Results[i].Code })
+		},
+	})
+	if err != nil {
+		return nil, err
 	}
 
 	results := make([]BatchPutResult, 0, len(out.Results))
@@ -185,50 +179,45 @@ func (c *Client) BatchSet(ctx context.Context, items []BatchSetItem) ([]BatchPut
 			Stored: r.Stored,
 			Bytes:  r.Bytes,
 			Owners: r.Owners,
-			Err:    statusErrorFromBatch(r.Stored, r.Code, r.Error),
+			Err:    batchItemError(r.Stored, r.Code, r.Error),
 		})
 	}
 
 	return results, nil
 }
 
-// BatchGet fetches multiple keys in a single round-trip. Each
-// result carries a Found flag — true means the key was present
-// and Item is populated; false means the key was missing and Item
-// is nil. Missing keys are NOT errors at the call level; the HTTP
-// call succeeds and the per-key Found flag does the discrimination.
+// BatchGet fetches several keys in one round trip. Every requested key
+// gets a result; a key the cache does not hold has Found false and is
+// not an error.
 //
-// Empty input is a no-op that returns an empty slice and nil error.
+// Empty input sends nothing and returns an empty slice.
 func (c *Client) BatchGet(ctx context.Context, keys []string) ([]BatchGetResult, error) {
 	if len(keys) == 0 {
 		return []BatchGetResult{}, nil
 	}
 
-	body := batchGetRequest{Keys: keys}
-
-	encoded, err := json.Marshal(body)
+	encoded, err := json.Marshal(batchGetRequest{Keys: keys})
 	if err != nil {
 		return nil, fmt.Errorf("marshal batch get: %w", err)
 	}
 
-	resp, err := c.do(ctx, http.MethodPost, "/v1/cache/batch/get", bytes.NewReader(encoded), map[string]string{
-		"Content-Type": contentTypeJSON,
+	body, err := c.do(ctx, &request{
+		method:      http.MethodPost,
+		path:        batchGetPath,
+		body:        encoded,
+		hasBody:     true,
+		contentType: contentTypeJSON,
+		idempotent:  true,
 	})
 	if err != nil {
 		return nil, err
 	}
 
-	defer closeBody(resp)
-
-	if resp.StatusCode != http.StatusOK {
-		return nil, classifyResponse(resp)
-	}
-
 	var out batchGetResponse
 
-	decodeErr := json.NewDecoder(resp.Body).Decode(&out)
-	if decodeErr != nil {
-		return nil, fmt.Errorf("decode batch get response: %w", decodeErr)
+	err = json.Unmarshal(body, &out)
+	if err != nil {
+		return nil, fmt.Errorf("decode batch get response: %w", err)
 	}
 
 	results := make([]BatchGetResult, 0, len(out.Results))
@@ -249,43 +238,43 @@ func (c *Client) BatchGet(ctx context.Context, keys []string) ([]BatchGetResult,
 	return results, nil
 }
 
-// BatchDelete removes multiple keys in a single round-trip. Like
-// the single-key Delete, the operation is idempotent — deleting
-// missing keys is reported as Deleted=true. Err is non-nil only
-// when the cluster could not service the delete (draining,
-// internal error).
+// BatchDelete removes several keys in one round trip. A key that was
+// not there is reported as deleted, as with Delete. Per-item failures
+// and a draining node are handled as in BatchSet.
 //
-// Empty input is a no-op that returns an empty slice and nil error.
+// Empty input sends nothing and returns an empty slice.
 func (c *Client) BatchDelete(ctx context.Context, keys []string) ([]BatchDeleteResult, error) {
 	if len(keys) == 0 {
 		return []BatchDeleteResult{}, nil
 	}
 
-	body := batchDeleteRequest{Keys: keys}
-
-	encoded, err := json.Marshal(body)
+	encoded, err := json.Marshal(batchDeleteRequest{Keys: keys})
 	if err != nil {
 		return nil, fmt.Errorf("marshal batch delete: %w", err)
 	}
 
-	resp, err := c.do(ctx, http.MethodPost, "/v1/cache/batch/delete", bytes.NewReader(encoded), map[string]string{
-		"Content-Type": contentTypeJSON,
+	var out batchDeleteResponse
+
+	_, err = c.do(ctx, &request{
+		method:      http.MethodPost,
+		path:        batchDeletePath,
+		body:        encoded,
+		hasBody:     true,
+		contentType: contentTypeJSON,
+		idempotent:  true,
+		inspect: func(answer []byte) error {
+			out = batchDeleteResponse{}
+
+			decodeErr := json.Unmarshal(answer, &out)
+			if decodeErr != nil {
+				return &terminalError{err: fmt.Errorf("decode batch delete response: %w", decodeErr)}
+			}
+
+			return drainingBatch(len(out.Results), func(i int) string { return out.Results[i].Code })
+		},
 	})
 	if err != nil {
 		return nil, err
-	}
-
-	defer closeBody(resp)
-
-	if resp.StatusCode != http.StatusOK {
-		return nil, classifyResponse(resp)
-	}
-
-	var out batchDeleteResponse
-
-	decodeErr := json.NewDecoder(resp.Body).Decode(&out)
-	if decodeErr != nil {
-		return nil, fmt.Errorf("decode batch delete response: %w", decodeErr)
 	}
 
 	results := make([]BatchDeleteResult, 0, len(out.Results))
@@ -294,7 +283,7 @@ func (c *Client) BatchDelete(ctx context.Context, keys []string) ([]BatchDeleteR
 			Key:     r.Key,
 			Deleted: r.Deleted,
 			Owners:  r.Owners,
-			Err:     statusErrorFromBatch(r.Deleted, r.Code, r.Error),
+			Err:     batchItemError(r.Deleted, r.Code, r.Error),
 		})
 	}
 
@@ -303,11 +292,108 @@ func (c *Client) BatchDelete(ctx context.Context, keys []string) ([]BatchDeleteR
 
 // --- helpers ---
 
-// statusErrorFromBatch builds a *StatusError from a per-item batch
-// result's Code/Error fields. Returns nil when the per-item
-// operation succeeded — `success && code == ""` is the all-clear
-// shape. Callers carry the result back to user code unchanged.
-func statusErrorFromBatch(success bool, code, message string) *StatusError {
+// encodeBatchPut renders the batch-put request body.
+//
+// It writes the JSON by hand into one buffer of the final size and
+// encodes each value straight into it. Going through the wire structs
+// would hold every value three times over on the way: as a base64
+// string, inside the marshaler's growing buffer, and in the result.
+func encodeBatchPut(items []BatchSetItem) ([]byte, error) {
+	size := len(batchPutOpen) + len(batchPutClose)
+	for _, it := range items {
+		size += batchPutItemOverhead + len(it.Key) + base64.StdEncoding.EncodedLen(len(it.Value))
+	}
+
+	out := make([]byte, 0, size)
+
+	out = append(out, batchPutOpen...)
+
+	for i, it := range items {
+		if i > 0 {
+			out = append(out, ',')
+		}
+
+		out = append(out, `{"key":`...)
+
+		var err error
+
+		out, err = appendJSONString(out, it.Key)
+		if err != nil {
+			return nil, err
+		}
+
+		out = append(out, `,"value":"`...)
+		out = base64.StdEncoding.AppendEncode(out, it.Value)
+		out = append(out, `","value_encoding":"base64"`...)
+
+		millis := ttlMillis(it.TTL)
+		if millis > 0 {
+			out = append(out, `,"ttl_ms":`...)
+			out = strconv.AppendInt(out, millis, decimal)
+		}
+
+		out = append(out, '}')
+	}
+
+	return append(out, batchPutClose...), nil
+}
+
+// appendJSONString appends s to dst as a JSON string. A key is nearly
+// always printable ASCII, which JSON takes as it is between quotes.
+// Anything else goes through the JSON encoder, so that the escaping
+// rules have one implementation.
+func appendJSONString(dst []byte, s string) ([]byte, error) {
+	if needsNoEscape(s) {
+		dst = append(dst, '"')
+		dst = append(dst, s...)
+
+		return append(dst, '"'), nil
+	}
+
+	quoted, err := json.Marshal(s)
+	if err != nil {
+		return nil, fmt.Errorf("marshal batch set key: %w", err)
+	}
+
+	return append(dst, quoted...), nil
+}
+
+// needsNoEscape reports whether s is printable ASCII without the two
+// characters JSON escapes inside a string.
+func needsNoEscape(s string) bool {
+	for i := range len(s) {
+		c := s[i]
+		if c < ' ' || c > '~' || c == '"' || c == '\\' {
+			return false
+		}
+	}
+
+	return true
+}
+
+// drainingBatch reports a batch answer in which the node refused every
+// item as draining. Such a node took nothing, exactly as if it had
+// answered 503 to the whole request, so the answer is turned into that
+// failure and the batch goes to another node.
+func drainingBatch(count int, code func(i int) string) error {
+	if count == 0 {
+		return nil
+	}
+
+	for i := range count {
+		if code(i) != codeDraining {
+			return nil
+		}
+	}
+
+	return &StatusError{HTTPStatus: http.StatusServiceUnavailable, Code: codeDraining, Message: msgAllItemsDraining}
+}
+
+// batchItemError builds the error of one batch item from its code and
+// message, or returns nil for an item that went through. The return
+// type is error, not *StatusError, so that a successful item yields a
+// nil error value and not a nil pointer wrapped in a non-nil one.
+func batchItemError(success bool, code, message string) error {
 	if success && code == "" {
 		return nil
 	}
@@ -316,24 +402,19 @@ func statusErrorFromBatch(success bool, code, message string) *StatusError {
 		return nil
 	}
 
-	// Map the canonical batch Code values back to HTTP status so the
-	// resulting *StatusError honors errors.Is the same way a top-
-	// level call's StatusError does. The batch wire only carries
-	// BAD_REQUEST / DRAINING / INTERNAL today; future codes get
-	// passed through with HTTPStatus=0 and rely on Code alone.
+	// The batch wire carries a code and no status. The status the same
+	// failure has on the single-key routes is filled in, so the error
+	// reads like theirs; an unknown code keeps a zero status.
 	var status int
 
 	switch code {
-	case "BAD_REQUEST":
+	case codeBadRequest:
 		status = http.StatusBadRequest
-	case "DRAINING":
+	case codeDraining, codeQuorumFailed, codeClusterTooSmall:
 		status = http.StatusServiceUnavailable
-	case "INTERNAL":
+	case codeInternal:
 		status = http.StatusInternalServerError
 	default:
-		// Unknown code from the wire: leave HTTPStatus zero and let
-		// callers match on Code alone (or string-compare Message for
-		// unstable failure modes the codebook doesn't cover).
 		status = 0
 	}
 
@@ -344,10 +425,8 @@ func statusErrorFromBatch(success bool, code, message string) *StatusError {
 	}
 }
 
-// itemFromBatchGet lifts a batchGetResultWire into the public Item
-// shape, decoding the base64 value and threading the response-level
-// node ID through. Reuses decodeEnvelopeValue from the single-key
-// path for consistency.
+// itemFromBatchGet lifts a batch-get result into the public Item,
+// decoding the value and filling in the node that answered.
 func itemFromBatchGet(r batchGetResultWire, node string) (*Item, error) {
 	value, err := decodeEnvelopeValue(itemEnvelope{
 		Value:         r.Value,

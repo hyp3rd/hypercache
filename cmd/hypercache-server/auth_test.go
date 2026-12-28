@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/goccy/go-json"
 	fiber "github.com/gofiber/fiber/v3"
 
 	"github.com/hyp3rd/hypercache"
@@ -44,7 +45,7 @@ func newAuthedServer(t *testing.T, policy httpauth.Policy) *fiber.App {
 
 	t.Cleanup(func() { _ = hc.Stop(context.Background()) })
 
-	app := fiber.New()
+	app := newTestApp()
 	registerClientRoutes(app, policy, &nodeContext{hc: hc, nodeID: "auth-test-node"})
 
 	return app
@@ -191,62 +192,114 @@ func TestBearerAuth_OpenWhenTokenEmpty(t *testing.T) {
 	}
 }
 
-// TestBearerAuth_PublicRoutes guarantees that the auth-free meta
-// endpoints — /healthz and /v1/openapi.yaml — stay reachable even
-// when a token is configured. K8s liveness probes and the
+// readOnlyToken is the bearer of an identity granted the read scope only.
+const readOnlyToken = "ro-token"
+
+// concretePath turns a route pattern into a path a request can use.
+func concretePath(pattern string) string {
+	return strings.ReplaceAll(pattern, ":key", "k")
+}
+
+// TestBearerAuth_PublicRoutes guarantees that the routes the table
+// marks public - the probes and the API description - stay reachable
+// without credentials when a token is configured. K8s probes and the
 // self-describing spec endpoint must never require credentials.
 func TestBearerAuth_PublicRoutes(t *testing.T) {
 	t.Parallel()
 
 	app := newAuthedServer(t, singleTokenPolicy("s3cret-token"))
+	public := 0
 
-	publicRoutes := []string{"/healthz", "/v1/openapi.yaml"}
-	for _, route := range publicRoutes {
-		t.Run(route, func(t *testing.T) {
+	for _, route := range clientRoutes() {
+		if route.scope != "" {
+			continue
+		}
+
+		public++
+
+		t.Run(route.method+" "+route.path, func(t *testing.T) {
 			t.Parallel()
 
-			got := authRequest(t, app, http.MethodGet, route, "")
+			got := authRequest(t, app, route.method, concretePath(route.path), "")
 			if got != http.StatusOK {
-				t.Fatalf("public route %s: status %d, want 200", route, got)
+				t.Fatalf("public route %s: status %d, want 200", route.path, got)
 			}
 		})
 	}
+
+	if public == 0 {
+		t.Fatal("the route table lists no public route; probes would need credentials")
+	}
 }
 
-// TestBearerAuth_AllProtectedRoutes asserts the auth wrapper fires
-// for every cache and batch endpoint, not just /v1/owners. A bare
-// route table here catches regressions where a new route gets added
-// to registerClientRoutes without auth — the OpenAPI drift test
-// covers documentation drift, this covers wiring drift.
+// TestBearerAuth_AllProtectedRoutes asserts that every route the table
+// gives a scope refuses a caller without credentials. It walks the
+// table the server registers its routes from, so a route added there is
+// covered without anyone remembering to list it here.
 func TestBearerAuth_AllProtectedRoutes(t *testing.T) {
 	t.Parallel()
 
 	app := newAuthedServer(t, singleTokenPolicy("s3cret-token"))
+	protected := 0
 
-	protected := []struct {
-		method string
-		path   string
-	}{
-		{http.MethodPut, pathCacheKey},
-		{http.MethodGet, pathCacheKey},
-		{http.MethodHead, pathCacheKey},
-		{http.MethodDelete, pathCacheKey},
-		{http.MethodGet, "/v1/owners/k"},
-		{http.MethodGet, "/v1/me"},
-		{http.MethodPost, "/v1/cache/batch/get"},
-		{http.MethodPost, "/v1/cache/batch/put"},
-		{http.MethodPost, "/v1/cache/batch/delete"},
-	}
+	for _, route := range clientRoutes() {
+		if route.scope == "" {
+			continue
+		}
 
-	for _, route := range protected {
+		protected++
+
 		t.Run(route.method+" "+route.path, func(t *testing.T) {
 			t.Parallel()
 
-			got := authRequest(t, app, route.method, route.path, "")
+			got := authRequest(t, app, route.method, concretePath(route.path), "")
 			if got != http.StatusUnauthorized {
 				t.Fatalf("expected 401 without token, got %d", got)
 			}
 		})
+	}
+
+	if protected == 0 {
+		t.Fatal("the route table lists no protected route")
+	}
+}
+
+// TestScope_EveryWriteRouteNeedsWriteScope walks the table again with a
+// read-only token: read routes answer, and no route that changes data
+// lets it through.
+func TestScope_EveryWriteRouteNeedsWriteScope(t *testing.T) {
+	t.Parallel()
+
+	policy := httpauth.Policy{
+		Tokens: []httpauth.TokenIdentity{
+			{ID: "ro", Token: readOnlyToken, Scopes: []httpauth.Scope{httpauth.ScopeRead}},
+		},
+	}
+
+	app := newAuthedServer(t, policy)
+
+	for _, route := range clientRoutes() {
+		if route.scope != httpauth.ScopeWrite {
+			continue
+		}
+
+		t.Run(route.method+" "+route.path, func(t *testing.T) {
+			t.Parallel()
+
+			got := authRequest(t, app, route.method, concretePath(route.path), "Bearer "+readOnlyToken)
+			if got != http.StatusForbidden {
+				t.Fatalf("a read-only token got %d on a write route, want 403", got)
+			}
+		})
+	}
+
+	// Every method that changes data must be behind the write scope.
+	for _, route := range clientRoutes() {
+		mutating := route.method == http.MethodPut || route.method == http.MethodDelete ||
+			(route.method == http.MethodPost && !strings.HasSuffix(route.path, "/batch/get"))
+		if mutating && route.scope != httpauth.ScopeWrite {
+			t.Errorf("%s %s changes data but requires scope %q", route.method, route.path, route.scope)
+		}
 	}
 }
 
@@ -262,12 +315,12 @@ func TestScope_ReadOnlyToken(t *testing.T) {
 
 	policy := httpauth.Policy{
 		Tokens: []httpauth.TokenIdentity{
-			{ID: "ro", Token: "ro-token", Scopes: []httpauth.Scope{httpauth.ScopeRead}},
+			{ID: "ro", Token: readOnlyToken, Scopes: []httpauth.Scope{httpauth.ScopeRead}},
 		},
 	}
 
 	app := newAuthedServer(t, policy)
-	authHeader := "Bearer ro-token"
+	authHeader := "Bearer " + readOnlyToken
 
 	cases := []struct {
 		method string
@@ -306,7 +359,7 @@ func TestScope_MultipleIdentities(t *testing.T) {
 
 	policy := httpauth.Policy{
 		Tokens: []httpauth.TokenIdentity{
-			{ID: "ro", Token: "ro-token", Scopes: []httpauth.Scope{httpauth.ScopeRead}},
+			{ID: "ro", Token: readOnlyToken, Scopes: []httpauth.Scope{httpauth.ScopeRead}},
 			{ID: "rw", Token: "rw-token", Scopes: []httpauth.Scope{httpauth.ScopeRead, httpauth.ScopeWrite}},
 		},
 	}
@@ -320,9 +373,9 @@ func TestScope_MultipleIdentities(t *testing.T) {
 		token  string
 		want   int
 	}{
-		{"ro reads", http.MethodGet, "/v1/owners/k", "ro-token", http.StatusOK},
+		{"ro reads", http.MethodGet, "/v1/owners/k", readOnlyToken, http.StatusOK},
 		{"rw reads", http.MethodGet, "/v1/owners/k", "rw-token", http.StatusOK},
-		{"ro writes (forbidden)", http.MethodPut, pathCacheKey, "ro-token", http.StatusForbidden},
+		{"ro writes (forbidden)", http.MethodPut, pathCacheKey, readOnlyToken, http.StatusForbidden},
 		{"rw writes", http.MethodPut, pathCacheKey, "rw-token", http.StatusOK},
 	}
 
@@ -335,5 +388,56 @@ func TestScope_MultipleIdentities(t *testing.T) {
 				t.Fatalf("got %d, want %d", got, tc.want)
 			}
 		})
+	}
+}
+
+// A request the auth layer turns away is answered in the API's error
+// shape with a code of its own, as the API description says. It used to
+// carry the code of a malformed request, which left a client unable to
+// tell "log in" from "fix your request".
+func TestAuth_RejectionsCarryTheErrorEnvelope(t *testing.T) {
+	t.Parallel()
+
+	const readOnlyToken = "envelope-read-only"
+
+	app := newAuthedServer(t, httpauth.Policy{
+		Tokens: []httpauth.TokenIdentity{
+			{ID: "ro", Token: readOnlyToken, Scopes: []httpauth.Scope{httpauth.ScopeRead}},
+		},
+	})
+
+	cases := []struct {
+		name       string
+		method     string
+		headers    map[string]string
+		wantStatus int
+		wantCode   string
+	}{
+		{"no credential", http.MethodGet, nil, http.StatusUnauthorized, codeUnauthorized},
+		{"unknown token", http.MethodGet, map[string]string{"Authorization": "Bearer nope"}, http.StatusUnauthorized, codeUnauthorized},
+		{
+			"token without the scope", http.MethodPut,
+			map[string]string{"Authorization": "Bearer " + readOnlyToken},
+			http.StatusForbidden, codeForbidden,
+		},
+	}
+
+	for _, tc := range cases {
+		res := doRequest(t, app, tc.method, pathCacheKey, "", tc.headers)
+
+		var envelope errorResponse
+
+		err := json.Unmarshal([]byte(res.body), &envelope)
+		if err != nil {
+			t.Fatalf("%s: body %q is not the error envelope: %v", tc.name, res.body, err)
+		}
+
+		if res.status != tc.wantStatus || envelope.Code != tc.wantCode || envelope.Error == "" {
+			t.Errorf("%s: got %d %+v, want %d with code %s", tc.name, res.status, envelope, tc.wantStatus, tc.wantCode)
+		}
+
+		if !strings.HasPrefix(res.contentType, "application/json") {
+			t.Errorf("%s: content type %q, want JSON", tc.name, res.contentType)
+		}
 	}
 }

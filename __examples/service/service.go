@@ -1,3 +1,5 @@
+// Command service uses a cache through the Service interface, wrapped
+// with the logging and stats middleware.
 package main
 
 import (
@@ -7,39 +9,35 @@ import (
 	"os"
 
 	"github.com/hyp3rd/hypercache"
-	"github.com/hyp3rd/hypercache/internal/constants"
 	"github.com/hyp3rd/hypercache/pkg/middleware"
 )
 
 const (
 	cacheCapacity = 10
+	timeoutFactor = 2
 )
 
 func main() {
-	var svc hypercache.Service
-
-	ctx, cancel := context.WithTimeout(context.Background(), constants.DefaultTimeout*2)
+	ctx, cancel := context.WithTimeout(context.Background(), timeoutFactor*hypercache.DefaultTimeout)
 	defer cancel()
 
 	hyperCache, err := hypercache.NewInMemoryWithDefaults(ctx, cacheCapacity)
-	defer hyperCache.Stop(ctx)
-
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 
 		return
 	}
-	// assign statsCollector of the backend to use it in middleware
-	statsCollector := hyperCache.StatsCollector
-	svc = hyperCache
 
-	// Example of using zap logger from uber
+	// The middleware that records statistics writes to the collector the
+	// cache already uses.
+	statsCollector := hyperCache.StatsCollector
+
+	// Any logger with a Printf method will do; this is the standard one.
 	logger := log.Default()
 
-	// apply middleware in the same order as you want to execute them
-	svc = hypercache.ApplyMiddleware(
-		svc,
-		// middleware.YourMiddleware,
+	// Middleware runs in the order it is listed.
+	svc := hypercache.ApplyMiddleware(
+		hypercache.Service(hyperCache),
 		func(next hypercache.Service) hypercache.Service {
 			return middleware.NewLoggingMiddleware(next, logger)
 		},
@@ -48,26 +46,40 @@ func main() {
 		},
 	)
 
-	err = svc.Set(ctx, "key string", "value any", 0)
+	// Stopping the service stops the cache behind it.
+	defer func() {
+		stopErr := svc.Stop(ctx)
+		if stopErr != nil {
+			fmt.Fprintln(os.Stderr, stopErr)
+		}
+	}()
+
+	err = writeAndRead(ctx, svc)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
+	}
+}
 
-		return
+// writeAndRead runs a few operations through the service.
+func writeAndRead(ctx context.Context, svc hypercache.Service) error {
+	err := svc.Set(ctx, "key string", "value any", 0)
+	if err != nil {
+		return err
 	}
 
-	key, ok := svc.Get(ctx, "key string")
+	value, ok := svc.Get(ctx, "key string")
 	if !ok {
 		fmt.Fprintln(os.Stdout, "key not found")
 
-		return
+		return nil
 	}
 
-	fmt.Fprintln(os.Stdout, key)
+	fmt.Fprintln(os.Stdout, value)
 
-	for i := range 10 {
-		err := svc.Set(ctx, fmt.Sprintf("key%v", i), fmt.Sprintf("val%v", i), 0)
+	for i := range cacheCapacity {
+		err = svc.Set(ctx, fmt.Sprintf("key%v", i), fmt.Sprintf("val%v", i), 0)
 		if err != nil {
-			fmt.Fprintln(os.Stderr, err)
+			return err
 		}
 	}
 
@@ -80,24 +92,12 @@ func main() {
 		fmt.Fprintln(os.Stdout, k, v)
 	}
 
-	val, err := svc.GetOrSet(ctx, "key9999", "val9999", 0)
+	stored, err := svc.GetOrSet(ctx, "key9999", "val9999", 0)
 	if err != nil {
-		fmt.Fprintln(os.Stderr, err)
-
-		return
+		return err
 	}
 
-	fmt.Fprintln(os.Stdout, val)
+	fmt.Fprintln(os.Stdout, stored)
 
-	err = svc.Remove(ctx, "key9999", "key1")
-	if err != nil {
-		fmt.Fprintln(os.Stderr, err)
-	}
-
-	// defer func() {
-	// 	err := svc.Stop(ctx)
-	// 	if err != nil {
-	// 		fmt.Fprintln(os.Stderr, err)
-	// 	}
-	// }()
+	return svc.Remove(ctx, "key9999", "key1")
 }

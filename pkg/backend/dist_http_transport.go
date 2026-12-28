@@ -5,12 +5,14 @@ import (
 	"compress/gzip"
 	"context"
 	"crypto/tls"
+	"errors"
 	"io"
 	"net"
 	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/goccy/go-json"
@@ -36,6 +38,15 @@ type DistHTTPTransport struct {
 	// which Set request bodies are gzip-compressed. <=0 disables —
 	// matches the pre-Phase-B wire format byte-for-byte.
 	compressionThreshold int
+	// gzipWriters recycles compressors. A gzip.Writer carries about a
+	// megabyte of state, far more than the bodies it is used on, so one
+	// per request made compression cost more memory than it saved
+	// bandwidth.
+	gzipWriters sync.Pool
+	// scheme is how a peer known only by its address is dialed (Join):
+	// https when the transport carries a TLS configuration, http
+	// otherwise. Peers known by ID go through baseURLFn.
+	scheme string
 }
 
 const statusThreshold = 300
@@ -60,7 +71,15 @@ const (
 	peerIdleDenominator = 4
 )
 
-var errGetResponseWithoutItem = ewrap.New("forward get: response marked found carries no item")
+var (
+	errGetResponseWithoutItem = ewrap.New("forward get: response marked found carries no item")
+	errEmptyPeerAddress       = ewrap.New("join: empty peer address")
+)
+
+const (
+	schemeHTTP  = "http"
+	schemeHTTPS = "https"
+)
 
 // newPeerHTTPClient builds the HTTP client the dist transport uses to
 // talk to peers. It owns its transport instead of borrowing the
@@ -112,6 +131,7 @@ func NewDistHTTPTransport(timeout time.Duration, resolver func(string) (string, 
 		client:        newPeerHTTPClient(DistHTTPLimits{ClientTimeout: timeout}.withDefaults()),
 		baseURLFn:     resolver,
 		respBodyLimit: defaultDistHTTPResponseLimit,
+		scheme:        schemeHTTP,
 	}
 }
 
@@ -134,12 +154,18 @@ func NewDistHTTPTransportWithLimits(limits DistHTTPLimits, resolver func(string)
 func NewDistHTTPTransportWithAuth(limits DistHTTPLimits, auth DistHTTPAuth, resolver func(string) (string, bool)) *DistHTTPTransport {
 	limits = limits.withDefaults()
 
+	scheme := schemeHTTP
+	if limits.TLSConfig != nil {
+		scheme = schemeHTTPS
+	}
+
 	return &DistHTTPTransport{
 		client:               newPeerHTTPClient(limits),
 		baseURLFn:            resolver,
 		respBodyLimit:        limits.ResponseLimit,
 		auth:                 auth,
 		compressionThreshold: limits.CompressionThreshold,
+		scheme:               scheme,
 	}
 }
 
@@ -251,15 +277,16 @@ func (t *DistHTTPTransport) ForwardGet(ctx context.Context, nodeID, key string) 
 	body := t.limitedBody(resp)
 	defer drainBody(body)
 
-	if resp.StatusCode == http.StatusNotFound {
+	switch resp.StatusCode {
+	case http.StatusOK:
+		return decodeGetBody(body, key)
+	case http.StatusNotFound:
 		return nil, false, sentinel.ErrBackendNotFound
-	}
-
-	if resp.StatusCode != http.StatusOK {
+	case http.StatusServiceUnavailable:
+		return nil, false, sentinel.ErrNodeCatchingUp
+	default:
 		return nil, false, ewrap.Newf("forward get status %d", resp.StatusCode)
 	}
-
-	return decodeGetBody(body, key)
 }
 
 // decodeGetBody decodes an internal read response in one pass: a live
@@ -335,9 +362,11 @@ func (t *DistHTTPTransport) ForwardRemove(
 	return nil
 }
 
-// Health performs a health probe against a remote node.
+// Health probes a remote node on its peer-liveness route and checks that
+// the node that answered is the one asked for. The route answers while
+// the node drains, so a node on its way out is not reported as failing.
 func (t *DistHTTPTransport) Health(ctx context.Context, nodeID string) error {
-	hreq, err := t.newNodeRequest(ctx, http.MethodGet, nodeID, "/health", nil, nil)
+	hreq, err := t.newNodeRequest(ctx, http.MethodGet, nodeID, "/internal/ping", nil, nil)
 	if err != nil {
 		return ewrap.Wrap(err, errMsgNewRequest)
 	}
@@ -347,14 +376,28 @@ func (t *DistHTTPTransport) Health(ctx context.Context, nodeID string) error {
 		return err
 	}
 
-	defer drainBody(t.limitedBody(resp))
+	body := t.limitedBody(resp)
+	defer drainBody(body)
 
 	if resp.StatusCode == http.StatusNotFound {
-		return sentinel.ErrBackendNotFound
+		// A node running a release without the ping route: fall back to
+		// the route it does serve.
+		return t.legacyHealth(ctx, nodeID)
 	}
 
 	if resp.StatusCode >= statusThreshold {
-		return ewrap.Newf("health status %d", resp.StatusCode)
+		return ewrap.Newf("ping status %d", resp.StatusCode)
+	}
+
+	var ping httpPingResponse
+
+	err = readAndUnmarshal(body, &ping)
+	if err != nil {
+		return err
+	}
+
+	if ping.ID != "" && ping.ID != nodeID {
+		return ewrap.Newf("ping: node %q answered at the address of %q", ping.ID, nodeID)
 	}
 
 	return nil
@@ -391,184 +434,123 @@ func (t *DistHTTPTransport) IndirectHealth(ctx context.Context, relayNodeID, tar
 	return nil
 }
 
-// Gossip pushes a member-list snapshot to the target's
-// `/internal/gossip` endpoint. The receiver merges via
-// higher-incarnation-wins and may self-refute if the snapshot
-// claims it's suspect — see acceptGossip + refuteIfSuspected.
-//
-// The body is a JSON array of GossipMember; the wire shape is
-// stable (separate type from cluster.Node) so the cluster
-// package can add internal fields without breaking peers running
-// older binaries.
-func (t *DistHTTPTransport) Gossip(ctx context.Context, targetNodeID string, members []GossipMember) error {
-	payload, err := json.Marshal(members)
+// Gossip sends the members to the target's `/internal/gossip` route and
+// returns the members the target answers with.
+func (t *DistHTTPTransport) Gossip(ctx context.Context, targetNodeID string, members []GossipMember) ([]GossipMember, error) {
+	base, err := t.nodeBase(targetNodeID)
 	if err != nil {
-		return ewrap.Wrap(err, "marshal gossip payload")
+		return nil, ewrap.Wrap(err, errMsgNewRequest)
 	}
 
-	hreq, err := t.newNodeRequest(ctx, http.MethodPost, targetNodeID, "/internal/gossip",
-		nil, bytes.NewReader(payload))
+	return t.exchangeMembers(ctx, base, members)
+}
+
+// Join is Gossip sent to an address instead of a known member.
+func (t *DistHTTPTransport) Join(ctx context.Context, address string, members []GossipMember) ([]GossipMember, error) {
+	if address == "" {
+		return nil, errEmptyPeerAddress
+	}
+
+	base, err := parseBaseURL(t.scheme+"://"+address, address)
 	if err != nil {
-		return ewrap.Wrap(err, errMsgNewRequest)
+		return nil, ewrap.Wrap(err, errMsgNewRequest)
+	}
+
+	return t.exchangeMembers(ctx, base, members)
+}
+
+// Sync posts one anti-entropy step to the node's `/internal/sync` route.
+func (t *DistHTTPTransport) Sync(ctx context.Context, nodeID string, req *SyncRequest) (*SyncResponse, error) {
+	payload, err := json.Marshal(toWireSyncRequest(req))
+	if err != nil {
+		return nil, ewrap.Wrap(err, "marshal sync request")
+	}
+
+	hreq, err := t.newNodeRequest(ctx, http.MethodPost, nodeID, "/internal/sync", nil, bytes.NewReader(payload))
+	if err != nil {
+		return nil, ewrap.Wrap(err, errMsgNewRequest)
 	}
 
 	hreq.Header.Set("Content-Type", "application/json")
 
 	resp, err := t.doTrusted(hreq)
 	if err != nil {
-		return err
-	}
-
-	defer drainBody(t.limitedBody(resp))
-
-	if resp.StatusCode == http.StatusNotFound {
-		return sentinel.ErrBackendNotFound
-	}
-
-	if resp.StatusCode >= statusThreshold {
-		return ewrap.Newf("gossip status %d", resp.StatusCode)
-	}
-
-	return nil
-}
-
-// FetchMerkle retrieves a Merkle tree snapshot from a remote node.
-func (t *DistHTTPTransport) FetchMerkle(ctx context.Context, nodeID string) (*MerkleTree, error) {
-	if t == nil {
-		return nil, errNoTransport
-	}
-
-	hreq, err := t.newNodeRequest(ctx, http.MethodGet, nodeID, "/internal/merkle", nil, nil)
-	if err != nil {
-		return nil, ewrap.Wrap(err, errMsgNewRequest)
-	}
-
-	resp, err := t.doTrusted(hreq)
-	if err != nil {
 		return nil, err
 	}
 
-	respBody := t.limitedBody(resp)
-	defer drainBody(respBody)
+	body := t.limitedBody(resp)
+	defer drainBody(body)
 
 	if resp.StatusCode == http.StatusNotFound {
 		return nil, sentinel.ErrBackendNotFound
 	}
 
 	if resp.StatusCode >= statusThreshold {
-		return nil, ewrap.Newf("fetch merkle status %d", resp.StatusCode)
+		errBody, _ := io.ReadAll(io.LimitReader(body, errBodySnippetBytes))
+
+		return nil, ewrap.Newf("sync %s status %d body %s", req.Op, resp.StatusCode, string(errBody))
 	}
 
-	var body struct {
-		Root       []byte   `json:"root"`
-		LeafHashes [][]byte `json:"leaf_hashes"`
-		ChunkSize  int      `json:"chunk_size"`
-	}
+	var wire httpSyncResponseIn
 
-	err = readAndUnmarshal(respBody, &body)
+	err = readAndUnmarshal(body, &wire)
 	if err != nil {
 		return nil, err
 	}
 
-	return &MerkleTree{Root: body.Root, LeafHashes: body.LeafHashes, ChunkSize: body.ChunkSize}, nil
+	return wire.toSyncResponse(time.Now())
 }
 
-// ListKeys returns keys held on a remote node, optionally filtered
-// by `pattern` (forwarded server-side as the `q` query parameter on
-// `/internal/keys`). An empty pattern returns the full key set
-// (expensive; used for tests / anti-entropy fallback). Patterns
-// containing glob metacharacters (* ? [) are matched server-side
-// via path.Match; non-glob patterns are treated as prefix.
+// ListKeys asks a node for one page of its matching keys: the ones that
+// sort after `after`, at most limit of them. The node filters, orders
+// and cuts the page itself (`GET /internal/keys/after`), so one call
+// carries one page whatever the node holds.
 //
-// Walks the cursor-paginated `/internal/keys` endpoint to assemble
-// the full result. Callers that need to bound the result-set size
-// should layer their own cap on top.
-func (t *DistHTTPTransport) ListKeys(ctx context.Context, nodeID, pattern string) ([]string, error) {
-	var (
-		all    []string
-		cursor string
-	)
+// A node of an earlier version does not serve the route and answers 404;
+// the caller reports it among the nodes that did not answer.
+func (t *DistHTTPTransport) ListKeys(ctx context.Context, nodeID, pattern, after string, limit int) (KeyPage, error) {
+	query := url.Values{"limit": {strconv.Itoa(limit)}}
 
-	const safetyLimit = 1024 // upper bound to prevent infinite loop on a buggy server
-
-	for range safetyLimit {
-		page, err := t.listKeysPage(ctx, nodeID, cursor, pattern)
-		if err != nil {
-			return nil, err
-		}
-
-		all = append(all, page.Keys...)
-
-		if page.NextCursor == "" {
-			return all, nil
-		}
-
-		// Truncated pages return next_cursor == current cursor.
-		// Without bumping limit, we'd loop forever — but ListKeys
-		// never sets a limit (it asks for the full shard each time),
-		// so server-side truncation cannot occur on this path.
-		// Defensive: break if cursor doesn't advance.
-		if page.NextCursor == cursor {
-			break
-		}
-
-		cursor = page.NextCursor
-	}
-
-	return all, nil
-}
-
-// listKeysPage is the per-page fetch for ListKeys; broken out so the
-// pagination loop above stays readable.
-func (t *DistHTTPTransport) listKeysPage(ctx context.Context, nodeID, cursor, pattern string) (keysPageResp, error) {
-	query := url.Values{}
-
-	if cursor != "" {
-		query.Set("cursor", cursor)
+	if after != "" {
+		query.Set("after", after)
 	}
 
 	if pattern != "" {
 		query.Set("q", pattern)
 	}
 
-	if len(query) == 0 {
-		query = nil
-	}
-
-	hreq, err := t.newNodeRequest(ctx, http.MethodGet, nodeID, "/internal/keys", query, nil)
+	hreq, err := t.newNodeRequest(ctx, http.MethodGet, nodeID, "/internal/keys/after", query, nil)
 	if err != nil {
-		return keysPageResp{}, ewrap.Wrap(err, errMsgNewRequest)
+		return KeyPage{}, ewrap.Wrap(err, errMsgNewRequest)
 	}
 
 	resp, err := t.doTrusted(hreq)
 	if err != nil {
-		return keysPageResp{}, err
+		return KeyPage{}, err
 	}
 
 	respBody := t.limitedBody(resp)
 	defer drainBody(respBody)
 
 	if resp.StatusCode >= statusThreshold {
-		return keysPageResp{}, ewrap.Newf("list keys status %d", resp.StatusCode)
+		return KeyPage{}, ewrap.Newf("list keys status %d", resp.StatusCode)
 	}
 
-	var page keysPageResp
+	var page httpKeyPage
 
 	unmarshalErr := readAndUnmarshal(respBody, &page)
 	if unmarshalErr != nil {
-		return keysPageResp{}, unmarshalErr
+		return KeyPage{}, unmarshalErr
 	}
 
-	return page, nil
+	return KeyPage(page), nil
 }
 
-// keysPageResp matches the JSON shape returned by /internal/keys —
-// kept private to the transport since handleKeys is the source of
-// truth for the wire format.
-type keysPageResp struct {
-	Keys       []string `json:"keys"`
-	NextCursor string   `json:"next_cursor"`
-	Truncated  bool     `json:"truncated"`
+// httpKeyPage is a KeyPage on the wire.
+type httpKeyPage struct {
+	Keys    []string `json:"keys"`
+	More    bool     `json:"more,omitempty"`
+	Primary int      `json:"primary"`
 }
 
 // limitedBody wraps resp.Body so reads beyond respBodyLimit return
@@ -584,9 +566,8 @@ func (t *DistHTTPTransport) limitedBody(resp *http.Response) io.ReadCloser {
 // maybeGzip returns a reader for the request body and a boolean
 // indicating whether the body was gzip-compressed. Compression
 // applies when compressionThreshold > 0 and the payload exceeds it.
-// Below the threshold the original bytes round-trip unchanged so
-// peers without compression support remain compatible. Errors come
-// only from the gzip writer (which closes around an in-memory
+// Below the threshold the original bytes round-trip unchanged. Errors
+// come only from the gzip writer (which closes around an in-memory
 // buffer, so they are practically impossible) — propagated for
 // completeness.
 func (t *DistHTTPTransport) maybeGzip(payload []byte) (io.Reader, bool, error) {
@@ -594,9 +575,16 @@ func (t *DistHTTPTransport) maybeGzip(payload []byte) (io.Reader, bool, error) {
 		return bytes.NewReader(payload), false, nil
 	}
 
-	var buf bytes.Buffer
+	buf := bytes.NewBuffer(make([]byte, 0, len(payload)/gzipSizeGuess))
 
-	gz := gzip.NewWriter(&buf)
+	gz, pooled := t.gzipWriters.Get().(*gzip.Writer)
+	if pooled {
+		gz.Reset(buf)
+	} else {
+		gz = gzip.NewWriter(buf)
+	}
+
+	defer t.gzipWriters.Put(gz)
 
 	_, writeErr := gz.Write(payload)
 	if writeErr != nil {
@@ -608,10 +596,17 @@ func (t *DistHTTPTransport) maybeGzip(payload []byte) (io.Reader, bool, error) {
 		return nil, false, ewrap.Wrap(closeErr, "gzip close")
 	}
 
-	return &buf, true, nil
+	return buf, true, nil
 }
 
-func (t *DistHTTPTransport) resolveBaseURL(nodeID string) (*url.URL, error) {
+// gzipSizeGuess sizes the output buffer of a compressed body at a
+// fraction of its input: JSON bodies usually shrink by more, and a body
+// that does not just grows the buffer.
+const gzipSizeGuess = 4
+
+// nodeBase returns the base URL of a member, as resolved by the
+// transport's resolver.
+func (t *DistHTTPTransport) nodeBase(nodeID string) (*url.URL, error) {
 	if t == nil || t.baseURLFn == nil {
 		return nil, errNoTransport
 	}
@@ -621,17 +616,23 @@ func (t *DistHTTPTransport) resolveBaseURL(nodeID string) (*url.URL, error) {
 		return nil, sentinel.ErrBackendNotFound
 	}
 
+	return parseBaseURL(base, nodeID)
+}
+
+// parseBaseURL parses and checks a peer's base URL. label names the peer
+// in the error.
+func parseBaseURL(base, label string) (*url.URL, error) {
 	parsed, err := url.Parse(base)
 	if err != nil {
 		return nil, ewrap.Wrap(err, "parse base url")
 	}
 
 	if !parsed.IsAbs() || parsed.Host == "" {
-		return nil, ewrap.Newf("invalid base url for node %q", nodeID)
+		return nil, ewrap.Newf("invalid base url for node %q", label)
 	}
 
 	switch strings.ToLower(parsed.Scheme) {
-	case "http", "https":
+	case schemeHTTP, schemeHTTPS:
 	default:
 		return nil, ewrap.Newf("unsupported base url scheme %q", parsed.Scheme)
 	}
@@ -645,30 +646,41 @@ func (t *DistHTTPTransport) newNodeRequest(
 	query url.Values,
 	body io.Reader,
 ) (*http.Request, error) {
-	base, err := t.resolveBaseURL(nodeID)
+	base, err := t.nodeBase(nodeID)
 	if err != nil {
 		return nil, err
 	}
 
-	//gosec:disable CWE-22 - path traversal is not possible here because the base URL is resolved from a trusted nodeID and the endpointPath is hardcoded in the caller, not user-supplied.
-	target, err := url.JoinPath(base.String(), strings.TrimPrefix(endpointPath, "/"))
-	if err != nil {
-		return nil, ewrap.Wrap(err, "join base url path")
-	}
+	return t.newRequest(ctx, method, base, endpointPath, query, body)
+}
 
-	targetURL, err := url.Parse(target)
-	if err != nil {
-		return nil, ewrap.Wrap(err, "parse target url")
-	}
+// newRequest builds a signed request for endpointPath under base. The
+// base URL is parsed once by the caller and extended in place; the
+// request is created without a URL and given the finished one, so the
+// address is not serialized and parsed again on every call.
+func (t *DistHTTPTransport) newRequest(
+	ctx context.Context,
+	method string,
+	base *url.URL,
+	endpointPath string,
+	query url.Values,
+	body io.Reader,
+) (*http.Request, error) {
+	target := *base
+
+	target.Path = strings.TrimRight(base.Path, "/") + endpointPath
+	target.RawPath = ""
 
 	if len(query) > 0 {
-		targetURL.RawQuery = query.Encode()
+		target.RawQuery = query.Encode()
 	}
 
-	req, err := http.NewRequestWithContext(ctx, method, targetURL.String(), body)
+	req, err := http.NewRequestWithContext(ctx, method, "", body)
 	if err != nil {
 		return nil, ewrap.Wrap(err, "create new request")
 	}
+
+	req.URL = &target
 
 	err = t.auth.sign(req)
 	if err != nil {
@@ -678,14 +690,109 @@ func (t *DistHTTPTransport) newNodeRequest(
 	return req, nil
 }
 
+// exchangeMembers posts members to the gossip route under base and
+// returns the peer's reply. A peer running a release that only accepts
+// gossip answers with an empty body, which reads as no members.
+func (t *DistHTTPTransport) exchangeMembers(ctx context.Context, base *url.URL, members []GossipMember) ([]GossipMember, error) {
+	payload, err := json.Marshal(members)
+	if err != nil {
+		return nil, ewrap.Wrap(err, "marshal gossip payload")
+	}
+
+	hreq, err := t.newRequest(ctx, http.MethodPost, base, "/internal/gossip", nil, bytes.NewReader(payload))
+	if err != nil {
+		return nil, ewrap.Wrap(err, errMsgNewRequest)
+	}
+
+	hreq.Header.Set("Content-Type", "application/json")
+
+	resp, err := t.doTrusted(hreq)
+	if err != nil {
+		return nil, err
+	}
+
+	body := t.limitedBody(resp)
+	defer drainBody(body)
+
+	if resp.StatusCode == http.StatusNotFound {
+		return nil, sentinel.ErrBackendNotFound
+	}
+
+	if resp.StatusCode >= statusThreshold {
+		return nil, ewrap.Newf("gossip status %d", resp.StatusCode)
+	}
+
+	raw, err := io.ReadAll(body)
+	if err != nil {
+		return nil, ewrap.Wrap(err, "read gossip reply")
+	}
+
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return nil, nil
+	}
+
+	var reply []GossipMember
+
+	err = json.Unmarshal(raw, &reply)
+	if err != nil {
+		return nil, ewrap.Wrap(err, "unmarshal gossip reply")
+	}
+
+	return reply, nil
+}
+
+// legacyHealth probes the load-balancer health route. It answers 503
+// while the node drains, which for liveness still means the node is up.
+func (t *DistHTTPTransport) legacyHealth(ctx context.Context, nodeID string) error {
+	hreq, err := t.newNodeRequest(ctx, http.MethodGet, nodeID, "/health", nil, nil)
+	if err != nil {
+		return ewrap.Wrap(err, errMsgNewRequest)
+	}
+
+	resp, err := t.doTrusted(hreq)
+	if err != nil {
+		return err
+	}
+
+	defer drainBody(t.limitedBody(resp))
+
+	switch resp.StatusCode {
+	case http.StatusOK, http.StatusServiceUnavailable:
+		return nil
+	case http.StatusNotFound:
+		return sentinel.ErrBackendNotFound
+	default:
+		return ewrap.Newf("health status %d", resp.StatusCode)
+	}
+}
+
 func (t *DistHTTPTransport) doTrusted(hreq *http.Request) (*http.Response, error) {
 	// URL is built from the internal cluster resolver and scheme/host validated in newNodeRequest.
 	resp, err := t.client.Do(hreq) // #nosec G704 -- trusted cluster node URL, not user-supplied arbitrary endpoint
 	if err != nil {
-		return nil, ewrap.Wrap(err, errMsgDoRequest)
+		return nil, ewrap.Wrap(withoutQuery(err), errMsgDoRequest)
 	}
 
 	return resp, nil
+}
+
+// withoutQuery returns err with the query string cut from the URL that
+// net/http reports a failed request with. Reads and deletes carry the
+// key there, and a cache key is often a session or user identifier:
+// it must not travel on into logs and traces with the error. The cause
+// and the peer's address stay.
+func withoutQuery(err error) error {
+	urlErr, ok := errors.AsType[*url.Error](err)
+	if !ok {
+		return err
+	}
+
+	path, _, cut := strings.Cut(urlErr.URL, "?")
+	if !cut {
+		return err
+	}
+
+	return &url.Error{Op: urlErr.Op, URL: path, Err: urlErr.Err}
 }
 
 // closeIdleConnections releases the pooled peer connections. Called when

@@ -1,49 +1,58 @@
-// Package stats provides a comprehensive statistics collection system for hypercache.
-// It implements a registry pattern for managing different types of statistics collectors
-// and defines interfaces for collecting various metrics including counters, timers,
-// gauges, and histograms.
+// Package stats collects the statistics of a cache.
 //
-// The package supports pluggable statistics collectors through the CollectorRegistry,
-// allowing for easy extension and customization of metrics collection strategies.
-// A default histogram-based collector is provided out of the box.
+// A collector implements ICollector. The cache records through it and reads
+// the statistics back with GetStats. HistogramStatsCollector is the collector
+// the cache uses unless told otherwise; see its documentation for what each
+// recording method does and Stat for the definition of each figure.
+//
+// A CollectorRegistry maps names to collector constructors, so that a
+// collector can be selected by name.
 //
 // Example usage:
 //
-//	// Create a collector using the default registry
 //	collector, err := stats.NewCollector("default")
 //	if err != nil {
 //		log.Fatal(err)
 //	}
 //
-//	// Record various metrics
-//	collector.Incr(constants.CacheHits, 1)
-//	collector.Timing(constants.ResponseTime, 150)
-//	collector.Gauge(constants.MemoryUsage, 1024)
+//	collector.Incr("cache_hits", 1)            // a counter
+//	collector.Gauge("item_count", 1024)        // a gauge
+//	collector.Timing("get_duration", 150_000)  // a timing, in nanoseconds
 //
-//	// Get collected statistics
-//	stats := collector.GetStats()
+//	for name, stat := range collector.GetStats() {
+//		fmt.Println(name, stat.Kind, stat.Value)
+//	}
+//
+// ICollector is expressed in exported types only, so a collector can be
+// implemented outside this module:
+//
+//	type myCollector struct{ /* ... */ }
+//
+//	func (c *myCollector) Incr(stat stats.Name, value int64) { /* ... */ }
 package stats
 
 import (
 	"github.com/hyp3rd/ewrap"
 
-	"github.com/hyp3rd/hypercache/internal/constants"
 	"github.com/hyp3rd/hypercache/internal/sentinel"
 )
 
-// ICollector is an interface that defines the methods that a stats collector should implement.
+// ICollector is the interface a stats collector implements.
+//
+// A statistic is named by a Name. Untyped string constants convert to it
+// implicitly, and any string does explicitly: stats.Name("my_stat").
 type ICollector interface {
-	// Incr increments the count of a statistic by the given value.
-	Incr(stat constants.Stat, value int64)
-	// Decr decrements the count of a statistic by the given value.
-	Decr(stat constants.Stat, value int64)
-	// Timing records the time it took for an event to occur.
-	Timing(stat constants.Stat, value int64)
-	// Gauge records the current value of a statistic.
-	Gauge(stat constants.Stat, value int64)
-	// Histogram records the statistical distribution of a set of values.
-	Histogram(stat constants.Stat, value int64)
-	// GetStats returns the collected statistics.
+	// Incr adds value to a counter.
+	Incr(stat Name, value int64)
+	// Decr subtracts value from a counter.
+	Decr(stat Name, value int64)
+	// Timing records the time an event took.
+	Timing(stat Name, value int64)
+	// Gauge sets the current value of a gauge.
+	Gauge(stat Name, value int64)
+	// Histogram records one sample of a distribution of values.
+	Histogram(stat Name, value int64)
+	// GetStats returns a snapshot of the statistics collected so far.
 	GetStats() Stats
 }
 

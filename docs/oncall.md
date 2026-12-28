@@ -23,7 +23,7 @@ name is from `DistMemory.Metrics()` and its OTel mirror (`dist.*`) or from the w
 | 401 / 403 on requests that should work           | misconfigured token, missing scope, OIDC expired, Basic over plaintext  | [Auth failures](#auth-failures)                           |
 | Eviction running hot, latency spiking on Set     | cache at capacity, eviction can't keep up         | [Eviction pressure](#eviction-pressure)                   |
 | Replicas diverging                               | partition healed, version conflicts               | [Split-brain reconciliation](#split-brain-reconciliation) |
-| Drain stuck / load balancer still routing        | `/health` not flipping or LB caching              | [Drain not draining](#drain-not-draining)                 |
+| Drain stuck / load balancer still routing        | `/readyz` not flipping or LB caching              | [Drain not draining](#drain-not-draining)                 |
 
 ## Node startup
 
@@ -82,21 +82,20 @@ overloaded probe path, or a mis-tuned `WithDistHeartbeat` are the usual causes.
 **What you'll see in logs.**
 
 ```text
-msg="peer marked suspect (timeout)" peer_id=cache-2 ...
+msg="peer marked suspect (probe failed)" peer_id=cache-2 ...
 msg="peer probe refuted by indirect probe" peer_id=cache-2 ...
-msg="self-refuted suspect/dead claim from peer" ...
+msg="contradicted a peer's claim about this node" ...
 ```
 
-The third one is the recovery path — the suspected node observed itself being slandered and bumped its
-incarnation to refute. If you see it landing, the SWIM dance is working as designed.
+The third one is the recovery path: the suspected node heard of the suspicion and raised its incarnation to
+contradict it. If you see it landing, a wrongly suspected node cleared itself.
 
 ```text
-msg="peer pruned (dead)" peer_id=cache-2 ...
-msg="peer removed from membership" peer_addr=:7946 members_after=3
+msg="peer declared dead and taken off the ring" peer_id=cache-2 ...
 ```
 
-These two together mean a peer has been ejected — distinguish them from manual `RemovePeer` calls (which only
-emit the second line, with no preceding `pruned (dead)`).
+This means a peer was removed from the ring. It stays listed as `dead` in `/cluster/members` for the retention
+period, then it is forgotten. A manual `RemovePeer` logs `peer removed from membership` instead.
 
 **Metrics to check.**
 
@@ -147,14 +146,14 @@ access, and at `/dist/metrics` for `auth.*` counters if your build has them.
 
 **What to check first.**
 
-- `curl http://<node>:8081/v1/me -H 'Authorization: Bearer <token>'` → returns the resolved identity + scopes.
+- `curl http://<node>:8080/v1/me -H 'Authorization: Bearer <token>'` → returns the resolved identity + scopes.
   If this returns 401, the token itself is wrong; if it returns 200 with empty scopes, the token resolves but
   lacks the scope the endpoint requires.
 - For OIDC tokens: `aud` and `iss` must match `HYPERCACHE_OIDC_AUDIENCE` / `HYPERCACHE_OIDC_ISSUER`. The
   verifier rejects mismatches before any policy check runs.
 - For static bearers: the token must appear in the policy YAML (`HYPERCACHE_AUTH_CONFIG`) — confirm with
-  `curl http://<node>:8081/v1/me` using that exact token.
-- For HTTP Basic (`users:` block): `curl -u <user>:<pass> https://<node>:8081/v1/me`. If 401 over plaintext
+  `curl http://<node>:8080/v1/me` using that exact token.
+- For HTTP Basic (`users:` block): `curl -u <user>:<pass> https://<node>:8080/v1/me`. If 401 over plaintext
   HTTP, the server is refusing Basic-without-TLS by default — either upgrade to HTTPS or set
   `allow_basic_without_tls: true` in `HYPERCACHE_AUTH_CONFIG` for dev stacks (never production).
 - The new `capabilities` field on `/v1/me` shows what the caller can DO (`cache.read`, `cache.write`,
@@ -189,7 +188,8 @@ A sustained sequence of these (non-zero `evicted` on every tick) is the symptom.
 
 - `eviction_loop_count` (counter) — how often the loop ran.
 - `item_evicted_count` (counter) — total items evicted.
-- `evicted_item_count` (gauge) — items evicted in the **last** tick. Sustained non-zero = under pressure.
+- `evicted_item_count` (gauge) — items evicted in the **last** tick, read as `Value` in `/stats`. Sustained
+  non-zero = under pressure.
 - `eviction_loop_duration` (timing) — tick latency. Climbing → eviction itself is the bottleneck.
 
 **What to do.**
@@ -228,7 +228,7 @@ The full discussion is in [Split-brain](operations.md#failure-mode-split-brain).
 
 ## Drain not draining
 
-**What's happening.** You posted to `/dist/drain`, but `/health` still returns 200, or the load balancer is
+**What's happening.** You posted to `/dist/drain`, but `/readyz` still returns 200, or the load balancer is
 still routing.
 
 **What you'll see in logs.**
@@ -239,18 +239,19 @@ msg="dist node draining"
 
 If you see this line exactly once after the `POST /dist/drain`, the drain registered cache-side. From here:
 
-- `/health` returns **503** on every subsequent request.
+- `/readyz` on the client API, and `/health` on the peer port, return **503** on every subsequent request.
 - New `Set` / `Remove` return `sentinel.ErrDraining` (HTTP 503).
 - `Get` continues to serve from cache.
 
 **What to do.**
 
-1. Confirm the drain line in the logs first. If absent, the request never reached the node — check the
-   management address you're POSTing to (`HYPERCACHE_MGMT_ADDR`, not the client API port).
-1. If the drain logged but `/health` still returns 200, you're probably hitting the wrong listener — `/health`
-   lives on both the client API and management ports, and only the latter respects drain. Confirm via
-   `curl -v http://<node>:8081/health` (mgmt) vs `:8080` (api).
-1. If `/health` correctly returns 503 but the LB still routes, that's a load-balancer problem, not a cache
+1. Confirm the drain line in the logs first. If absent, the request never reached the node — `/dist/drain`
+   is served on the peer port (`HYPERCACHE_DIST_ADDR`, 7946 by default) and needs the peer credential; it
+   is not on the client API or the management port.
+1. If the drain logged but the probe still returns 200, you're probably probing the wrong route. Readiness
+   is `GET /readyz` on the client API (`:8080`). `GET /healthz` there and `GET /health` on the management
+   port (`:8081`) are liveness checks and stay 200 through a drain.
+1. If `/readyz` correctly returns 503 but the LB still routes, that's a load-balancer problem, not a cache
    problem. Check the LB's health-check cache TTL.
 
 Drain is one-way per process; restart to clear.
@@ -304,13 +305,15 @@ Every log line the cache emits as of this writing, grouped by source. Use this a
 | `rebalance loop started`                                     | ownership-migration loop start       | Info  |
 | `merkle auto-sync loop started`                              | anti-entropy loop start              | Info  |
 | `peer added to membership`                                   | `AddPeer` accepted                   | Info  |
-| `peer removed from membership`                               | `RemovePeer` or `peer pruned (dead)` | Info  |
-| `peer marked suspect (timeout)`                              | direct probe failed                  | Warn  |
-| `peer marked suspect (probe failed)`                         | probe error during SWIM              | Info  |
-| `peer probe refuted by indirect probe`                       | indirect probe rescued the peer      | Warn  |
-| `peer pruned (dead)`                                         | suspect window exceeded; ejected     | Warn  |
-| `self-refuted suspect/dead claim from peer`                  | local incarnation bump               | Info  |
-| `gossip push failed`                                         | gossip dispatch error                | Warn  |
+| `peer removed from membership`                               | `RemovePeer`                         | Info  |
+| `peer did not answer; it is kept as a seed and asked again`  | `AddPeer` to an unreachable address  | Info  |
+| `peer marked suspect (probe failed)`                         | direct and indirect probes failed    | Info  |
+| `peer probe refuted by indirect probe`                       | indirect probe rescued the peer      | Info  |
+| `peer declared dead and taken off the ring`                  | suspicion stood for the dead timeout | Warn  |
+| `contradicted a peer's claim about this node`                | local incarnation bump               | Info  |
+| `gossip exchange failed`                                     | gossip dispatch error                | Debug |
+| `seed did not answer`                                        | a seed could not be contacted        | Debug |
+| `hydration finished: node is ready`                          | start-up data pull completed         | Info  |
 | `merkle sync fetch failed`                                   | anti-entropy pull error              | Warn  |
 | `rebalance migration forward failed; queued for hint replay` | replication during rebalance failed  | Warn  |
 | `hint dropped after replay error`                            | hint replayed but peer rejected      | Info  |
@@ -329,7 +332,7 @@ Every log line the cache emits as of this writing, grouped by source. Use this a
 
 ```sh
 # All cluster-membership events for this node:
-journalctl -u hypercache -o cat | grep -E 'peer (added|removed|marked|pruned|probe)'
+journalctl -u hypercache -o cat | grep -E 'peer (added|removed|marked|declared|probe)'
 
 # Background-loop health (every loop emits exactly one starting line per process):
 journalctl -u hypercache -o cat | grep -F 'loop starting' | grep -F 'loop started'

@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"math"
+	"reflect"
 	"testing"
 	"time"
 
@@ -18,8 +20,10 @@ type httpNodePair struct {
 }
 
 // newHTTPPair starts two nodes that replicate to each other over the
-// real HTTP transport. Seeds carry node IDs, so both nodes build the
-// same ring.
+// real HTTP transport, and returns once both are ready: a node still
+// catching up after its start does not answer for a consistency level,
+// so a test that read at once would be measuring the pair's first
+// milliseconds. Seeds carry node IDs, so both nodes build the same ring.
 func newHTTPPair(t *testing.T, replication int, opts ...backend.DistMemoryOption) httpNodePair {
 	t.Helper()
 
@@ -47,7 +51,11 @@ func newHTTPPair(t *testing.T, replication int, opts ...backend.DistMemoryOption
 		return node
 	}
 
-	return httpNodePair{a: newNode("A", addrA, "B@"+addrB), b: newNode("B", addrB, "A@"+addrA)}
+	pair := httpNodePair{a: newNode("A", addrA, "B@"+addrB), b: newNode("B", addrB, "A@"+addrA)}
+
+	WaitReady(t, pair.a, pair.b)
+
+	return pair
 }
 
 // TestDistHTTPWireKeepsValueTypeAndExpiry replicates items between two
@@ -62,7 +70,12 @@ func TestDistHTTPWireKeepsValueTypeAndExpiry(t *testing.T) {
 	t.Parallel()
 
 	ctx := context.Background()
-	pair := newHTTPPair(t, 2, backend.WithDistWriteConsistency(backend.ConsistencyAll))
+	// Quorum reads, so that a read on a node that lost its copy asks the
+	// other owner over the wire.
+	pair := newHTTPPair(t, 2,
+		backend.WithDistWriteConsistency(backend.ConsistencyAll),
+		backend.WithDistReadConsistency(backend.ConsistencyQuorum),
+	)
 	a, b := pair.a, pair.b
 
 	const (
@@ -251,5 +264,62 @@ func TestDistHTTPWireRefusesNonOwnerWrites(t *testing.T) {
 
 	if a.LocalContains(key) || !b.LocalContains(key) {
 		t.Fatalf("after the writes: A holds=%v (want false), B holds=%v (want true)", a.LocalContains(key), b.LocalContains(key))
+	}
+}
+
+// TestDistHTTPWireKeepsScalarTypes writes numbers and booleans through
+// one node and expects the other to hold them as the Go types they were
+// written as, with their exact values, both as a replica and when it has
+// to fetch them back with a forwarded read. A number used to arrive as a
+// float64, which fails the type assertion of the code that stored an
+// int, and an integer past 2^53 arrived as a different number.
+func TestDistHTTPWireKeepsScalarTypes(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	pair := newHTTPPair(t, 2,
+		backend.WithDistWriteConsistency(backend.ConsistencyAll),
+		backend.WithDistReadConsistency(backend.ConsistencyQuorum),
+	)
+	a, b := pair.a, pair.b
+
+	values := map[string]any{
+		"an-int":       int(-42),
+		"a-large-int":  int64(1<<53 + 1),
+		"a-uint64":     uint64(math.MaxUint64),
+		"a-small-uint": uint8(200),
+		"a-float":      float64(2.5),
+		"a-float32":    float32(0.1),
+		"a-bool":       true,
+	}
+
+	for key, value := range values {
+		err := a.Set(ctx, &cache.Item{Key: key, Value: value})
+		if err != nil {
+			t.Fatalf("set %s (%T): %v", key, value, err)
+		}
+	}
+
+	for key, want := range values {
+		replica, held := b.LocalItem(key)
+		if !held {
+			t.Fatalf("%s: the replica does not hold the key", key)
+		}
+
+		if !reflect.DeepEqual(replica.Value, want) {
+			t.Fatalf("%s: the replica holds %T %v, want %T %v", key, replica.Value, replica.Value, want, want)
+		}
+
+		// The replica loses its copy and reads it back from the writer.
+		b.DebugDropLocal(key)
+
+		fetched, found := b.Get(ctx, key)
+		if !found {
+			t.Fatalf("%s: a forwarded read missed", key)
+		}
+
+		if !reflect.DeepEqual(fetched.Value, want) {
+			t.Fatalf("%s: a forwarded read returned %T %v, want %T %v", key, fetched.Value, fetched.Value, want, want)
+		}
 	}
 }

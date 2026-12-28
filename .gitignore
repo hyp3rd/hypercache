@@ -98,9 +98,11 @@ tags
 .dccache
 
 # Binaries built at the repo root (`go build ./cmd/hypercache-server`,
-# `go build ./__examples/distributed-oidc-client`).
-distributed-oidc-client
-hypercache-server
+# `go build ./__examples/distributed-oidc-client`). The leading slash
+# matters: without it the patterns also match the source directories of
+# the same name, and new files in them are silently left out of commits.
+/distributed-oidc-client
+/hypercache-server
 
 ### MkDocs site build output (CI publishes; local builds shouldn't be committed) ###
 /site/

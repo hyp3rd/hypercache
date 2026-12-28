@@ -18,3 +18,5 @@ cmd/hypercache-server/README.md:curl-auth-header:112
 cmd/hypercache-server/README.md:curl-auth-header:117
 cmd/hypercache-server/README.md:curl-auth-header:129
 cmd/hypercache-server/README.md:curl-auth-header:135
+cmd/hypercache-server/README.md:curl-auth-header:192
+pkg/backend/redis_tls_test.go:generic-api-key:27

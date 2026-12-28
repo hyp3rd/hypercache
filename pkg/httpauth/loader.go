@@ -46,6 +46,11 @@ var (
 //	    scopes: [read]
 //	allow_anonymous: false
 //
+// A cache that anyone may read and only token holders may write sets
+// `allow_anonymous: true` with `anonymous_scopes: [read]`. Next to
+// credentials, anonymous access must say what it grants: the loader
+// refuses `allow_anonymous: true` on its own there.
+//
 // Unrecognized fields are rejected via yaml.Decoder.KnownFields(true)
 // in load() — typos in scope names or field names should fail loudly,
 // not silently drop the misnamed identity.
@@ -54,6 +59,7 @@ type fileSchema struct {
 	Users                []userFile  `yaml:"users"`
 	CertIdentities       []certFile  `yaml:"cert_identities"`
 	AllowAnonymous       bool        `yaml:"allow_anonymous"`
+	AnonymousScopes      []string    `yaml:"anonymous_scopes"`
 	AllowBasicWithoutTLS bool        `yaml:"allow_basic_without_tls"`
 }
 
@@ -176,7 +182,7 @@ func loadFromFile(path string) (Policy, error) {
 		return Policy{}, fmt.Errorf("%w: %s: %w", ErrInvalidPolicy, path, err)
 	}
 
-	return policy, nil
+	return policy.Prepared(), nil
 }
 
 // schemaToPolicy lifts the YAML wire shape into the public Policy
@@ -229,11 +235,23 @@ func schemaToPolicy(s fileSchema) (Policy, error) {
 		})
 	}
 
+	var anonymous []Scope
+
+	if len(s.AnonymousScopes) > 0 {
+		scopes, err := parseScopes(s.AnonymousScopes)
+		if err != nil {
+			return Policy{}, fmt.Errorf("anonymous_scopes: %w", err)
+		}
+
+		anonymous = scopes
+	}
+
 	return Policy{
 		Tokens:               tokens,
 		BasicIdentities:      users,
 		CertIdentities:       certs,
 		AllowAnonymous:       s.AllowAnonymous,
+		AnonymousScopes:      anonymous,
 		AllowBasicWithoutTLS: s.AllowBasicWithoutTLS,
 	}, nil
 }

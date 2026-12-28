@@ -4,6 +4,7 @@ import (
 	"context"
 	"strconv"
 	"testing"
+	"time"
 
 	"github.com/hyp3rd/hypercache/internal/cluster"
 	"github.com/hyp3rd/hypercache/pkg/backend"
@@ -60,6 +61,9 @@ func SetupInProcessCluster(tb testing.TB, n int, opts ...backend.DistMemoryOptio
 // SetupInProcessClusterRF is the explicit-replication-factor variant of
 // SetupInProcessCluster — used by tests that need 2-node clusters or
 // non-default replica counts.
+//
+// The cluster it returns is ready: every node has finished the pull of
+// shared data it runs when it starts. See WaitReady.
 func SetupInProcessClusterRF(tb testing.TB, n, replication int, opts ...backend.DistMemoryOption) *DistCluster {
 	tb.Helper()
 
@@ -98,5 +102,38 @@ func SetupInProcessClusterRF(tb testing.TB, n, replication int, opts ...backend.
 		dc.Nodes = append(dc.Nodes, bk)
 	}
 
+	WaitReady(tb, dc.Nodes...)
+
 	return dc
+}
+
+// readyTimeout bounds how long WaitReady waits for one cluster. Nodes
+// that start empty next to empty peers are ready within microseconds;
+// the bound only keeps a broken build from hanging the suite.
+const readyTimeout = 10 * time.Second
+
+// WaitReady blocks until every node has finished catching up with its
+// peers, and fails the test if one has not within readyTimeout.
+//
+// A node that starts next to peers pulls the data it shares with them in
+// the background. A test that plants a divergence by hand — dropping or
+// injecting a key on one replica — before that pull has finished can
+// have it healed under its feet, so a fixture hands out its nodes only
+// once they are ready.
+func WaitReady(tb testing.TB, nodes ...*backend.DistMemory) {
+	tb.Helper()
+
+	const pollEvery = 100 * time.Microsecond
+
+	deadline := time.Now().Add(readyTimeout)
+
+	for _, node := range nodes {
+		for !node.Ready() {
+			if time.Now().After(deadline) {
+				tb.Fatalf("node %s is not ready after %v", node.LocalNodeID(), readyTimeout)
+			}
+
+			time.Sleep(pollEvery)
+		}
+	}
 }

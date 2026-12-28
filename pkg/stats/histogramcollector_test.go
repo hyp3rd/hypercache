@@ -52,13 +52,16 @@ func TestHistogramStatsCollector_BasicAggregates(t *testing.T) {
 	}
 }
 
+// TestHistogramStatsCollector_DecrStoresNegative checks that a decrement is an
+// observation of the negated value: it lowers the sum and counts as the
+// smallest observation.
 func TestHistogramStatsCollector_DecrStoresNegative(t *testing.T) {
 	t.Parallel()
 
 	c := NewHistogramStatsCollector()
 
 	c.Incr(constants.StatIncr, 5)
-	c.Decr(constants.StatIncr, 2) // stored as -2
+	c.Decr(constants.StatIncr, 2)
 
 	stat := c.GetStats()[constants.StatIncr.String()]
 	if stat.Sum != 3 {
@@ -93,32 +96,6 @@ func TestHistogramStatsCollector_Median(t *testing.T) {
 	// sorted (9 elems): 1,1,2,3,4,5,6,7,9 -> median = 4
 	if got := c.Median(constants.StatHistogram); got != 4 {
 		t.Errorf("Median (odd n) = %v, want 4", got)
-	}
-}
-
-func TestHistogramStatsCollector_Percentile(t *testing.T) {
-	t.Parallel()
-
-	c := NewHistogramStatsCollector()
-
-	for i := int64(1); i <= 100; i++ {
-		c.Histogram(constants.StatHistogram, i)
-	}
-
-	cases := []struct {
-		percentile float64
-		want       float64
-	}{
-		{0, 1},
-		{0.5, 51}, // index = 50, sorted[50] = 51
-		{0.99, 100},
-		{1, 100},
-	}
-
-	for _, tc := range cases {
-		if got := c.Percentile(constants.StatHistogram, tc.percentile); got != tc.want {
-			t.Errorf("Percentile(%v) = %v, want %v", tc.percentile, got, tc.want)
-		}
 	}
 }
 
@@ -179,10 +156,9 @@ func TestHistogramStatsCollector_BoundedSamples(t *testing.T) {
 	}
 }
 
-// TestHistogramStatsCollector_ConcurrentRecord is the race-detector regression
-// test. Concurrent recorders + a concurrent reader of GetStats/Mean must not
-// trip the race detector (which the previous implementation would, since it
-// sorted shared backing arrays in-place under RLock).
+// TestHistogramStatsCollector_ConcurrentRecord runs recorders next to a reader
+// of GetStats, Mean and Percentile. It is there for the race detector, and
+// checks that no recording is lost.
 func TestHistogramStatsCollector_ConcurrentRecord(t *testing.T) {
 	t.Parallel()
 
@@ -234,9 +210,9 @@ func TestHistogramStatsCollector_ConcurrentRecord(t *testing.T) {
 	}
 }
 
-// TestHistogramStatsCollector_GetStatsSnapshotIsolated ensures GetStats does
-// not mutate the live sample buffer. The previous implementation called
-// slices.Sort on the live buffer, racing with concurrent writers.
+// TestHistogramStatsCollector_GetStatsSnapshotIsolated ensures the samples
+// GetStats returns are a copy: a caller that changes them must not change
+// what the collector holds.
 func TestHistogramStatsCollector_GetStatsSnapshotIsolated(t *testing.T) {
 	t.Parallel()
 
@@ -265,8 +241,7 @@ func TestHistogramStatsCollector_GetStatsSnapshotIsolated(t *testing.T) {
 }
 
 // TestHistogramStatsCollector_NoMemoryLeak verifies the bounded sample window
-// keeps memory usage flat under sustained recording. The previous
-// implementation appended forever and would grow unbounded.
+// keeps memory usage flat under sustained recording.
 //
 //nolint:nolintlint,revive
 func TestHistogramStatsCollector_NoMemoryLeak(t *testing.T) {
@@ -276,42 +251,59 @@ func TestHistogramStatsCollector_NoMemoryLeak(t *testing.T) {
 		t.Skip("skipping memory soak in short mode")
 	}
 
-	const windowCap = 1024
+	const (
+		windowCap = 1024
+		extra     = 1_000_000
+		// slack allows for what the runtime and the garbage collector keep
+		// for themselves.
+		slack = 1 << 20
+		// readings is how often the heap is measured before the test gives
+		// up on seeing it settle.
+		readings = 20
+	)
 
 	c := NewHistogramStatsCollectorWithCapacity(windowCap)
 
-	// Prime the ring buffer.
+	// Fill the window, so that what follows only overwrites it.
 	for i := range windowCap {
 		c.Histogram(constants.StatHistogram, int64(i))
 	}
 
-	// Force a GC to clean up any garbage from priming the buffer, so we start with a clean slate.
+	// A collection first, so that the reading holds what is alive and not
+	// what filling the window left behind.
 	runtime.GC()
 
 	var before runtime.MemStats
 
 	runtime.ReadMemStats(&before)
 
-	// Record 1M more samples; ring buffer is full so allocations should be ~0.
-	const extra = 1_000_000
-
 	for i := range extra {
 		c.Histogram(constants.StatHistogram, int64(i))
 	}
 
-	runtime.GC()
-
+	// Other tests run at the same time and allocate too, so one reading can
+	// be high for reasons that have nothing to do with the collector. What
+	// they hold comes and goes; a leak stays, and shows in every reading.
 	var after runtime.MemStats
 
-	runtime.ReadMemStats(&after)
+	settled := false
 
-	// Heap should not grow by more than a small constant (allow 1MB slack for
-	// runtime overhead, GC bookkeeping, etc.).
-	const slack = 1 << 20
+	for range readings {
+		runtime.GC()
+		runtime.ReadMemStats(&after)
 
-	growth := int64(after.HeapAlloc) - int64(before.HeapAlloc) //nolint:gosec // HeapAlloc never approaches int64 max in this test
-	if growth > slack {
-		t.Errorf("heap grew by %d bytes during steady-state recording (want <= %d)", growth, slack)
+		if after.HeapAlloc <= before.HeapAlloc+slack {
+			settled = true
+
+			break
+		}
+	}
+
+	if !settled {
+		t.Errorf(
+			"heap went from %d to %d bytes during steady-state recording (want at most %d more)",
+			before.HeapAlloc, after.HeapAlloc, slack,
+		)
 	}
 
 	// And lifetime count is still exact.
@@ -323,9 +315,10 @@ func TestHistogramStatsCollector_NoMemoryLeak(t *testing.T) {
 	}
 }
 
-// TestHistogramStatsCollector_AtomicMinMaxRace exercises the CAS loops in
-// record() under concurrent extreme values.
-func TestHistogramStatsCollector_AtomicMinMaxRace(t *testing.T) {
+// TestHistogramStatsCollector_ExtremesUnderContention records distinct values
+// from many goroutines and checks that the smallest and the largest of them
+// are the extremes reported.
+func TestHistogramStatsCollector_ExtremesUnderContention(t *testing.T) {
 	t.Parallel()
 
 	c := NewHistogramStatsCollector()

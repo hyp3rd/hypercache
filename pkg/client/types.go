@@ -68,9 +68,7 @@ type Item struct {
 	// debugging routing decisions and pinpointing flaky nodes.
 	Node string
 	// Owners is the ring's ownership list for this key. The first
-	// entry is the primary; subsequent entries are replicas. Use
-	// this to verify your direct-routing decisions (Phase 5.1
-	// when the SDK ships M3) match the cluster's actual view.
+	// entry is the primary; subsequent entries are replicas.
 	Owners []string
 }
 
@@ -99,22 +97,9 @@ type meResponse struct {
 	Capabilities []string `json:"capabilities"`
 }
 
-// clusterMember is one row of GET /cluster/members — the response
-// shape the topology refresh loop consumes. We only care about
-// alive-or-suspect nodes' API addresses; the full membership
-// snapshot has more fields we ignore here.
-type clusterMember struct {
-	ID      string `json:"id"`
-	Address string `json:"address"` // host:port; topology refresh combines this with the request scheme
-	State   string `json:"state"`   // alive | suspect | dead
-}
-
-type clusterMembersResponse struct {
-	Members []clusterMember `json:"members"`
-}
-
-// errorEnvelope is the canonical 4xx/5xx body shape. Decoded into
-// a *StatusError by classifyResponse.
+// errorEnvelope is the body of the server's own error answers. An
+// answer whose body does not decode into one with a code did not come
+// from a cache handler.
 type errorEnvelope struct {
 	Code    string `json:"code"`
 	Error   string `json:"error"`

@@ -3,7 +3,6 @@ package hypercache
 import (
 	"context"
 	"log/slog"
-	"runtime"
 	"time"
 
 	"github.com/hyp3rd/ewrap"
@@ -12,6 +11,7 @@ import (
 	"github.com/hyp3rd/hypercache/internal/sentinel"
 	"github.com/hyp3rd/hypercache/pkg/backend"
 	cache "github.com/hyp3rd/hypercache/pkg/cache/v2"
+	"github.com/hyp3rd/hypercache/pkg/eviction"
 	"github.com/hyp3rd/hypercache/pkg/stats"
 )
 
@@ -121,26 +121,34 @@ func resolveRedisClusterBackend[T backend.IBackendConstrain](ctx context.Context
 	return castBackend[T](bi)
 }
 
-// newHyperCacheBase builds the base HyperCache instance with default timings and internals.
-func newHyperCacheBase[T backend.IBackendConstrain](b backend.IBackend[T]) *HyperCache[T] {
-	return &HyperCache[T]{
-		backend:            b,
-		itemPoolManager:    cache.NewItemPoolManager(),
-		workerPool:         NewWorkerPool(runtime.NumCPU()),
-		stop:               make(chan bool, 2),
-		evictCh:            make(chan bool, 1),
-		expirationInterval: constants.DefaultExpirationInterval,
-		evictionInterval:   constants.DefaultEvictionInterval,
+// newHyperCacheBase builds a HyperCache with default timings and no
+// backend yet. Nothing here starts a goroutine: a cache whose
+// construction fails later has nothing to release.
+func newHyperCacheBase[T backend.IBackendConstrain]() *HyperCache[T] {
+	hyperCache := &HyperCache[T]{
+		itemPoolManager: cache.NewItemPoolManager(),
+		// One pending request each: a request made while one is pending
+		// asks for nothing the pending one does not deliver.
+		expirationTriggerCh:  make(chan struct{}, 1),
+		evictCh:              make(chan struct{}, 1),
+		expirationSettingsCh: make(chan struct{}, 1),
+		evictionSettingsCh:   make(chan struct{}, 1),
+		stopCh:               make(chan struct{}),
 		// Default eviction shard count matches pkg/cache/v2.ShardCount so a
 		// key's data shard and eviction shard map to the same logical position.
 		// Users can override with WithEvictionShardCount; <=1 disables sharding.
 		evictionShardCount: cache.ShardCount,
-		// Default to a discard handler so library-mode embedded uses stay
-		// silent unless the operator opts in via WithLogger. The
-		// hypercache-server binary wires a structured slog.Logger here so
-		// background-loop and cluster lifecycle events surface in JSON.
-		logger: slog.New(slog.DiscardHandler),
 	}
+
+	hyperCache.expirationInterval.Store(int64(constants.DefaultExpirationInterval))
+	hyperCache.evictionInterval.Store(int64(constants.DefaultEvictionInterval))
+	// Default to a discard handler so library-mode embedded uses stay
+	// silent unless the operator opts in via WithLogger. The
+	// hypercache-server binary wires a structured slog.Logger here so
+	// background-loop and cluster lifecycle events surface in JSON.
+	hyperCache.logger.Store(slog.New(slog.DiscardHandler))
+
+	return hyperCache
 }
 
 // configureStats sets the stats collector, using default if none specified.
@@ -167,43 +175,226 @@ func checkCapacity[T backend.IBackendConstrain](hc *HyperCache[T]) error {
 	return nil
 }
 
-// initExpirationTrigger initializes the expiration trigger channel with optional buffer override.
-func initExpirationTrigger[T backend.IBackendConstrain](hc *HyperCache[T]) {
-	buf := hc.backend.Capacity() / 2
-	if hc.expirationTriggerBufSize > 0 {
-		buf = hc.expirationTriggerBufSize
+// algorithmName returns the configured eviction algorithm, or the
+// default when none was configured.
+func (hyperCache *HyperCache[T]) algorithmName() string {
+	if hyperCache.evictionAlgorithmName == "" {
+		return constants.DefaultEvictionAlgorithm
 	}
 
-	if buf < 1 {
-		buf = 1
-	}
-
-	hc.expirationTriggerCh = make(chan bool, buf)
+	return hyperCache.evictionAlgorithmName
 }
 
-// startBackgroundJobs starts the expiration and eviction loops once.
-// Both loops are tied to a long-lived background context so Stop() can
-// cancel them deterministically — independent of which side of the stop
-// channel races first.
-func (hyperCache *HyperCache[T]) startBackgroundJobs(ctx context.Context) {
-	hyperCache.once.Do(func() {
-		// Long-lived background context, canceled on Stop.
-		jobsCtx, cancel := context.WithCancel(ctx)
+// algorithmRegistry returns the registry the eviction algorithm is
+// looked up in.
+func (hyperCache *HyperCache[T]) algorithmRegistry() *eviction.AlgorithmRegistry {
+	if hyperCache.evictionRegistry == nil {
+		return eviction.NewAlgorithmRegistry()
+	}
 
-		hyperCache.bgCancel = cancel
-		// Ensure shutdown signaling always drives context cancellation, even when
-		// stop consumers race to read the stop channel.
-		go func(stop <-chan bool, done <-chan struct{}, cancel context.CancelFunc) {
-			select {
-			case <-stop:
-				cancel()
-			case <-done:
-			}
-		}(hyperCache.stop, jobsCtx.Done(), cancel)
+	return hyperCache.evictionRegistry
+}
 
-		hyperCache.startExpirationRoutine(jobsCtx)
-		hyperCache.startEvictionRoutine(jobsCtx)
+// trackerShardCount returns the number of shards the key tracker is
+// built with. Values of one or less ask for a single shard.
+func (hyperCache *HyperCache[T]) trackerShardCount() int {
+	return max(hyperCache.evictionShardCount, 1)
+}
+
+// validateSettings reports settings no cache can be built with. It needs
+// no backend, so New calls it before it creates one.
+func (hyperCache *HyperCache[T]) validateSettings() error {
+	name := hyperCache.algorithmName()
+
+	if !hyperCache.algorithmRegistry().Has(name) {
+		return ewrap.Wrapf(sentinel.ErrAlgorithmNotFound, "eviction algorithm %q", name)
+	}
+
+	shards := hyperCache.trackerShardCount()
+	if shards&(shards-1) != 0 {
+		return ewrap.Wrapf(sentinel.ErrInvalidCapacity, "eviction shard count %d must be a power of two", shards)
+	}
+
+	return nil
+}
+
+// attachBackend wires the cache to its freshly built backend: it checks
+// the capacity and, unless the backend enforces its own, sets up the key
+// tracking that eviction and byte accounting rest on.
+func (hyperCache *HyperCache[T]) attachBackend() error {
+	err := checkCapacity(hyperCache)
+	if err != nil {
+		return err
+	}
+
+	capacity := hyperCache.backend.Capacity()
+
+	hyperCache.capacity.Store(int64(capacity))
+	hyperCache.inlineEviction.Store(hyperCache.EvictionInterval() <= 0)
+
+	if owner, ok := any(hyperCache.backend).(backend.ExpirationOwner); ok && owner.OwnsExpiration() {
+		hyperCache.backendExpires = true
+	}
+
+	if owner, ok := any(hyperCache.backend).(backend.EvictionOwner); ok && owner.OwnsEviction() {
+		hyperCache.warnIfByteLimitIgnored()
+
+		return nil
+	}
+
+	store, ok := any(hyperCache.backend).(localStore)
+	if !ok {
+		hyperCache.warnIfByteLimitIgnored()
+
+		return nil
+	}
+
+	tracker, err := hyperCache.algorithmRegistry().NewTracker(hyperCache.algorithmName(), hyperCache.trackerShardCount(), capacity)
+	if err != nil {
+		return err
+	}
+
+	hyperCache.store = store
+	hyperCache.tracker = tracker
+	hyperCache.tracking = capacity > 0
+
+	return nil
+}
+
+// warnIfByteLimitIgnored tells the operator that a configured maximum
+// cache size has no effect with the backend in use.
+func (hyperCache *HyperCache[T]) warnIfByteLimitIgnored() {
+	if hyperCache.MaxCacheSize() <= 0 {
+		return
+	}
+
+	hyperCache.log().Warn(
+		"maximum cache size is not enforced: the backend manages its own memory",
+		slog.Int64("max_cache_size", hyperCache.MaxCacheSize()),
+	)
+}
+
+// startBackgroundJobs starts the expiration and eviction loops and
+// returns the context they run under. That context is the lifetime of
+// the cache: it is canceled when Stop closes stopCh, which ends the
+// loops and whatever pass one of them is in the middle of.
+func (hyperCache *HyperCache[T]) startBackgroundJobs(base context.Context) context.Context {
+	hyperCache.announceLoops()
+
+	lifetime, end := context.WithCancel(base)
+
+	hyperCache.loops.Go(func() {
+		<-hyperCache.stopCh
+		end()
 	})
+
+	if !hyperCache.backendExpires {
+		hyperCache.loops.Go(func() { hyperCache.runExpirationLoop(lifetime) })
+	}
+
+	if hyperCache.tracker != nil {
+		hyperCache.loops.Go(func() { hyperCache.runEvictionLoop(lifetime) })
+	}
+
+	return lifetime
+}
+
+// announceLoops logs how the background loops are set up. It runs
+// before the loops start, so the lines are in the log by the time New
+// returns.
+func (hyperCache *HyperCache[T]) announceLoops() {
+	logger := hyperCache.log()
+
+	if hyperCache.backendExpires {
+		logger.Info("expiration loop not started", slog.String("reason", "backend_owns_expiration"))
+	} else {
+		logger.Info(
+			"expiration loop starting",
+			slog.Duration("interval", hyperCache.ExpirationInterval()),
+			slog.Duration("debounce", time.Duration(hyperCache.expirationDebounce.Load())),
+		)
+	}
+
+	if hyperCache.tracker == nil {
+		logger.Info("eviction loop not started", slog.String("reason", "backend_owns_eviction"))
+
+		return
+	}
+
+	logger.Info(
+		"eviction loop starting",
+		slog.Duration("interval", hyperCache.EvictionInterval()),
+		slog.Uint64("max_per_tick", hyperCache.MaxEvictionCount()),
+		slog.String("algorithm", hyperCache.algorithmName()),
+	)
+}
+
+// settingsChanged makes the settings an option changed on a running
+// cache take effect: it recomputes what is derived from them and tells
+// the loops to look at their intervals again.
+func (hyperCache *HyperCache[T]) settingsChanged() {
+	hyperCache.inlineEviction.Store(hyperCache.EvictionInterval() <= 0)
+
+	notify(hyperCache.expirationSettingsCh)
+	notify(hyperCache.evictionSettingsCh)
+}
+
+// notify leaves a signal on a channel that holds one, unless one is
+// waiting there already.
+func notify(signal chan struct{}) bool {
+	select {
+	case signal <- struct{}{}:
+		return true
+	default:
+		return false
+	}
+}
+
+// intervalTimer delivers ticks at an interval that can change, and none
+// at all while the interval is zero or less.
+type intervalTimer struct {
+	ticker *time.Ticker
+}
+
+// newIntervalTimer returns a timer ticking at the given interval.
+func newIntervalTimer(interval time.Duration) *intervalTimer {
+	timer := &intervalTimer{}
+	timer.reset(interval)
+
+	return timer
+}
+
+// ticks returns the channel ticks arrive on. It is nil, and so never
+// ready, while the timer is off.
+func (t *intervalTimer) ticks() <-chan time.Time {
+	if t.ticker == nil {
+		return nil
+	}
+
+	return t.ticker.C
+}
+
+// reset changes the interval; zero or less turns the timer off.
+func (t *intervalTimer) reset(interval time.Duration) {
+	switch {
+	case interval <= 0:
+		t.stop()
+	case t.ticker == nil:
+		t.ticker = time.NewTicker(interval)
+	default:
+		t.ticker.Reset(interval)
+	}
+}
+
+// stop turns the timer off.
+func (t *intervalTimer) stop() {
+	if t.ticker == nil {
+		return
+	}
+
+	t.ticker.Stop()
+
+	t.ticker = nil
 }
 
 // shutdownTimeout caps the wait for graceful shutdown of optional management

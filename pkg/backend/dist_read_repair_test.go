@@ -56,16 +56,20 @@ func (*captureTransport) ForwardRemove(_ context.Context, _, _ string, _ uint64,
 func (*captureTransport) Health(_ context.Context, _ string) error            { return nil }
 func (*captureTransport) IndirectHealth(_ context.Context, _, _ string) error { return nil }
 
-func (*captureTransport) Gossip(_ context.Context, _ string, _ []GossipMember) error {
-	return nil
-}
-
-func (*captureTransport) FetchMerkle(_ context.Context, _ string) (*MerkleTree, error) {
-	return nil, nil //nolint:nilnil // stub never invoked by these unit tests
-}
-
-func (*captureTransport) ListKeys(_ context.Context, _, _ string) ([]string, error) {
+func (*captureTransport) Gossip(_ context.Context, _ string, _ []GossipMember) ([]GossipMember, error) {
 	return nil, nil
+}
+
+func (*captureTransport) Join(_ context.Context, _ string, _ []GossipMember) ([]GossipMember, error) {
+	return nil, nil
+}
+
+func (*captureTransport) Sync(_ context.Context, _ string, _ *SyncRequest) (*SyncResponse, error) {
+	return &SyncResponse{Tree: &MerkleTree{}}, nil
+}
+
+func (*captureTransport) ListKeys(_ context.Context, _, _, _ string, _ int) (KeyPage, error) {
+	return KeyPage{}, nil
 }
 
 func (c *captureTransport) callCount() int {

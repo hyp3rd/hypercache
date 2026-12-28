@@ -40,16 +40,20 @@ func (*recordingTransport) IndirectHealth(_ context.Context, _, _ string) error 
 	return nil
 }
 
-func (*recordingTransport) Gossip(_ context.Context, _ string, _ []GossipMember) error {
-	return nil
-}
-
-func (*recordingTransport) FetchMerkle(_ context.Context, _ string) (*MerkleTree, error) {
-	return nil, nil //nolint:nilnil // stub never invoked by chaos unit tests
-}
-
-func (*recordingTransport) ListKeys(_ context.Context, _, _ string) ([]string, error) {
+func (*recordingTransport) Gossip(_ context.Context, _ string, _ []GossipMember) ([]GossipMember, error) {
 	return nil, nil
+}
+
+func (*recordingTransport) Join(_ context.Context, _ string, _ []GossipMember) ([]GossipMember, error) {
+	return nil, nil
+}
+
+func (*recordingTransport) Sync(_ context.Context, _ string, _ *SyncRequest) (*SyncResponse, error) {
+	return &SyncResponse{Tree: &MerkleTree{}}, nil
+}
+
+func (*recordingTransport) ListKeys(_ context.Context, _, _, _ string, _ int) (KeyPage, error) {
+	return KeyPage{}, nil
 }
 
 // TestChaos_DropRateOneAlwaysDrops pins that DropRate=1.0 short-

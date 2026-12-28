@@ -2,114 +2,144 @@ package eviction
 
 import (
 	"sync/atomic"
-
-	"github.com/hyp3rd/ewrap"
-	"github.com/hyp3rd/sectools/pkg/converters"
+	"time"
 
 	"github.com/hyp3rd/hypercache/internal/sentinel"
 	cachev2 "github.com/hyp3rd/hypercache/pkg/cache/v2"
 )
 
-// Sharded wraps shardCount independent IAlgorithm instances and routes each
-// key to one shard via the same hash that pkg/cache/v2.ConcurrentMap uses.
-// This eliminates the global mutex contention of single-instance algorithms
-// (LRU/LFU/Clock) by replacing it with shardCount distinct mutexes.
+// Sharded is an IAlgorithm that spreads its keys over several shards,
+// each with its own lock, using the same hash pkg/cache/v2.ConcurrentMap
+// uses. Writers of different shards do not contend.
 //
-// Behavior change vs unsharded: items are evicted within their own shard, not
-// in strict global LRU/LFU order. Total capacity is honored (sum of per-shard
-// capacities). For users that need strict global-order eviction, construct
-// the algorithm directly (or use shardCount=1 via WithEvictionShardCount(1)).
+// The capacity applies to the whole: Set makes room by evicting the key
+// the algorithm ranks lowest among all shards, and Evict returns that
+// same key. Sharded is built on a Tracker, which holds the ordering; the
+// values live next to it, one map per shard.
 type Sharded struct {
-	shards      []IAlgorithm
-	mask        uint32
-	evictCursor atomic.Uint32 // round-robin cursor for Evict
+	tracker  *Tracker
+	capacity int
+	// values holds the value of every tracked key. Each map belongs to
+	// the tracker shard with the same index and is guarded by its lock.
+	values []map[string]any
+	// turn numbers the calls that record a use of a key, and stands in
+	// for the clock. The tracker orders keys by the time it is given;
+	// the order of the calls is the order wanted, it is exact where two
+	// readings of the clock can be equal, and it costs no call to the
+	// system. Every such call writes it, so it sits on a cache line of
+	// its own, away from the fields they all read.
+	_    [trackerPadding]byte
+	turn atomic.Int64
+	_    [trackerPadding]byte
 }
 
 // NewSharded constructs a Sharded eviction wrapper. shardCount must be a
-// power of two so the hash can be masked with `& (shardCount-1)`. Each
-// underlying shard receives capacity ceil(totalCapacity / shardCount).
+// power of two so the hash can be masked with `& (shardCount-1)`.
 //
 // algorithmName is one of the registered algorithms (lru, lfu, clock,
-// cawolfu). Each shard is an independent instance; they do not share state.
+// cawolfu). totalCapacity is the number of keys the wrapper holds across
+// all shards; zero makes every operation a no-op.
 func NewSharded(algorithmName string, totalCapacity, shardCount int) (*Sharded, error) {
-	if shardCount <= 0 || shardCount&(shardCount-1) != 0 {
-		return nil, ewrap.Wrapf(sentinel.ErrInvalidCapacity, "shardCount %d must be a positive power of two", shardCount)
+	tracker, err := NewTracker(algorithmName, shardCount, max(totalCapacity, 0))
+	if err != nil {
+		return nil, err
 	}
 
 	if totalCapacity < 0 {
 		return nil, sentinel.ErrInvalidCapacity
 	}
 
-	perShard := (totalCapacity + shardCount - 1) / shardCount
-
-	shards := make([]IAlgorithm, shardCount)
-
-	for i := range shardCount {
-		shard, err := NewEvictionAlgorithm(algorithmName, perShard)
-		if err != nil {
-			return nil, ewrap.Wrapf(err, "shard %d", i)
-		}
-
-		shards[i] = shard
-	}
-
-	// shardCount validated power-of-two above
-	mask, err := converters.ToUint32(shardCount - 1)
-	if err != nil {
-		return nil, ewrap.Wrapf(err, "shardCount %d", shardCount)
+	values := make([]map[string]any, tracker.ShardCount())
+	for i := range values {
+		values[i] = make(map[string]any)
 	}
 
 	return &Sharded{
-		shards: shards,
-		mask:   mask,
+		tracker:  tracker,
+		capacity: totalCapacity,
+		values:   values,
 	}, nil
 }
 
-// Set forwards to the key's shard.
+// Set stores value under key and records the write. When the wrapper
+// then holds more keys than its capacity, the lowest-ranked keys leave.
 func (s *Sharded) Set(key string, value any) {
-	s.shardFor(key).Set(key, value)
-}
-
-// Get forwards to the key's shard.
-func (s *Sharded) Get(key string) (any, bool) {
-	return s.shardFor(key).Get(key)
-}
-
-// Delete forwards to the key's shard.
-func (s *Sharded) Delete(key string) {
-	s.shardFor(key).Delete(key)
-}
-
-// Evict picks a shard via round-robin and evicts from it. If that shard is
-// empty, the next shard is tried until a non-empty one is found or all
-// shards have been visited. Returns ("", false) only when all shards are
-// empty.
-//
-// Round-robin distributes eviction pressure across shards rather than
-// always hitting the first non-empty one — relevant when one shard sees
-// disproportionately fewer Set calls than others.
-func (s *Sharded) Evict() (string, bool) {
-	// len(s.shards) bounded by shardCount param
-	n, err := converters.ToUint32(len(s.shards))
-	if err != nil {
-		return "", false
+	if s.capacity == 0 {
+		return
 	}
 
-	start := s.evictCursor.Add(1) - 1
+	now := s.now()
+	index := s.indexOf(key)
+	shard := &s.tracker.shards[index]
 
-	for i := range n {
-		idx := (start + i) & s.mask
-		if key, ok := s.shards[idx].Evict(); ok {
-			return key, true
+	shard.Lock()
+
+	victim, dropped := shard.Track(key, now)
+	if dropped {
+		delete(s.values[index], victim)
+	}
+
+	s.values[index][key] = value
+
+	shard.Unlock()
+
+	for {
+		_, ok := s.tracker.EvictAbove(s.capacity, now, s.forget)
+		if !ok {
+			return
 		}
 	}
-
-	return "", false
 }
 
-// shardFor returns the shard responsible for key. Uses the same hash function
-// as pkg/cache/v2.ConcurrentMap so a key's data shard and eviction shard map
-// to the same logical position (cache-locality on Set).
-func (s *Sharded) shardFor(key string) IAlgorithm {
-	return s.shards[cachev2.Hash(key)&s.mask]
+// Get returns the value stored under key and records the access.
+func (s *Sharded) Get(key string) (any, bool) {
+	index := s.indexOf(key)
+	shard := &s.tracker.shards[index]
+
+	shard.Lock()
+	defer shard.Unlock()
+
+	value, ok := s.values[index][key]
+	if !ok {
+		return nil, false
+	}
+
+	shard.Track(key, s.now())
+
+	return value, true
+}
+
+// Delete removes key.
+func (s *Sharded) Delete(key string) {
+	index := s.indexOf(key)
+	shard := &s.tracker.shards[index]
+
+	shard.Lock()
+	defer shard.Unlock()
+
+	shard.Untrack(key)
+	delete(s.values[index], key)
+}
+
+// Evict removes the key the algorithm ranks lowest among all shards and
+// returns it. It reports false only when every shard is empty.
+func (s *Sharded) Evict() (string, bool) {
+	return s.tracker.Evict(s.now(), s.forget)
+}
+
+// now returns the moment of this call as the tracker is to see it: the
+// tracker's own starting point plus one nanosecond per call so far.
+func (s *Sharded) now() time.Time {
+	return s.tracker.epoch.Add(time.Duration(s.turn.Add(1)))
+}
+
+// indexOf returns the index of the shard that owns key.
+func (s *Sharded) indexOf(key string) uint32 {
+	return cachev2.Hash(key) & s.tracker.mask
+}
+
+// forget drops the value of an evicted key. The tracker calls it with
+// the key's shard locked.
+func (s *Sharded) forget(key string) {
+	delete(s.values[s.indexOf(key)], key)
 }
