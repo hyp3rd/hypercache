@@ -65,7 +65,7 @@ jobs:
       - name: staticcheck
         run: staticcheck -tags test ./...
       - name: golangci-lint
-        uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a
+        uses: golangci/golangci-lint-action@7ea8a6a1a5d2fe712d3dd4b2c555144a110eb5b6
         with:
           version: "${{ steps.settings.outputs.golangci_lint_version }}"
       # The ./... patterns above skip __examples, because its name starts
@@ -84,7 +84,7 @@ jobs:
           go vet ${dirs}
           staticcheck ${dirs}
       - name: golangci-lint (examples)
-        uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a
+        uses: golangci/golangci-lint-action@7ea8a6a1a5d2fe712d3dd4b2c555144a110eb5b6
         with:
           version: "${{ steps.settings.outputs.golangci_lint_version }}"
           args: "${{ steps.examples.outputs.dirs }}"
