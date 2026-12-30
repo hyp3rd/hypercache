@@ -73,3 +73,20 @@ func (t *ownerTable) owners(key string, out []*endpoint) []*endpoint {
 
 	return out
 }
+
+// first returns the endpoint of the first owner of key that the client
+// can address, or nil when it can address none of them. It is the
+// endpoint owners names first, found without looking at the ones after
+// it.
+func (t *ownerTable) first(key string) *endpoint {
+	var buf [inlineOwners]cluster.NodeID
+
+	for _, id := range t.ring.LookupInto(key, buf[:0]) {
+		ep := t.endpoints[id]
+		if ep != nil {
+			return ep
+		}
+	}
+
+	return nil
+}

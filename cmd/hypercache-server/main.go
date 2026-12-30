@@ -1379,13 +1379,8 @@ func itemRemainingTTL(it *cache.Item) (int64, string) {
 	}
 
 	// The deadline is counted from the write, not from the last read: a
-	// read does not extend an item's life on the distributed backend.
-	written := it.LastUpdated
-	if written.IsZero() {
-		written = it.LastAccess
-	}
-
-	expiry := written.Add(it.Expiration)
+	// read does not extend an item's life.
+	expiry := it.WrittenAt().Add(it.Expiration)
 	remaining := max(time.Until(expiry).Milliseconds(), 0)
 
 	return remaining, expiry.UTC().Format(time.RFC3339)

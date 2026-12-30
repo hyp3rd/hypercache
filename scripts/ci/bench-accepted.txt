@@ -1,0 +1,23 @@
+# Losses the benchmark gate lets through, because they were made on purpose.
+#
+# scripts/ci/bench-compare.sh reads this file. A line covers the benchmarks
+# its pattern matches, up to and including its date:
+#
+#   <YYYY-MM-DD> <pattern>  # <reason>
+#
+# The pattern is an awk regular expression without spaces or "#". It is
+# matched against the name of a benchmark as benchstat prints it: without
+# "Benchmark" in front and with the number of processors behind, as in
+# "Tracker_TrackThenEvict/cawolfu/shards=32-4". The reason is everything
+# after the "#"; the gate prints it next to what the line let through.
+#
+# A line is needed until the change it was written for has become the base
+# that later changes are measured against, so its date is a few weeks away
+# at most. Past the date the gate no longer honours the line and lists it
+# as one to remove.
+#
+# While a line counts it hides every further loss of the benchmarks it
+# names, in time, bytes and allocations alike. Name them narrowly.
+
+2027-01-31 ^Algorithm_[A-Za-z]+/cawolfu/  # cawolfu ranks by frequency and keeps a sketch of how often each key was written; under that name it was LRU order
+2027-01-31 ^Algorithm_Set(ThenEvict|NewWhenFull)/lfu/n=1048576-  # the exported LFUAlgorithm keeps values and order in two maps; at a million keys add-then-evict takes a quarter to a half longer, and that is open

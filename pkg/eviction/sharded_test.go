@@ -222,7 +222,7 @@ func TestSharded_EvictEmptiesEveryAlgorithm(t *testing.T) {
 
 	const keys = 64
 
-	for _, algorithm := range []string{AlgorithmLRU, AlgorithmLFU, AlgorithmClock, AlgorithmCAWOLFU} {
+	for _, algorithm := range shippedAlgorithms() {
 		t.Run(algorithm, func(t *testing.T) {
 			t.Parallel()
 

@@ -57,11 +57,7 @@ func expiryDeadline(item *cache.Item) time.Time {
 		return time.Time{}
 	}
 
-	anchor := item.LastUpdated
-	if anchor.IsZero() {
-		anchor = item.LastAccess
-	}
-
+	anchor := item.WrittenAt()
 	if anchor.IsZero() {
 		return time.Time{}
 	}
@@ -144,7 +140,6 @@ func (dm *DistMemory) applyItem(item *cache.Item) applyOutcome {
 
 	cloned := *item
 
-	dm.recordOriginalPrimary(sh, cloned.Key)
 	sh.items.Set(cloned.Key, &cloned)
 
 	return applyStored
@@ -247,20 +242,16 @@ func (dm *DistMemory) dropIfUnchanged(sh *distShard, key string, stamp writeStam
 	return true
 }
 
-// forgetOwnership drops the per-key rebalance bookkeeping for a key that
-// left the local shard, so those maps track live keys instead of every
-// key the node has ever seen.
+// forgetOwnership drops the record of a hand-over for a key that left
+// the local shard. Only keys kept for the removal grace have one, so the
+// common case costs a read of the map's length.
 func (*DistMemory) forgetOwnership(sh *distShard, key string) {
-	sh.originalPrimaryMu.Lock()
-	delete(sh.originalPrimary, key)
-	sh.originalPrimaryMu.Unlock()
-
-	sh.originalOwnersMu.Lock()
-	delete(sh.originalOwners, key)
-	sh.originalOwnersMu.Unlock()
-
 	sh.removedAtMu.Lock()
-	delete(sh.removedAt, key)
+
+	if len(sh.removedAt) > 0 {
+		delete(sh.removedAt, key)
+	}
+
 	sh.removedAtMu.Unlock()
 }
 

@@ -9,8 +9,8 @@ description:
 
 Go client for `hypercache-server` clusters. It speaks the REST API that
 [every node serves at `/v1/openapi.yaml`](api.md), authenticates, rides out node failures by trying other
-endpoints, and can follow the cluster's membership so that a request for a key goes straight to a node that
-owns it.
+endpoints and trying again, and can follow the cluster's membership so that a request for a key, and every
+item of a batch, goes straight to a node that owns it.
 
 ## Quickstart
 
@@ -181,14 +181,15 @@ When you supply a client, its connection pool is yours to size (see [Connection 
 A call tries endpoints in order of preference until one settles it:
 
 1. For a single-key command (`Set`, `Get`, `GetItem`, `Delete`), when the topology is known: the nodes that
-   own the key, primary first.
+   own the key, primary first. For a request of a batch command: the node that owns its keys (see
+   [Batch operations](#batch-operations)).
 1. The members the cluster reports alive.
 1. The members it reports suspect.
 1. The seeds.
 
 Within a group the starting point rotates from call to call, which spreads the commands that have no owner
-to go to (batches, `Identity`, `Can`). Without `WithTopologyRefresh` only the seeds exist, and calls rotate
-over them.
+to go to (`Identity`, `Can`, and batches while the topology is unknown). Without `WithTopologyRefresh` only
+the seeds exist, and calls rotate over them.
 
 ### What ends a call
 
@@ -202,16 +203,19 @@ over them.
 | A redirect (3xx)                                          | Tries the next endpoint; never follows it            |
 | 404 that is not the cache's `NOT_FOUND` (wrong port/path) | Tries the next endpoint                              |
 | 408, 421, 429                                             | Tries the next endpoint                              |
+| Every endpoint failed in one of the ways above            | Waits and goes over the endpoints again (retries)    |
 | The caller's context is cancelled or its deadline passes  | Stops and returns the context's error                |
 | 401 for an OIDC token that is not fresh                   | Fetches a new token and asks once more               |
 | No token could be obtained (OIDC)                         | Stops with `ErrTokenAcquisition`; no endpoint is hit |
 
-When every endpoint has failed, the error matches `ErrAllEndpointsFailed` **and** what each endpoint
-answered: `errors.Is(err, client.ErrDraining)` is true if any of them was draining, `errors.As` finds a
-`*StatusError` or a `*net.OpError` from any of them, and the message names every endpoint with its failure.
+When every endpoint has failed and the [retries](#retries) are used up, the error matches
+`ErrAllEndpointsFailed` **and** what each endpoint answered the last time it was asked:
+`errors.Is(err, client.ErrDraining)` is true if any of them was draining, `errors.As` finds a `*StatusError`
+or a `*net.OpError` from any of them, and the message names every endpoint with its failure.
 
 Every command of the SDK is safe to deliver twice (a repeated `Set` or `Delete` leaves the same state), which
-is what allows a request that may have reached one endpoint to be sent to another. A write delivered twice
+is what allows a request that may have reached one endpoint to be sent to another, or to the same one again
+after a pause. A write delivered twice
 is still two writes: the second one carries a newer version, so it can land after a value another client
 wrote in between and replace it. That is inherent in retrying a write on a last-write-wins store.
 
@@ -230,12 +234,43 @@ so that a dead node does not cost every call an attempt:
 - When every endpoint is resting, they are tried anyway. A pause is a reason to prefer another endpoint,
   not to fail a call when there is none.
 
+### Retries
+
+```go
+client.WithRetry(2, 50*time.Millisecond) // the default: 2 retries, the first after 50 ms
+client.WithRetry(0, 0)                   // no retries: a call fails once every endpoint has
+```
+
+What takes every endpoint away at once is usually short: a blip of the network between the caller and the
+cluster, or the moment of a rolling restart in which the node that came back is not ready yet. A call that
+has asked every endpoint without being served therefore waits and goes over them again, up to `retries`
+more times:
+
+- The wait before the first retry is `backoff`. It doubles before each further retry and never exceeds one
+  second.
+- Every wait is then shortened by up to half, by an amount that differs from call to call, so that the
+  callers one outage failed do not all come back in the same instant.
+- The caller's context bounds the waits as it bounds the attempts. A call whose deadline falls before the
+  next retry could start does not sleep into the timeout: it returns the failure it has, at once, matching
+  `ErrAllEndpointsFailed`. A context that is cancelled during a wait ends the call there; the error matches
+  the context's error and still carries the failure the call was waiting on.
+- Only a call that every endpoint failed is retried. An answer that settles a call (a miss, a refused
+  credential, a bad request) ends it at the first endpoint, as before.
+- A retry sends the request to endpoints that have had it already. That is allowed under the rule that lets
+  a request move from one endpoint to the next: always when no endpoint can have acted on it, and otherwise
+  only for a request that is safe to deliver twice, which every command of the SDK is.
+
+`New` rejects a negative number of retries, a negative backoff, and a backoff below one millisecond together
+with retries. A backoff above one second is used as one second. With the defaults a call that is never
+served spends between 75 and 150 ms waiting, on top of three walks over the endpoints. Each retry is logged
+at Debug through `WithLogger`, with the wait and the failure it follows.
+
 ### Time limits
 
 The caller's context bounds a call. With a client the SDK built, each attempt against one endpoint is also
 bounded by a 10 second HTTP timeout and connections by a 5 second dial timeout. A call with no deadline of
-its own can therefore take up to one attempt timeout per endpoint; set a deadline on the context to bound
-the call as a whole.
+its own can therefore take up to one attempt timeout per endpoint on each of its walks, three by default;
+set a deadline on the context to bound the call as a whole.
 
 ## Topology refresh
 
@@ -248,7 +283,8 @@ With this option the client asks the cluster for its members right away and then
 
 - every member's advertised client API URL (`api_url`) and state (`alive`, `suspect`, `dead`);
 - the ring parameters (`replication`, `virtual_nodes`), from which it builds the same consistent-hash ring
-  as the nodes, to route single-key commands to a key's owners.
+  as the nodes, to route single-key commands to a key's owners and to divide a batch among the owners of its
+  keys.
 
 Rules the refresh follows:
 
@@ -291,7 +327,8 @@ Every command returns an error that works with `errors.Is` against the package's
 | `client.ErrDraining`            | A node refused because it is shutting down (`DRAINING`)                        |
 | `client.ErrClusterTooSmall`     | A node sees too few members and serves nothing (`CLUSTER_TOO_SMALL`)           |
 | `client.ErrRedirect`            | An endpoint answered with a redirect; the client does not follow it            |
-| `client.ErrAllEndpointsFailed`  | No endpoint served the call                                                    |
+| `client.ErrAllEndpointsFailed`  | No endpoint served the call, retries included                                  |
+| `client.ErrPartialBatch`        | A batch was answered in part; the results come with the error                  |
 | `client.ErrTokenAcquisition`    | No OIDC access token could be obtained                                         |
 | `client.ErrTopologyUnsupported` | `RefreshTopology`: the endpoints do not serve the topology route               |
 | `client.ErrClosed`              | The client was closed                                                          |
@@ -360,9 +397,13 @@ if errors.Is(err, client.ErrAllEndpointsFailed) {
 ```go
 _, err := c.Get(ctx, key)
 if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
-    // The call stopped where it was. It is not reported as a cluster failure.
+    // The call stopped where it was.
 }
 ```
+
+Check for the context first. A call that is cancelled during an attempt is not reported as a cluster
+failure. One that is cancelled while it waits to [retry](#retries) had every endpoint fail before that, and
+its error matches `ErrAllEndpointsFailed` as well.
 
 ## Commands
 
@@ -372,8 +413,8 @@ if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) 
 | `Get(ctx, key)`             | `[]byte, error`              | `ErrNotFound`                                     |
 | `GetItem(ctx, key)`         | `*Item, error`               | `ErrNotFound`; `Item` carries metadata            |
 | `Delete(ctx, key)`          | `error`                      | A missing key is not an error                     |
-| `BatchSet(ctx, items)`      | `[]BatchPutResult, error`    | Per-item `Err`; outer err when the request failed |
-| `BatchGet(ctx, keys)`       | `[]BatchGetResult, error`    | Per-key `Found` flag; misses are not errors       |
+| `BatchSet(ctx, items)`      | `[]BatchPutResult, error`    | Per-item `Err`; `ErrPartialBatch` with results    |
+| `BatchGet(ctx, keys)`       | `[]BatchGetResult, error`    | Per-key `Found`; misses are not errors            |
 | `BatchDelete(ctx, keys)`    | `[]BatchDeleteResult, error` | Per-item `Err`; a missing key is not an error     |
 | `Identity(ctx)`             | `*Identity, error`           | `ErrUnauthorized` if the credentials are rejected |
 | `Can(ctx, capability)`      | `bool, error`                | `ErrBadRequest` on unknown capability strings     |
@@ -465,16 +506,53 @@ The order of `WithLogger` and the OIDC option does not matter.
 ## Batch operations
 
 The single-key methods (`Set`/`Get`/`Delete`) are one HTTP round-trip per call. For hot loops or fan-in
-ingest paths, the `Batch*` methods cut the round-trip count to one per N keys. The wire endpoints are
+ingest paths, the `Batch*` methods carry many keys per round-trip. The wire endpoints are
 `POST /v1/cache/batch/{put,get,delete}` — see [api.md](api.md) for the raw shapes.
 
-A batch goes to one node, which coordinates it; it is not split by key owner.
+### Where a batch goes
+
+A node that receives an item for a key it does not own has to send the item on to the nodes that do, one
+more request between nodes for every such item. The SDK therefore sends every item to an owner in the first
+place:
+
+- **With the topology known** (`WithTopologyRefresh`), the items are grouped by the node that owns their key,
+  and every group is a request of its own to that node. The groups are in flight together. A batch whose
+  keys all belong to one node stays one request and goes to that node.
+- **Without it**, the client cannot tell the owners apart: the batch is one group, sent to one node, which
+  coordinates it.
+- **A request carries at most `client.MaxBatchItems` items** (10,000, the most a node takes in one request).
+  A group with more goes out in several requests, one after the other, all of which ask the same node
+  first. A batch can therefore hold any number of items. The limit the SDK divides by is the number of
+  items, not their size: a request must still fit the request body a node accepts (4 MiB unless the
+  server is built otherwise), and one that does not is refused with a 413.
+- **Each request is a call like any other.** It goes to the node its keys belong to first, moves on to the
+  other endpoints when that node fails (any node can serve any key by forwarding), and is
+  [retried](#retries) when all of them did.
+
+A member the client cannot address is passed over, as for single-key commands: its keys go to their next
+owner, and keys none of whose owners can be addressed travel together to whichever node the client reaches.
+
+### Ordering
+
+The returned results match input order, one result per input item: index `i` of the result is the outcome
+for index `i` of `BatchSet`'s items or of `BatchGet`/`BatchDelete`'s keys, however the batch was divided.
+
+The items of one group are sent, and applied, in the order you gave them. A batch that writes one key more
+than once therefore leaves it with the value named last. Writes to *different* keys of one batch have no
+order between them.
+
+That order is kept by the node that coordinates the group, which stamps its writes with increasing
+versions. A request that fails on one node and is served by another is a second delivery of its writes,
+stamped by another node's clock: what [What ends a call](#what-ends-a-call) says about a write delivered
+twice applies to it.
+
+An answer that does not hold exactly one result for every item sent is refused: the request fails with an
+error saying that the answer does not match the request, instead of results that cannot be told apart.
 
 ### Per-item granularity
 
 Batch results carry **per-item outcomes**. A call can succeed while individual items are refused (an empty
-key, a value that is not valid base64). The outer error is for the request as a whole — transport, auth,
-4xx, every endpoint failing.
+key, a value that is not valid base64). The outer error is about the requests the batch went out as.
 
 ```go
 results, err := c.BatchSet(ctx, []client.BatchSetItem{
@@ -482,8 +560,8 @@ results, err := c.BatchSet(ctx, []client.BatchSetItem{
     {Key: "k2", Value: []byte("v2"), TTL: 5 * time.Minute},
     {Key: "k3", Value: []byte("v3"), TTL: 5 * time.Minute},
 })
-if err != nil {
-    return err // the request as a whole failed
+if err != nil && !errors.Is(err, client.ErrPartialBatch) {
+    return err // nothing of the batch was answered; results is nil
 }
 
 for _, r := range results {
@@ -493,19 +571,56 @@ for _, r := range results {
 }
 ```
 
-`r.Err` is an `error`: nil for an item that went through, a `*StatusError` otherwise. The same shortcuts
-work as for a single-key call — `errors.Is(r.Err, client.ErrBadRequest)`, or `errors.As` for the code and
-the message.
+`r.Err` is an `error`: nil for an item that went through, and otherwise the reason, which works with the
+same shortcuts as the error of a single-key call: `errors.Is(r.Err, client.ErrBadRequest)`, or `errors.As`
+for a `*StatusError` with the code and the message.
+
+### When part of a batch fails
+
+A batch that went out as several requests can be answered in part. What the error and the results say
+together:
+
+| Error                            | Results    | Meaning                                                           |
+| -------------------------------- | ---------- | ----------------------------------------------------------------- |
+| `nil`                            | every item | Every request was answered; an item may still carry its own `Err` |
+| matches `client.ErrPartialBatch` | every item | Some requests were answered and some failed                       |
+| anything else                    | `nil`      | No request was answered                                           |
+
+With `ErrPartialBatch`:
+
+- The items of a request that failed carry that request's failure in their `Err`: for a write or a delete
+  such an item may or may not have been applied, and for a read `Found` is false and says nothing about the
+  key.
+- The other items are exactly as the cluster answered them.
+- The error itself also wraps the failure of the request that carried the earliest such item, so
+  `errors.Is(err, client.ErrAllEndpointsFailed)`, `errors.Is(err, client.ErrDraining)` and `errors.As` for a
+  `*StatusError` work on it as they do on the error of a single-key call.
+
+```go
+results, err := c.BatchGet(ctx, keys)
+if errors.Is(err, client.ErrPartialBatch) {
+    for _, r := range results {
+        if r.Err != nil {
+            retry = append(retry, r.Key) // not answered: neither a hit nor a miss
+        }
+    }
+} else if err != nil {
+    return err
+}
+```
+
+A batch that is one request, as every batch without the topology and under the item limit is, cannot be
+answered in part: it returns results and a nil error, or nil results and an error.
 
 ### Draining nodes
 
 A node that is shutting down refuses writes. For a batch write that means the node took nothing, so the
-client sends the batch to another node, exactly as it does for a single-key write. It recognizes both ways
-a node says so: a 503 with code `DRAINING` for the whole batch, and a 200 in which every item failed with
-`DRAINING`. Only when every endpoint refuses does the call fail, with an error matching `ErrDraining`.
+client sends the request to another node, exactly as it does for a single-key write. It recognizes both ways
+a node says so: a 503 with code `DRAINING` for the whole request, and a 200 in which every item failed with
+`DRAINING`. Only when every endpoint refuses does the request fail, with an error matching `ErrDraining`.
 
 An answer in which only *some* items report `DRAINING` is returned as it is: the node did take part of the
-batch.
+request.
 
 ### `BatchGet` — partial misses
 
@@ -513,25 +628,30 @@ Missing keys are **not errors**. Every requested key gets a result; `Found` flag
 present. `Item` is populated only when `Found` is true.
 
 ```go
-results, _ := c.BatchGet(ctx, []string{"a", "b", "c"})
+results, err := c.BatchGet(ctx, []string{"a", "b", "c"})
+if err != nil && !errors.Is(err, client.ErrPartialBatch) {
+    return err
+}
+
 for _, r := range results {
-    if r.Found {
+    switch {
+    case r.Err != nil:
+        log.Printf("%s not answered: %v", r.Key, r.Err)
+    case r.Found:
         log.Printf("%s = %q (v%d)", r.Key, r.Item.Value, r.Item.Version)
-    } else {
+    default:
         log.Printf("%s missing", r.Key)
     }
 }
 ```
 
+`Found` is false as well for a key whose request failed in a batch that was answered in part, so do not
+drop the error of the call: without `r.Err`, a key the cache was not heard on reads as a miss.
+
 ### Empty input is a no-op
 
 Calling any batch method with an empty slice returns an empty result slice and nil error without
 dispatching an HTTP request. Saves a round-trip on degenerate callers that conditionally build batches.
-
-### Ordering
-
-The returned results match input order. `BatchSet`'s `BatchSetItem` slice, `BatchGet`/`BatchDelete`'s
-keys slice — index `i` of the result is the outcome for index `i` of the input.
 
 ## Production caveats
 
@@ -549,15 +669,17 @@ requests. Set `MaxIdleConnsPerHost` to at least the number of calls you expect t
 
 ### Other
 
-- **Retry policy.** The SDK tries each endpoint once per call; it does not retry a call after every
-  endpoint has failed. Wrap the call in a bounded exponential-backoff helper if you want that.
+- **Retry policy.** A call that every endpoint failed is retried, twice by default, with a short backoff;
+  see [Retries](#retries) and `WithRetry`. Each request of a divided batch is retried on its own. The SDK
+  does not retry an answer that settles a call, and it does not retry a batch that was answered in part:
+  the results say which items to send again.
 - **Request bodies are held in memory** and sent with a known length. A write that lands on a keep-alive
   connection the server has just closed is resent by the transport on a fresh connection; when the transport
   cannot tell that this is safe, the call moves on to another endpoint.
 - **Observability.** Propagate trace context by setting your tracing middleware on the request context —
   it flows into the `http.Request.Context()`, and a transport you supply can add a `traceparent` header.
-  The SDK itself does not add OTel instrumentation. `WithLogger` shows each failover at Debug, refresh failures
-  at Warn and token rotations at Info.
+  The SDK itself does not add OTel instrumentation. `WithLogger` shows each failover and each retry at Debug,
+  refresh failures at Warn and token rotations at Info.
 
 ## See also
 

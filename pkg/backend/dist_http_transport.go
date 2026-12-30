@@ -47,6 +47,9 @@ type DistHTTPTransport struct {
 	// https when the transport carries a TLS configuration, http
 	// otherwise. Peers known by ID go through baseURLFn.
 	scheme string
+	// values is how this node writes and reads the values that have no
+	// wire tag of their own. Its zero value sends them as plain JSON.
+	values wireValues
 }
 
 const statusThreshold = 300
@@ -203,9 +206,26 @@ const (
 	errMsgDoRequest  = "do request"
 )
 
+// SetSerializer makes the transport send the values that have no wire
+// tag of their own through serializer, and restore with it the ones it
+// receives. A nil serializer goes back to plain JSON.
+//
+// The transport a node creates for itself follows WithDistSerializer.
+// This method is for a transport built by the caller and handed over
+// with WithDistTransport, whose configuration is the caller's: give it
+// the serializer of the node it serves, before the node uses it.
+func (t *DistHTTPTransport) SetSerializer(serializer Serializer) {
+	t.values = wireValues{serializer: serializer}
+}
+
 // ForwardSet sends a Set/Replicate request to a remote node.
 func (t *DistHTTPTransport) ForwardSet(ctx context.Context, nodeID string, item *cache.Item, replicate bool) error {
-	reqBody := httpSetRequest{wireItem: toWireItem(item), Replicate: replicate}
+	wire, err := t.values.toWireItem(item)
+	if err != nil {
+		return err
+	}
+
+	reqBody := httpSetRequest{wireItem: wire, Replicate: replicate}
 
 	payloadBytes, err := json.Marshal(&reqBody)
 	if err != nil {
@@ -279,7 +299,7 @@ func (t *DistHTTPTransport) ForwardGet(ctx context.Context, nodeID, key string) 
 
 	switch resp.StatusCode {
 	case http.StatusOK:
-		return decodeGetBody(body, key)
+		return t.values.decodeGetBody(body, key)
 	case http.StatusNotFound:
 		return nil, false, sentinel.ErrBackendNotFound
 	case http.StatusServiceUnavailable:
@@ -292,7 +312,7 @@ func (t *DistHTTPTransport) ForwardGet(ctx context.Context, nodeID, key string) 
 // decodeGetBody decodes an internal read response in one pass: a live
 // item (found), a tombstone (not found, item-shaped marker carrying the
 // delete's stamp), or nothing.
-func decodeGetBody(r io.Reader, key string) (*cache.Item, bool, error) {
+func (v wireValues) decodeGetBody(r io.Reader, key string) (*cache.Item, bool, error) {
 	var resp httpGetResponseIn
 
 	err := readAndUnmarshal(r, &resp)
@@ -312,7 +332,7 @@ func decodeGetBody(r io.Reader, key string) (*cache.Item, bool, error) {
 		return nil, false, errGetResponseWithoutItem
 	}
 
-	item, err := resp.Item.toItem(time.Now(), true)
+	item, err := v.toItem(resp.Item, time.Now(), true)
 	if err != nil {
 		return nil, false, err
 	}
@@ -461,7 +481,7 @@ func (t *DistHTTPTransport) Join(ctx context.Context, address string, members []
 
 // Sync posts one anti-entropy step to the node's `/internal/sync` route.
 func (t *DistHTTPTransport) Sync(ctx context.Context, nodeID string, req *SyncRequest) (*SyncResponse, error) {
-	payload, err := json.Marshal(toWireSyncRequest(req))
+	payload, err := json.Marshal(t.values.toWireSyncRequest(req))
 	if err != nil {
 		return nil, ewrap.Wrap(err, "marshal sync request")
 	}
@@ -498,7 +518,7 @@ func (t *DistHTTPTransport) Sync(ctx context.Context, nodeID string, req *SyncRe
 		return nil, err
 	}
 
-	return wire.toSyncResponse(time.Now())
+	return t.values.toSyncResponse(&wire, time.Now())
 }
 
 // ListKeys asks a node for one page of its matching keys: the ones that

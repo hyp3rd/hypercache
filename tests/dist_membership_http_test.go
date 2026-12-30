@@ -209,13 +209,13 @@ func TestDistMembershipHTTP_DrainingNodeIsNotSuspected(t *testing.T) {
 	addrA := AllocatePort(t)
 	addrB := AllocatePort(t)
 
-	fast := []backend.DistMemoryOption{
-		backend.WithDistHeartbeat(30*time.Millisecond, 90*time.Millisecond, 180*time.Millisecond),
-		backend.WithDistGossipInterval(30 * time.Millisecond),
-	}
+	// A probe over a socket gets 50 ms here. At the speed of the other
+	// tests it would get 15 ms, which a busy machine does not always
+	// leave it, and a probe that runs out of time is a reason to suspect.
+	steady := steadyDetectorOpts()
 
-	a := newHTTPMember(t, "stays", addrA, []string{"drains@" + addrB}, fast...)
-	b := newHTTPMember(t, "drains", addrB, []string{"stays@" + addrA}, fast...)
+	a := newHTTPMember(t, "stays", addrA, []string{"drains@" + addrB}, steady...)
+	b := newHTTPMember(t, "drains", addrB, []string{"stays@" + addrA}, steady...)
 
 	if !Eventually(settleTimeout, func() bool { return SeesAlive(a, "drains") && SeesAlive(b, "stays") }) {
 		t.Fatalf("setup: the two nodes did not meet")
@@ -230,14 +230,14 @@ func TestDistMembershipHTTP_DrainingNodeIsNotSuspected(t *testing.T) {
 		t.Fatalf("/health on a draining node: got %d, want 503 for load balancers", status)
 	}
 
-	// Many dead timeouts later the draining node is still a member in
+	// Several dead timeouts later the draining node is still a member in
 	// good standing.
-	time.Sleep(20 * 180 * time.Millisecond / 10)
+	time.Sleep(2 * steadyDeadAfter)
 
 	const watchRounds = 30
 
 	for range watchRounds {
-		time.Sleep(30 * time.Millisecond)
+		time.Sleep(steadyDeadAfter / watchRounds * 2)
 
 		if !SeesAlive(a, "drains") {
 			t.Fatalf("a draining node stopped being alive in its peer's view: %s", describeMembers(a))

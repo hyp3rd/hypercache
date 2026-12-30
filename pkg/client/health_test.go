@@ -331,7 +331,9 @@ func TestHealth_RestingEndpointsAreTheLastResort(t *testing.T) {
 		st.handle(hostFirst, answerDraining)
 		st.handle(hostOther, answerDraining)
 
-		c := newScriptedClient(t, st, &http.Client{}, twoSeeds())
+		// Without retries a call is one walk over the endpoints, which
+		// is what the counts below are about.
+		c := newScriptedClient(t, st, &http.Client{}, twoSeeds(), WithRetry(0, 0))
 		defer closeClient(t, c)
 
 		for round := 1; round <= 2; round++ {

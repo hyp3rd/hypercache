@@ -1,0 +1,98 @@
+---
+name: bench
+
+# Measures a pull request against its base on one runner and fails when a
+# hot path got slower or allocates more. The selection of benchmarks and
+# the limits are in scripts/ci/bench-compare.sh.
+#
+# Run it by hand against main, with other limits when a result needs a
+# second look, from the Actions tab.
+#
+# A pull request that makes something slower on purpose says so in
+# scripts/ci/bench-accepted.txt, where the reviewer of the pull request
+# reads it: the benchmarks, the reason and a date after which the line no
+# longer counts. What such a line covers is reported and does not fail.
+#
+# The label "bench-accepted" is for a single run that is not worth a line
+# there, such as a runner that had a bad hour twice: the comparison then
+# still runs and reports everything past the limits, and does not fail.
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, labeled, unlabeled]
+    paths:
+      - "**.go"
+      - go.mod
+      - go.sum
+      - "scripts/ci/bench-*"
+      - .github/workflows/bench.yml
+  workflow_dispatch:
+    inputs:
+      max_slowdown:
+        description: Percent of time per operation a benchmark may lose for certain
+        default: "10"
+      max_growth:
+        description: Percent of bytes per operation a benchmark may gain
+        default: "10"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: bench-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  compare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          # The base commit is checked out next to the head from this
+          # clone, so it needs the history.
+          fetch-depth: 0
+      - name: Load project settings
+        id: settings
+        run: |
+          set -a
+          source .project-settings.env
+          set +a
+          echo "go_version=${GO_VERSION}" >> "$GITHUB_OUTPUT"
+      - name: Setup Go
+        uses: actions/setup-go@v7
+        with:
+          go-version: "${{ steps.settings.outputs.go_version }}"
+          check-latest: true
+      - name: Cache Go modules
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/go/pkg/mod
+            ~/.cache/go-build
+          key: ${{ runner.os }}-go-${{ steps.settings.outputs.go_version }}-${{ hashFiles('**/go.sum') }}
+          restore-keys: |
+            ${{ runner.os }}-go-${{ steps.settings.outputs.go_version }}-
+      - name: Install benchstat
+        run: go install golang.org/x/perf/cmd/benchstat@v0.0.0-20261209194708-331cfee220ce
+      - name: Check out the base
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          git worktree add --detach ../bench-base "${BASE_SHA:-origin/main}"
+          (cd ../bench-base && go mod download)
+          go mod download
+      - name: Compare
+        env:
+          BENCH_MAX_SLOWDOWN: ${{ inputs.max_slowdown || '10' }}
+          BENCH_MAX_GROWTH: ${{ inputs.max_growth || '10' }}
+          BENCH_REPORT_ONLY: >-
+            ${{ contains(github.event.pull_request.labels.*.name, 'bench-accepted') && '1' || '' }}
+        run: bash scripts/ci/bench-compare.sh ../bench-base . bench-compare
+      - name: Upload the measurements
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: bench-compare
+          path: bench-compare
+          if-no-files-found: ignore

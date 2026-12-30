@@ -204,6 +204,7 @@ words:
   - miniredis
   - misrouted
   - mkdocs
+  - Modha
   - mrand
   - mset
   - msgpack
@@ -308,7 +309,9 @@ words:
   - Warnf
   - wrapcheck
   - Wrapf
+  - WRONGTYPE
   - xxhash
   - YOLEALR
+  - Zipf
 ignoreWords: []
 import: []

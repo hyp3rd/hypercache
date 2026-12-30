@@ -2,6 +2,7 @@ package eviction
 
 import (
 	"errors"
+	"math"
 	"runtime"
 	"slices"
 	"strconv"
@@ -88,13 +89,21 @@ func numberedKeys(n int) []string {
 	return keys
 }
 
+// shippedAlgorithms returns the names of the algorithms this package
+// ships: those a tracker runs as a policy of its own in every shard.
+func shippedAlgorithms() []string {
+	return []string{AlgorithmLRU, AlgorithmLFU, AlgorithmClock, AlgorithmCAWOLFU, AlgorithmARC}
+}
+
 // TestTracker_EvictsInWriteOrderAcrossShards writes a thousand keys, which
 // spread over all shards, and requires them back in exactly the order
-// they were written.
+// they were written. Every algorithm ranks keys that were written once
+// by the time of that write; the tracker was told no capacity, so
+// "cawolfu" has no sketch that could rank them otherwise.
 func TestTracker_EvictsInWriteOrderAcrossShards(t *testing.T) {
 	t.Parallel()
 
-	for _, algorithm := range []string{AlgorithmLRU, AlgorithmLFU, AlgorithmClock, AlgorithmCAWOLFU} {
+	for _, algorithm := range shippedAlgorithms() {
 		t.Run(algorithm, func(t *testing.T) {
 			t.Parallel()
 
@@ -388,11 +397,14 @@ func TestTracker_EvictAbove_ConcurrentCallersEvictOnlyTheExcess(t *testing.T) {
 		rounds  = 300
 	)
 
-	for _, algorithm := range []string{AlgorithmLRU, AlgorithmLFU, AlgorithmClock} {
+	for _, algorithm := range shippedAlgorithms() {
 		t.Run(algorithm, func(t *testing.T) {
 			t.Parallel()
 
-			tracker := newTestTracker(t, algorithm, testShards)
+			tracker, err := NewTracker(algorithm, testShards, limit)
+			if err != nil {
+				t.Fatalf("NewTracker(%q): %v", algorithm, err)
+			}
 
 			trackGroup(tracker, "held", limit)
 
@@ -472,8 +484,8 @@ func TestTracker_WithoutClockKeepsWriteOrderWithinShard(t *testing.T) {
 // TestTracker_BuildsWithoutReservingMemory checks that the size of a new
 // tracker does not depend on the capacity it is told about. Reserving
 // room for ten million keys up front takes hundreds of megabytes; the
-// budget is far below that and far above what tests running alongside
-// can allocate while the tracker is built.
+// budget is far below that. What tests running alongside allocate while
+// the tracker is built is kept out of the reading by allocatedBy.
 func TestTracker_BuildsWithoutReservingMemory(t *testing.T) {
 	t.Parallel()
 
@@ -482,23 +494,19 @@ func TestTracker_BuildsWithoutReservingMemory(t *testing.T) {
 		budget       = 32 << 20
 	)
 
-	for _, algorithm := range []string{AlgorithmLRU, AlgorithmLFU, AlgorithmClock, AlgorithmCAWOLFU} {
-		var before, after runtime.MemStats
+	for _, algorithm := range shippedAlgorithms() {
+		allocated := allocatedBy(func() {
+			tracker, err := NewTracker(algorithm, testShards, hugeCapacity)
+			if err != nil {
+				t.Fatalf("NewTracker: %v", err)
+			}
 
-		runtime.ReadMemStats(&before)
+			runtime.KeepAlive(tracker)
+		})
 
-		tracker, err := NewTracker(algorithm, testShards, hugeCapacity)
-		if err != nil {
-			t.Fatalf("NewTracker: %v", err)
-		}
-
-		runtime.ReadMemStats(&after)
-
-		if allocated := after.TotalAlloc - before.TotalAlloc; allocated > budget {
+		if allocated > budget {
 			t.Fatalf("%s: building a tracker for capacity %d allocated %d bytes, want at most %d", algorithm, hugeCapacity, allocated, budget)
 		}
-
-		runtime.KeepAlive(tracker)
 	}
 }
 
@@ -518,7 +526,7 @@ func TestTracker_RejectsBadArguments(t *testing.T) {
 		t.Errorf("negative capacity: got %v, want ErrInvalidCapacity", err)
 	}
 
-	_, err = NewTracker("no-such-algorithm", 4, 0)
+	_, err = NewTracker(unknownName, 4, 0)
 	if !errors.Is(err, sentinel.ErrAlgorithmNotFound) {
 		t.Errorf("unknown algorithm: got %v, want ErrAlgorithmNotFound", err)
 	}
@@ -616,14 +624,19 @@ func TestTracker_StaysInStepUnderConcurrentWriters(t *testing.T) {
 		universe = 512
 	)
 
-	for _, algorithm := range []string{AlgorithmLRU, AlgorithmLFU, AlgorithmClock} {
+	for _, algorithm := range shippedAlgorithms() {
 		t.Run(algorithm, func(t *testing.T) {
 			t.Parallel()
 
-			store := &trackedStore{
-				tracker: newTestTracker(t, algorithm, testShards),
-				stored:  make(map[string]struct{}),
+			// A capacity below the number of different keys, so that
+			// the algorithms that size something by it are exercised
+			// with shards that hold more than their share.
+			tracker, err := NewTracker(algorithm, testShards, universe/4)
+			if err != nil {
+				t.Fatalf("NewTracker(%q): %v", algorithm, err)
 			}
+
+			store := &trackedStore{tracker: tracker, stored: make(map[string]struct{})}
 
 			var wg sync.WaitGroup
 
@@ -652,5 +665,206 @@ func (s *trackedStore) requireInStep(t *testing.T) {
 		if _, ok := s.stored[key]; !ok {
 			t.Fatalf("tracker still holds %q, which is no longer stored", key)
 		}
+	}
+}
+
+// TestShardShare covers how a capacity is divided among shards: rounded
+// up, so that the shares together are never less than the capacity, and
+// nothing at all for a cache without a capacity.
+func TestShardShare(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct{ capacity, shards, want int }{
+		{capacity: 0, shards: 32, want: 0},
+		{capacity: -1, shards: 32, want: 0},
+		{capacity: 1, shards: 32, want: 1},
+		{capacity: 32, shards: 32, want: 1},
+		{capacity: 33, shards: 32, want: 2},
+		{capacity: 96, shards: 8, want: 12},
+		{capacity: 100, shards: 8, want: 13},
+		{capacity: 7, shards: 1, want: 7},
+		{capacity: math.MaxInt, shards: 32, want: math.MaxInt/32 + 1},
+	}
+
+	for _, tc := range cases {
+		if got := shardShare(tc.capacity, tc.shards); got != tc.want {
+			t.Errorf("shardShare(%d, %d) = %d, want %d", tc.capacity, tc.shards, got, tc.want)
+		}
+	}
+}
+
+// requireShares fails the test unless every shard of an "arc" tracker
+// works with the given share and every shard of a "cawolfu" tracker has
+// a sketch limited to the given number of words.
+func requireShares(t *testing.T, adaptive, counting *Tracker, share, sketchWords int) {
+	t.Helper()
+
+	for i := range adaptive.shards {
+		subject, ok := adaptive.shards[i].policy.(*arcPolicy)
+		if !ok || subject.capacity != share {
+			t.Fatalf("arc, shard %d: %T works with a share of %d, want %d", i, adaptive.shards[i].policy, subject.capacity, share)
+		}
+
+		requireARCBounds(t, share, subject)
+	}
+
+	for i := range counting.shards {
+		subject, ok := counting.shards[i].policy.(*cawolfuPolicy)
+		if !ok || subject.sketch.limit != sketchWords || len(subject.sketch.table) > sketchWords {
+			t.Fatalf("cawolfu, shard %d: %T has a sketch of %d words limited to %d, want a limit of %d",
+				i, counting.shards[i].policy, len(subject.sketch.table), subject.sketch.limit, sketchWords)
+		}
+	}
+}
+
+// TestTracker_TellsEveryShardItsShareOfTheCapacity follows the capacity
+// from the tracker to the algorithms that size something by it, when
+// the tracker is built and whenever it is resized. A capacity of zero,
+// which a cache without a limit has, leaves "arc" with the smallest
+// share there is and "cawolfu" without a sketch.
+func TestTracker_TellsEveryShardItsShareOfTheCapacity(t *testing.T) {
+	t.Parallel()
+
+	const shards = 8
+
+	adaptive, err := NewTracker(AlgorithmARC, shards, 100)
+	if err != nil {
+		t.Fatalf("NewTracker: %v", err)
+	}
+
+	counting, err := NewTracker(AlgorithmCAWOLFU, shards, 100)
+	if err != nil {
+		t.Fatalf("NewTracker: %v", err)
+	}
+
+	// A hundred keys over eight shards: thirteen each, and a sketch of
+	// two words per key, rounded up to a power of two.
+	requireShares(t, adaptive, counting, 13, 32)
+
+	clock := newTestClock()
+
+	for _, key := range numberedKeys(400) {
+		track(adaptive, key, clock.tick())
+		track(counting, key, clock.tick())
+	}
+
+	requireShares(t, adaptive, counting, 13, 32)
+
+	for _, step := range []struct{ capacity, share, sketchWords int }{
+		{capacity: 1000, share: 125, sketchWords: 256},
+		{capacity: 16, share: 2, sketchWords: 8},
+		{capacity: 0, share: 1, sketchWords: 0},
+		{capacity: 64, share: 8, sketchWords: 16},
+	} {
+		resizeKeepingKeys(t, adaptive, step.capacity)
+		resizeKeepingKeys(t, counting, step.capacity)
+
+		requireShares(t, adaptive, counting, step.share, step.sketchWords)
+	}
+}
+
+// resizeKeepingKeys tells a tracker a new capacity and checks that it
+// tracks the keys it tracked before: a resize evicts nothing.
+func resizeKeepingKeys(t *testing.T, tracker *Tracker, capacity int) {
+	t.Helper()
+
+	tracked := tracker.Len()
+
+	err := tracker.Resize(capacity)
+	if err != nil {
+		t.Fatalf("Resize(%d): %v", capacity, err)
+	}
+
+	if tracker.Len() != tracked || len(tracker.Keys()) != tracked {
+		t.Fatalf("Resize(%d) left %d of %d keys tracked", capacity, tracker.Len(), tracked)
+	}
+}
+
+// requirePublished fails the test unless every shard has published the
+// rank of the key its algorithm gives up next. Evict chooses the shard
+// to take a key from by these ranks alone.
+func requirePublished(t *testing.T, step int, tracker *Tracker) {
+	t.Helper()
+
+	for i := range tracker.shards {
+		shard := &tracker.shards[i]
+
+		shard.mu.Lock()
+
+		want, holds := shard.policy.candidate()
+
+		shard.mu.Unlock()
+
+		if !holds {
+			want = rank{}
+		}
+
+		got := rank{stamp: tracker.stamps[i].Load()}
+		if tracker.classed {
+			got.class = tracker.classes[i].Load()
+		} else {
+			want.class = 0
+		}
+
+		if got != want {
+			t.Fatalf("step %d, shard %d: published rank %+v, the algorithm's candidate has %+v", step, i, got, want)
+		}
+	}
+}
+
+// TestTracker_PublishesTheCandidateOfEveryShard applies a random mix of
+// writes, removals, evictions and changes of capacity and checks after
+// every one that the published ranks are those of the candidates.
+func TestTracker_PublishesTheCandidateOfEveryShard(t *testing.T) {
+	t.Parallel()
+
+	for _, algorithm := range shippedAlgorithms() {
+		t.Run(algorithm, func(t *testing.T) {
+			t.Parallel()
+
+			disturbAndCheckRanks(t, algorithm)
+		})
+	}
+}
+
+// disturbAndCheckRanks is the body of
+// TestTracker_PublishesTheCandidateOfEveryShard for one algorithm.
+func disturbAndCheckRanks(t *testing.T, algorithm string) {
+	t.Helper()
+
+	const (
+		steps    = 20_000
+		universe = 400
+		capacity = 120
+	)
+
+	tracker, err := NewTracker(algorithm, 8, capacity)
+	if err != nil {
+		t.Fatalf("NewTracker(%q): %v", algorithm, err)
+	}
+
+	var (
+		clock = newTestClock()
+		rng   = &sequence{state: 41}
+	)
+
+	for step := range steps {
+		key := "k" + strconv.Itoa(min(rng.below(universe), rng.below(universe)))
+
+		switch roll := rng.below(100); {
+		case roll < 60:
+			track(tracker, key, clock.tick())
+		case roll < 70:
+			untrack(tracker, key)
+		case roll < 97:
+			tracker.EvictAbove(capacity/2, clock.tick(), nil)
+		default:
+			err = tracker.Resize(rng.below(2 * capacity))
+			if err != nil {
+				t.Fatalf("step %d: Resize: %v", step, err)
+			}
+		}
+
+		requirePublished(t, step, tracker)
 	}
 }

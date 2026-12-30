@@ -183,6 +183,11 @@ type SyncResponse struct {
 	// ClearedUpTo is the version of the last Clear the answering node
 	// knows of, zero for none.
 	ClearedUpTo uint64
+	// Clock is the highest version the answering node has issued or
+	// seen, on the answer to a clear call. A clock past the mark of the
+	// call says the node holds writes the mark does not cover. Zero from
+	// a node that does not report it.
+	Clock uint64
 }
 
 // syncEntry is one key as a scan sees it.
@@ -434,7 +439,7 @@ func (dm *DistMemory) serveSync(ctx context.Context, req *SyncRequest) (*SyncRes
 
 	switch req.Op {
 	case SyncOpClear:
-		return &SyncResponse{ClearedUpTo: dm.clearedUpTo.Load()}, nil
+		return &SyncResponse{ClearedUpTo: dm.clearedUpTo.Load(), Clock: dm.clock.latest()}, nil
 
 	case SyncOpTree:
 		return &SyncResponse{Tree: dm.buildTree(peer, leaves), ClearedUpTo: dm.clearedUpTo.Load()}, nil

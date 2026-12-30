@@ -407,9 +407,41 @@ func TestGet_RemovesAnExpiredItemItFinds(t *testing.T) {
 	requireTrackerMatchesStore(t, hyperCache)
 }
 
+// TestGet_DoesNotExtendTheTimeToLive reads an item more often than its
+// time to live lasts. The time to live counts from the write, as Set
+// documents and as the other backends do, so the item must be gone once
+// it is up, however often it was read: reads used to push the deadline
+// out, and an item in steady use never expired.
+func TestGet_DoesNotExtendTheTimeToLive(t *testing.T) {
+	t.Parallel()
+
+	const ttl = 150 * time.Millisecond
+
+	hyperCache := newTestCache(t, 10)
+	ctx := t.Context()
+	written := time.Now()
+
+	require.NoError(t, hyperCache.Set(ctx, "key", "value", ttl))
+
+	for time.Since(written) < 2*ttl {
+		hyperCache.Get(ctx, "key")
+		hyperCache.GetWithInfo(ctx, "key")
+		hyperCache.GetMultiple(ctx, "key")
+
+		time.Sleep(ttl / 15)
+	}
+
+	_, ok := hyperCache.Get(ctx, "key")
+	require.False(t, ok, "an item that was read every %v outlived its time to live of %v", ttl/15, ttl)
+
+	value, err := hyperCache.GetOrSet(ctx, "key", "second", 0)
+	require.NoError(t, err)
+	require.Equal(t, "second", value, "the expired item must have been replaced")
+}
+
 // TestGet_RecordsTheAccess checks what a hit does to the item: its
-// access count goes up and its last access time moves forward, which is
-// what keeps an item that is being read from expiring.
+// access count goes up and its last access time moves forward. Neither
+// changes when the item expires.
 func TestGet_RecordsTheAccess(t *testing.T) {
 	t.Parallel()
 

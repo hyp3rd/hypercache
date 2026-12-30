@@ -20,6 +20,7 @@ func benchAlgorithms() []benchAlgorithm {
 		{name: AlgorithmLFU, make: func(c int) (IAlgorithm, error) { return NewLFUAlgorithm(c) }},
 		{name: AlgorithmCAWOLFU, make: func(c int) (IAlgorithm, error) { return NewCAWOLFU(c) }},
 		{name: AlgorithmClock, make: func(c int) (IAlgorithm, error) { return NewClockAlgorithm(c) }},
+		{name: AlgorithmARC, make: func(c int) (IAlgorithm, error) { return NewARCAlgorithm(c) }},
 	}
 }
 
@@ -178,7 +179,7 @@ func BenchmarkTracker_TrackThenEvict(b *testing.B) {
 
 	keys := benchAlgorithmKeys(2 * capacity)
 
-	for _, algorithm := range []string{AlgorithmLRU, AlgorithmLFU, AlgorithmClock} {
+	for _, algorithm := range benchTrackerAlgorithms() {
 		for _, shards := range []int{1, 32} {
 			b.Run(algorithm+"/shards="+strconv.Itoa(shards), func(b *testing.B) {
 				tracker := newBenchTracker(b, algorithm, shards, keys[:capacity])
@@ -192,6 +193,39 @@ func BenchmarkTracker_TrackThenEvict(b *testing.B) {
 
 					trackKey(tracker, keys[(capacity+i)&(2*capacity-1)], now)
 					tracker.Evict(now, nil)
+				}
+			})
+		}
+	}
+}
+
+// benchTrackerAlgorithms lists the algorithms the tracker benchmarks
+// compare: those a tracker runs as a policy of its own.
+func benchTrackerAlgorithms() []string {
+	return []string{AlgorithmLRU, AlgorithmLFU, AlgorithmClock, AlgorithmCAWOLFU, AlgorithmARC}
+}
+
+// BenchmarkTracker_Rewrite measures a write to a key the tracker holds
+// already, which is what most writes of a cache in use are. It must not
+// allocate, whatever the algorithm.
+func BenchmarkTracker_Rewrite(b *testing.B) {
+	const tracked = 1 << 16
+
+	keys := benchAlgorithmKeys(tracked)
+
+	for _, algorithm := range benchTrackerAlgorithms() {
+		for _, shards := range []int{1, 32} {
+			b.Run(algorithm+"/shards="+strconv.Itoa(shards), func(b *testing.B) {
+				tracker := newBenchTracker(b, algorithm, shards, keys)
+				now := time.Now()
+
+				b.ReportAllocs()
+				b.ResetTimer()
+
+				for i := 0; b.Loop(); i++ {
+					now = now.Add(time.Microsecond)
+
+					trackKey(tracker, keys[(i*7919)&(tracked-1)], now)
 				}
 			})
 		}
@@ -222,6 +256,29 @@ func BenchmarkTracker_TrackParallel(b *testing.B) {
 					i++
 				}
 			})
+		})
+	}
+}
+
+// BenchmarkSketch_Record measures what "cawolfu" pays on every write on
+// top of "lfu": counting the write in the frequency sketch. The table is
+// sized for the keys, as the sketch of a full shard is, once small
+// enough to stay in the processor's cache and once far too large for it.
+func BenchmarkSketch_Record(b *testing.B) {
+	for _, size := range []int{1 << 10, 1 << 20} {
+		b.Run("keys="+strconv.Itoa(size), func(b *testing.B) {
+			keys := benchAlgorithmKeys(size)
+			sketch := &frequencySketch{}
+
+			sketch.resize(size)
+			sketch.fit(size)
+
+			b.ReportAllocs()
+			b.ResetTimer()
+
+			for i := 0; b.Loop(); i++ {
+				sketch.record(keys[(i*7919)&(size-1)])
+			}
 		})
 	}
 }

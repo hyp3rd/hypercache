@@ -244,6 +244,40 @@ func benchmarkPointOperations(b *testing.B, backend redisBackend, value []byte) 
 			must(b, backend.Remove(ctx, "churn"), "Remove")
 		}
 	})
+
+	benchmarkConditionalWrites(b, backend, value)
+}
+
+// benchmarkConditionalWrites measures GetOrSet for a key that is there
+// and for one that is not.
+func benchmarkConditionalWrites(b *testing.B, backend redisBackend, value []byte) {
+	b.Helper()
+
+	ctx := b.Context()
+
+	b.Run("GetOrSetOfAnExistingKey", func(b *testing.B) {
+		item := newItem("hot", value, time.Hour)
+
+		for b.Loop() {
+			_, found, err := getOrSet(ctx, backend, item)
+			if err != nil || !found {
+				b.Fatalf("GetOrSet = (%v, %v), want the item that is there", found, err)
+			}
+		}
+	})
+
+	b.Run("GetOrSetThenRemove", func(b *testing.B) {
+		item := newItem("churn", value, time.Hour)
+
+		for b.Loop() {
+			_, found, err := getOrSet(ctx, backend, item)
+			if err != nil || found {
+				b.Fatalf("GetOrSet = (%v, %v), want the item stored", found, err)
+			}
+
+			must(b, backend.Remove(ctx, "churn"), "Remove")
+		}
+	})
 }
 
 // benchmarkBulkOperations measures the operations on the whole cache,

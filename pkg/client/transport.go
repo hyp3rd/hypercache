@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"net"
 	"net/http"
 	"time"
@@ -58,6 +59,13 @@ const (
 	// allocating.
 	inlinePlan = 16
 
+	// scatterFactor and scatterFold mix the bits of the number a retry
+	// wait is spread by: an odd multiplier that carries a change in a low
+	// bit into every higher one, and a shift that folds the high half
+	// back over the low one.
+	scatterFactor = 0x2545F4914F6CDD1D
+	scatterFold   = 32
+
 	contentTypeJSON  = "application/json"
 	contentTypeBytes = "application/octet-stream"
 
@@ -84,6 +92,10 @@ type request struct {
 	accept      string
 	// key, when set, sends the request to the nodes that own it first.
 	key string
+	// preferred, when set, is the endpoint to ask first, and takes the
+	// place of key: a request for several keys cannot name one, so the
+	// caller works out where it goes.
+	preferred *endpoint
 	// idempotent says that delivering the request twice leaves the
 	// cluster as delivering it once does. Only such a request goes to
 	// another endpoint after a failure that may have reached the first.
@@ -120,10 +132,17 @@ func refuseRedirect(*http.Request, []*http.Request) error { return http.ErrUseLa
 
 // do sends req to the cluster and returns the body of the answer.
 //
-// It walks the endpoints in the order plan gives, skipping the ones
-// that failed recently while others remain, and stops at the first
-// answer that settles the call: a success, or a failure every endpoint
-// would repeat. When the caller's context ends, the call ends with it.
+// It walks the endpoints in the order plan gives, skipping the ones that
+// failed recently while others remain, and stops at the first answer
+// that settles the call: a success, or a failure every endpoint would
+// repeat. When a whole walk ends without such an answer it waits and
+// walks again, as often as the retry setting allows. When the caller's
+// context ends, the call ends with it.
+//
+// The walk over the endpoints in good standing is written out here and
+// not in a function of its own. Nearly every call is served by the first
+// endpoint it asks, and one more call on the way there was 10 ns in the
+// benchmarks, a hundredth of all the client does for a Get.
 func (c *Client) do(ctx context.Context, req *request) ([]byte, error) {
 	err := c.ready(ctx)
 	if err != nil {
@@ -135,47 +154,158 @@ func (c *Client) do(ctx context.Context, req *request) ([]byte, error) {
 		return nil, err
 	}
 
-	var (
-		planBuf, lateBuf [inlinePlan]*endpoint
-		failures         []error
-	)
+	for retry := 0; ; retry++ {
+		var (
+			planBuf, lateBuf [inlinePlan]*endpoint
+			failures         []error
+		)
 
-	plan := c.view.Load().plan(req.key, c.nextRotation(), planBuf[:0])
-	resting := lateBuf[:0]
+		plan := c.view.Load().plan(req, c.nextRotation(), planBuf[:0])
+		resting := lateBuf[:0]
 
-	for i, ep := range plan {
-		verdict := ep.admit(&c.clock)
-		if verdict == admitDown {
-			resting = append(resting, ep)
+		for i, ep := range plan {
+			verdict := ep.admit(&c.clock)
+			if verdict == admitDown {
+				resting = append(resting, ep)
 
-			continue
+				continue
+			}
+
+			// A probe may not take the whole call with it while another
+			// endpoint could still serve it.
+			limited := verdict == admitProbe && (i < len(plan)-1 || len(resting) > 0)
+
+			body, settled, attemptErr := c.attempt(ctx, ep, req, auth, limited)
+			if settled {
+				return body, attemptErr
+			}
+
+			failures = append(failures, attemptErr)
 		}
 
-		// A probe may not take the whole call with it while another
-		// endpoint could still serve it.
-		limited := verdict == admitProbe && (i < len(plan)-1 || len(resting) > 0)
-
-		body, settled, attemptErr := c.attempt(ctx, ep, req, auth, limited)
+		body, settled, lastErr := c.lastResort(ctx, req, auth, resting, failures, retry)
 		if settled {
-			return body, attemptErr
+			return body, lastErr
 		}
-
-		failures = append(failures, attemptErr)
 	}
+}
 
-	// Nothing in good standing served the call. The endpoints that
-	// were skipped are the last resort: the reason they were skipped
-	// may be over.
+// lastResort is what a walk comes to when no endpoint in good standing
+// served the call; failures holds what each of those answered. The
+// endpoints that were skipped are tried all the same: the reason they
+// were skipped may be over. When one of them settles the call,
+// lastResort returns its answer and true.
+//
+// When none does, every endpoint has failed the call. The call then
+// either ends, and lastResort returns its error and true, or may walk
+// again, and lastResort returns false once it has waited for that. retry
+// counts the walks that came before this one.
+func (c *Client) lastResort(
+	ctx context.Context,
+	req *request,
+	auth string,
+	resting []*endpoint,
+	failures []error,
+	retry int,
+) ([]byte, bool, error) {
 	for i, ep := range resting {
 		body, settled, attemptErr := c.attempt(ctx, ep, req, auth, i < len(resting)-1)
 		if settled {
-			return body, attemptErr
+			return body, true, attemptErr
 		}
 
 		failures = append(failures, attemptErr)
 	}
 
-	return nil, &allEndpointsError{failures: failures}
+	err := c.pause(ctx, req, retry, &allEndpointsError{failures: failures})
+
+	return nil, err != nil, err
+}
+
+// pause is what follows a walk in which every endpoint failed. It returns
+// nil when the call may go over the endpoints again, after waiting for
+// it, and otherwise the error the call ends with.
+func (c *Client) pause(ctx context.Context, req *request, retry int, failed *allEndpointsError) error {
+	if retry >= c.settings.retries || !walkAgain(req, failed) {
+		return failed
+	}
+
+	wait := c.retryWait(retry)
+
+	// A wait that lasts until the caller's deadline can only end in a
+	// timeout. The failure in hand tells the caller more than that
+	// would, and tells it now.
+	deadline, bounded := ctx.Deadline()
+	if bounded && time.Until(deadline) <= wait {
+		return failed
+	}
+
+	c.logger.Debug(
+		"client retry",
+		slog.Int("retry", retry+1),
+		slog.Int("of", c.settings.retries),
+		slog.Duration("wait", wait),
+		slog.String("method", req.method),
+		slog.Any("err", failed),
+	)
+
+	timer := time.NewTimer(wait)
+	defer timer.Stop()
+
+	select {
+	case <-timer.C:
+		return nil
+	case <-ctx.Done():
+		return callerGone(ctx.Err(), failed)
+	}
+}
+
+// retryWait returns the pause before the retry numbered retry, counted
+// from zero: the configured backoff, doubled once for every retry before
+// this one, capped, and then shortened by up to half.
+func (c *Client) retryWait(retry int) time.Duration {
+	wait := c.settings.retryBackoff
+
+	for range retry {
+		if wait >= maxRetryBackoff {
+			break
+		}
+
+		wait *= 2
+	}
+
+	wait = min(wait, maxRetryBackoff)
+
+	return wait - c.scatter(wait/2)
+}
+
+// scatter returns a duration from zero to limit that differs from one
+// caller to the next, so that callers which failed in the same moment do
+// not retry in the same moment.
+//
+// That is all it has to do, and it needs no random number generator for
+// it. The rotation counter is different for every call of this client
+// and starts at a random point in every client; the clock tells apart
+// what the counter does not. Multiplying and folding spreads a difference
+// in either over all the bits of the result.
+func (c *Client) scatter(limit time.Duration) time.Duration {
+	if limit <= 0 {
+		return 0
+	}
+
+	mixed := (c.nextRotation()*scatterFactor + c.clock.now()) * scatterFactor
+	folded := (mixed ^ (mixed&math.MaxInt64)>>scatterFold) * scatterFactor
+
+	return time.Duration((folded & math.MaxInt64) % (int64(limit) + 1))
+}
+
+// walkAgain reports whether req may go over the endpoints once more
+// after a walk that ended with failed. Another walk sends the request to
+// endpoints that have had it already, so it follows the rule that lets a
+// request move from one endpoint to the next: a request that is not safe
+// to deliver twice goes again only when no endpoint can have acted on it.
+func walkAgain(req *request, failed *allEndpointsError) bool {
+	return req.idempotent || !failed.mayHaveLanded()
 }
 
 // ready reports why a call cannot start, if it cannot.
@@ -312,8 +442,9 @@ func (c *Client) learn(ep *endpoint, ctxErr, err error) retryClass {
 }
 
 // callerGone builds the result of a call whose context ended during an
-// attempt: the context's error, with the attempt it interrupted.
-func callerGone(ctxErr error, failure *endpointError) error {
+// attempt, or during the wait for a retry: the context's error, with the
+// attempt it interrupted or the failure the call was waiting on.
+func callerGone(ctxErr, failure error) error {
 	if errors.Is(failure, ctxErr) {
 		return fmt.Errorf("hypercache: %w", failure)
 	}

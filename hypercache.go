@@ -242,6 +242,14 @@ type touchBackend interface {
 	Touch(ctx context.Context, key string) bool
 }
 
+// conditionalBackend is the optional interface of a backend that can look
+// a key up and store an item under it as one step. GetOrSet returns the
+// item the key held, and true, when it held one; the given item was stored
+// otherwise.
+type conditionalBackend interface {
+	GetOrSet(ctx context.Context, item *cache.Item) (*cache.Item, bool, error)
+}
+
 // stoppableBackend is implemented by backends that own resources of
 // their own — listeners, background loops — which must be released when
 // the cache stops.

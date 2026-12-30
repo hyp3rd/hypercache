@@ -33,7 +33,7 @@ func TestClose_ConcurrentCallsAreSafe(t *testing.T) {
 
 	for range clients {
 		c, err := client.New(
-			[]string{"http://cache-0.invalid:8080"},
+			[]string{offlineSeed},
 			client.WithHTTPClient(offline),
 			client.WithTopologyRefresh(time.Hour),
 		)

@@ -23,7 +23,26 @@ const (
 	// settleTimeout is how long a test waits for the cluster to reach a
 	// state it is expected to reach.
 	settleTimeout = 10 * time.Second
+
+	// The timings of the tests that require no healthy member ever to
+	// be suspected. A probe may take half a heartbeat, and a node
+	// suspects a member whose probe ran out of time: at test speed that
+	// is 10 ms, which a busy machine does not always grant a goroutine,
+	// and the suspicion that follows is the detector doing its job. With
+	// these a probe has 50 ms, and the ratios are the same.
+	steadyHeartbeat    = 100 * time.Millisecond
+	steadySuspectAfter = 3 * steadyHeartbeat
+	steadyDeadAfter    = 6 * steadyHeartbeat
 )
+
+// steadyDetectorOpts enables the failure detector and gossip at a speed
+// that leaves a probe time to finish on a busy machine.
+func steadyDetectorOpts(extra ...backend.DistMemoryOption) []backend.DistMemoryOption {
+	return append([]backend.DistMemoryOption{
+		backend.WithDistHeartbeat(steadyHeartbeat, steadySuspectAfter, steadyDeadAfter),
+		backend.WithDistGossipInterval(steadyHeartbeat),
+	}, extra...)
+}
 
 // detectorOpts enables the failure detector and gossip at test speed.
 func detectorOpts(extra ...backend.DistMemoryOption) []backend.DistMemoryOption {
@@ -243,11 +262,13 @@ func TestDistMembership_SamplingDoesNotSuspectHealthyMembers(t *testing.T) {
 
 	// One probe per tick: with seven peers each waits for a probe for about
 	// seven ticks, longer than the six-tick dead timeout.
-	nodes := startSplitCluster(t, net, ids, detectorOpts(backend.WithDistHeartbeatSample(1))...)
+	nodes := startSplitCluster(t, net, ids, steadyDetectorOpts(backend.WithDistHeartbeatSample(1))...)
 
 	requireAllSeeAllAlive(t, nodes, ids, "at start")
 
-	const watchFor = 40 * testDeadAfter
+	// Long enough for every member to go without a probe past the dead
+	// timeout several times over.
+	const watchFor = 8 * steadyDeadAfter
 
 	time.Sleep(watchFor)
 
@@ -561,14 +582,22 @@ type deathCounters struct {
 	forgotten    int64 // dead members forgotten so far
 }
 
+// readDeathCounters returns what a node reports about members that died.
+func readDeathCounters(dm *backend.DistMemory) deathCounters {
+	m := dm.Metrics()
+
+	return deathCounters{listedDead: m.MembersDead, declaredDead: m.NodesDead, forgotten: m.NodesRemoved}
+}
+
+// requireDeathCounters fails the test unless the node comes to report
+// want. A node counts a death, and a forgotten member, a moment after
+// the change shows in its membership, so a test that has just seen the
+// change waits for the count instead of reading it at once.
 func requireDeathCounters(t *testing.T, dm *backend.DistMemory, when string, want deathCounters) {
 	t.Helper()
 
-	m := dm.Metrics()
-
-	got := deathCounters{listedDead: m.MembersDead, declaredDead: m.NodesDead, forgotten: m.NodesRemoved}
-	if got != want {
-		t.Fatalf("%s: got %+v, want %+v", when, got, want)
+	if !Eventually(settleTimeout, func() bool { return readDeathCounters(dm) == want }) {
+		t.Fatalf("%s: got %+v, want %+v", when, readDeathCounters(dm), want)
 	}
 }
 

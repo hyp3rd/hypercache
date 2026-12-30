@@ -66,3 +66,12 @@ type bounded interface {
 	// resize makes room for capacity keys.
 	resize(capacity int) error
 }
+
+// apportioned is implemented by policies that size what they remember
+// by the capacity of the cache, without being limited by it in the keys
+// they hold.
+type apportioned interface {
+	// apportion takes the number of keys of the cache's capacity that
+	// fall to the policy's shard, zero when the cache has no capacity.
+	apportion(share int)
+}

@@ -37,10 +37,64 @@ jobs:
       - name: Test (race + shuffle + repeated)
         run: >
           RUN_INTEGRATION_TEST=yes
-          go test -tags test -race -count=10 -shuffle=on -timeout=15m
+          go test -tags test -race -count=10 -shuffle=on -timeout=15m ./...
+
+  # Coverage is taken in a job of its own, in one plain run. It is counted
+  # across packages: a line of pkg/backend that only a test under tests/
+  # reaches counts as covered, which a profile taken package by package
+  # does not see. COVERAGE_MIN in .project-settings.env is the percentage
+  # below which this job fails, as `make cover` does locally.
+  coverage:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Load project settings
+        id: settings
+        run: |
+          set -a
+          source .project-settings.env
+          set +a
+          echo "go_version=${GO_VERSION}" >> "$GITHUB_OUTPUT"
+          echo "coverage_min=${COVERAGE_MIN:-}" >> "$GITHUB_OUTPUT"
+      - name: Setup Go
+        uses: actions/setup-go@v7
+        with:
+          go-version: "${{ steps.settings.outputs.go_version }}"
+          check-latest: true
+      - name: Cache Go modules
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/go/pkg/mod
+            ~/.cache/go-build
+          key: ${{ runner.os }}-go-${{ steps.settings.outputs.go_version }}-${{ hashFiles('**/go.sum') }}
+          restore-keys: |
+            ${{ runner.os }}-go-${{ steps.settings.outputs.go_version }}-
+      - name: Modules
+        run: go mod download
+      - name: Test with coverage across packages
+        run: >
+          RUN_INTEGRATION_TEST=yes
+          go test -tags test -count=1 -timeout=15m -covermode=atomic
+          -coverpkg="$(go list ./... | grep -v '/tests' | paste -sd, -)"
           -coverprofile=coverage.out ./...
+      - name: Summarize
+        env:
+          COVERAGE_MIN: ${{ steps.settings.outputs.coverage_min }}
+        run: |
+          set -o pipefail
+          bash scripts/ci/coverage-summary.sh coverage.out | tee coverage.md
+          {
+            echo "### Coverage"
+            echo
+            cat coverage.md
+          } >> "$GITHUB_STEP_SUMMARY"
       - name: Upload coverage artifact
+        if: always()
         uses: actions/upload-artifact@v7
         with:
           name: coverage
-          path: coverage.out
+          path: |
+            coverage.out
+            coverage.md
+          if-no-files-found: ignore

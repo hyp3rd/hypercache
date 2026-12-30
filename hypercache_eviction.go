@@ -239,7 +239,8 @@ func (hyperCache *HyperCache[T]) prepareTracking(ctx context.Context, previous i
 
 // startTracking makes the tracker follow every key the store holds. A
 // cache without a capacity tracks nothing, so when it is given one the
-// keys already stored are added, least recently accessed first. All
+// keys already stored are added, least recently written first: the
+// algorithms see writes, and a read made in the meantime is none. All
 // writes are held off meanwhile: a key stored during the listing would
 // otherwise be missed and never be evicted.
 func (hyperCache *HyperCache[T]) startTracking(ctx context.Context) error {
@@ -255,10 +256,10 @@ func (hyperCache *HyperCache[T]) startTracking(ctx context.Context) error {
 		return err
 	}
 
-	slices.SortFunc(items, func(a, b *cache.Item) int { return a.LastAccess.Compare(b.LastAccess) })
+	slices.SortFunc(items, func(a, b *cache.Item) int { return a.WrittenAt().Compare(b.WrittenAt()) })
 
 	for _, item := range items {
-		hyperCache.tracker.Shard(item.Key).Track(item.Key, item.LastAccess)
+		hyperCache.tracker.Shard(item.Key).Track(item.Key, item.WrittenAt())
 	}
 
 	return nil

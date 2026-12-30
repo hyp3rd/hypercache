@@ -103,6 +103,8 @@ func getShardIndex(key string) uint32 {
 
 // Set sets the given value under the specified key.
 func (cm *ConcurrentMap) Set(key string, value *Item) {
+	pinWriteTime(value)
+
 	shard := cm.GetShard(key)
 	shard.Lock()
 
@@ -122,6 +124,8 @@ func (cm *ConcurrentMap) Set(key string, value *Item) {
 // else holds the replaced item unless the caller handed out the pointer
 // itself.
 func (cm *ConcurrentMap) Swap(key string, value *Item) (*Item, bool) {
+	pinWriteTime(value)
+
 	shard := cm.GetShard(key)
 	shard.Lock()
 
@@ -134,6 +138,16 @@ func (cm *ConcurrentMap) Swap(key string, value *Item) (*Item, bool) {
 	shard.Unlock()
 
 	return previous, existed
+}
+
+// pinWriteTime gives an item that is stored without a write time the one
+// its time to live counts from at that moment, its last access. Reads
+// move the last access from then on, and without this they would move
+// the item's deadline with it.
+func pinWriteTime(item *Item) {
+	if item != nil && item.LastUpdated.IsZero() {
+		item.LastUpdated = item.LastAccess
+	}
 }
 
 // Get retrieves an element from map under given key.
@@ -291,7 +305,7 @@ func (s *ConcurrentMapShard) access(key string, now time.Time) (*Item, ReadStatu
 		return nil, ReadMiss
 	}
 
-	if item.ExpiredAt(now) {
+	if item.expiredInStore(now) {
 		return nil, ReadExpired
 	}
 
@@ -392,14 +406,14 @@ func (cm *ConcurrentMap) Remove(key string) {
 
 // RemoveExpired removes the item stored under key if its time to live
 // has run out at now, and returns the removed item. The check and the
-// removal happen under one lock, so an item that was replaced or read
-// after the caller saw it expired is judged again and left alone.
+// removal happen under one lock, so an item that was replaced after the
+// caller saw it expired is judged again and left alone.
 func (cm *ConcurrentMap) RemoveExpired(key string, now time.Time) (*Item, bool) {
 	shard := cm.GetShard(key)
 	shard.Lock()
 
 	item, ok := shard.items[key]
-	if !ok || !item.ExpiredAt(now) {
+	if !ok || !item.expiredInStore(now) {
 		shard.Unlock()
 
 		return nil, false
@@ -442,7 +456,7 @@ func (s *ConcurrentMapShard) expiredKeys(now time.Time, keys []string) []string 
 	defer s.RUnlock()
 
 	for key, item := range s.items {
-		if item.ExpiredAt(now) {
+		if item.expiredInStore(now) {
 			keys = append(keys, key)
 		}
 	}

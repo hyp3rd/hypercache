@@ -1,77 +1,23 @@
 package eviction
 
-import (
-	"container/heap"
-	"sync"
+import "github.com/hyp3rd/hypercache/internal/sentinel"
 
-	"github.com/hyp3rd/hypercache/internal/sentinel"
-)
-
-// LFUAlgorithm is an eviction algorithm that uses the Least Frequently Used (LFU) policy to select items for eviction.
-type LFUAlgorithm struct {
-	items  map[string]*Node
-	freqs  *FrequencyHeap
-	mutex  sync.RWMutex
-	length int
-	cap    int
-	seq    uint64 // monotonic sequence to break frequency ties by recency (LRU on ties)
-}
-
-// Node is a node in the LFUAlgorithm.
-type Node struct {
-	key   string
-	value any
-	count int
-	index int
-	last  uint64 // last access sequence (higher = more recent)
-}
-
-// FrequencyHeap is a heap of Nodes.
+// LFUAlgorithm evicts the key that was used the fewest times since it
+// was added, and among keys used equally often the one used longest ago.
+// A use is a Set or a Get.
 //
-//nolint:recvcheck
-type FrequencyHeap []*Node
-
-// Len returns the length of the heap.
-func (fh FrequencyHeap) Len() int { return len(fh) }
-
-// Less returns true if the node at index i has a lower frequency than the node at index j.
-func (fh FrequencyHeap) Less(i, j int) bool {
-	if fh[i].count == fh[j].count {
-		// On ties, evict the least recently used (older last sequence has priority)
-		return fh[i].last < fh[j].last
-	}
-
-	return fh[i].count < fh[j].count
-}
-
-// Swap swaps the nodes at index i and j.
-func (fh FrequencyHeap) Swap(i, j int) {
-	fh[i], fh[j] = fh[j], fh[i]
-	fh[i].index = i
-	fh[j].index = j
-}
-
-// Push adds a node to the heap.
-func (fh *FrequencyHeap) Push(x any) {
-	n := len(*fh)
-
-	node, ok := x.(*Node)
-	if ok {
-		node.index = n
-		*fh = append(*fh, node)
-	}
-}
-
-// Pop removes the last node from the heap.
-func (fh *FrequencyHeap) Pop() any {
-	old := *fh
-	n := len(old)
-	node := old[n-1]
-
-	node.index = -1
-	*fh = old[0 : n-1]
-
-	return node
+// The count ages. Every eviction raises the age to the rank of the key
+// that left, and a key is ranked by the age at its last use plus its
+// count, which stops growing at 255. A key that was used often and then
+// no more keeps its rank while newer keys start from an ever higher age,
+// so it is evicted in the end; a count that never aged would keep it for
+// good. This is LFU with dynamic aging, LFUDA. All operations take
+// constant time.
+//
+// It is the algorithm a cache runs under the name AlgorithmLFU. There
+// it sees writes only: reading an item does not count as a use.
+type LFUAlgorithm struct {
+	store policyStore
 }
 
 // NewLFUAlgorithm creates a new LFUAlgorithm with the given capacity.
@@ -80,120 +26,26 @@ func NewLFUAlgorithm(capacity int) (*LFUAlgorithm, error) {
 		return nil, sentinel.ErrInvalidCapacity
 	}
 
-	return &LFUAlgorithm{
-		items:  make(map[string]*Node),
-		freqs:  &FrequencyHeap{},
-		length: 0,
-		cap:    capacity,
-		seq:    0,
-	}, nil
+	return &LFUAlgorithm{store: newPolicyStore(capacity, newLFUPolicy(&lfuAge{}), false)}, nil
 }
 
-// Evict evicts an item from the cache based on the LFU algorithm.
+// Evict removes the key the algorithm ranks lowest and returns it.
 func (l *LFUAlgorithm) Evict() (string, bool) {
-	l.mutex.Lock()
-	defer l.mutex.Unlock()
-
-	if l.cap == 0 {
-		return "", false
-	}
-
-	return l.internalEvict()
+	return l.store.evict()
 }
 
-// Set sets a key-value pair in the cache.
+// Set stores value under key and counts one use of the key. A full
+// algorithm evicts its lowest-ranked key to make room for a new one.
 func (l *LFUAlgorithm) Set(key string, value any) {
-	l.mutex.Lock()
-	defer l.mutex.Unlock()
-
-	if l.cap == 0 {
-		// Zero-capacity LFU is a no-op
-		return
-	}
-
-	if node, ok := l.items[key]; ok {
-		// Key exists: update value and increment frequency
-		node.value = value
-		node.count++
-
-		l.seq++
-
-		node.last = l.seq
-		heap.Fix(l.freqs, node.index)
-
-		return
-	}
-
-	if l.length == l.cap {
-		_, _ = l.internalEvict()
-	}
-
-	l.seq++
-
-	node := &Node{
-		key:   key,
-		value: value,
-		count: 1,
-		last:  l.seq,
-	}
-
-	l.items[key] = node
-	heap.Push(l.freqs, node)
-
-	l.length++
+	l.store.set(key, value)
 }
 
-// Get gets a value from the cache.
+// Get returns the value stored under key and counts one use of the key.
 func (l *LFUAlgorithm) Get(key string) (any, bool) {
-	l.mutex.Lock()
-	defer l.mutex.Unlock()
-
-	node, ok := l.items[key]
-	if !ok {
-		return nil, false
-	}
-
-	node.count++
-
-	l.seq++
-
-	node.last = l.seq
-	heap.Fix(l.freqs, node.index)
-
-	return node.value, true
+	return l.store.get(key)
 }
 
-// Delete deletes a key-value pair from the cache.
+// Delete removes key.
 func (l *LFUAlgorithm) Delete(key string) {
-	l.mutex.Lock()
-	defer l.mutex.Unlock()
-
-	node, ok := l.items[key]
-	if !ok {
-		return
-	}
-
-	// heap.Remove will maintain heap invariants and update indices
-	heap.Remove(l.freqs, node.index)
-	delete(l.items, key)
-
-	l.length--
-}
-
-// internalEvict evicts an item from the cache based on the LFU algorithm.
-func (l *LFUAlgorithm) internalEvict() (string, bool) {
-	if l.length == 0 {
-		return "", false
-	}
-
-	node, ok := heap.Pop(l.freqs).(*Node)
-	if !ok {
-		return "", false
-	}
-
-	delete(l.items, node.key)
-
-	l.length--
-
-	return node.key, true
+	l.store.remove(key)
 }

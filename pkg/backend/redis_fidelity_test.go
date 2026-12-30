@@ -179,10 +179,12 @@ func TestRedisBackends_ItemFieldsRoundTrip(t *testing.T) {
 			t.Parallel()
 
 			backend := target.start(t).open(t, redisSetup{})
+			// Written a minute ago and read a second ago: well within the
+			// hour it lives for, which counts from the write.
 			accessed := time.Now().Add(-time.Second)
 			want := &cache.Item{
 				Key: "k", Value: "v", Expiration: time.Hour, Size: 1234, AccessCount: 56, Version: 78,
-				LastAccess: accessed, LastUpdated: accessed.Add(-time.Hour), Origin: "node-a",
+				LastAccess: accessed, LastUpdated: accessed.Add(-time.Minute), Origin: "node-a",
 			}
 
 			must(t, backend.Set(t.Context(), want), "Set")

@@ -15,9 +15,7 @@ type algoFactory func(capacity int) (IAlgorithm, error)
 //
 // Algorithm-specific policy assertions (LRU recency order, LFU frequency
 // order, ARC ghost behavior, etc.) belong in each algorithm's own _test
-// file alongside this contract test. ARC keeps its own tests in
-// arc_test.go: which of two keys it evicts depends on its adaptive
-// target, not on the single read the contract relies on.
+// file alongside this contract test.
 func runEvictionContract(t *testing.T, name string, newAlgo algoFactory) {
 	t.Helper()
 
@@ -161,12 +159,18 @@ func TestClockContract(t *testing.T) {
 	runEvictionContract(t, AlgorithmClock, func(c int) (IAlgorithm, error) { return NewClockAlgorithm(c) })
 }
 
+// TestARCContract runs the IAlgorithm contract against the ARC implementation.
+func TestARCContract(t *testing.T) {
+	t.Parallel()
+	runEvictionContract(t, AlgorithmARC, func(c int) (IAlgorithm, error) { return NewARCAlgorithm(c) })
+}
+
 // TestShardedContract runs the IAlgorithm contract against the sharded
 // wrapper, once per algorithm it can be built on.
 func TestShardedContract(t *testing.T) {
 	t.Parallel()
 
-	for _, algorithm := range []string{AlgorithmLRU, AlgorithmLFU, AlgorithmClock, AlgorithmCAWOLFU} {
+	for _, algorithm := range shippedAlgorithms() {
 		runEvictionContract(t, "sharded-"+algorithm, func(c int) (IAlgorithm, error) { return NewSharded(algorithm, c, 4) })
 	}
 }

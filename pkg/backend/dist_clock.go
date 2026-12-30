@@ -63,6 +63,12 @@ func (c *versionClock) observe(version uint64) {
 	}
 }
 
+// latest returns the highest version this clock has issued or observed.
+// Nothing the node holds or has written carries a higher one.
+func (c *versionClock) latest() uint64 {
+	return c.last.Load()
+}
+
 // wallMicros returns the wall clock in microseconds since the Unix epoch.
 // A clock set before 1970 yields 0, which degrades the version clock to
 // a pure logical counter rather than producing a wrapped value.

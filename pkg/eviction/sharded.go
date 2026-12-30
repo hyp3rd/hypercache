@@ -37,8 +37,8 @@ type Sharded struct {
 // power of two so the hash can be masked with `& (shardCount-1)`.
 //
 // algorithmName is one of the registered algorithms (lru, lfu, clock,
-// cawolfu). totalCapacity is the number of keys the wrapper holds across
-// all shards; zero makes every operation a no-op.
+// cawolfu, arc). totalCapacity is the number of keys the wrapper holds
+// across all shards; zero makes every operation a no-op.
 func NewSharded(algorithmName string, totalCapacity, shardCount int) (*Sharded, error) {
 	tracker, err := NewTracker(algorithmName, shardCount, max(totalCapacity, 0))
 	if err != nil {

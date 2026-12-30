@@ -8,6 +8,117 @@ All notable changes to HyperCache are recorded here. The format follows
 
 ### Added
 
+- **Structs, maps and slices keep their Go type between nodes, when the nodes are told how.**
+  [`WithDistSerializer`](pkg/backend/dist_memory.go) gives the distributed backend the `Serializer` the Redis
+  backends already take. Without one, a value that is not bytes, a string or a number still travels as JSON:
+  a replica holds a `map[string]any`, a `[]any` or a `float64`, a forwarded read hands back raw JSON, and the
+  type a caller sees depends on which node answered. With one, such a value is encoded by the node that sends
+  it and restored by the node that receives it, on replication, on a forwarded read and in anti-entropy.
+   - New [`NewNamedTypesJSONSerializer`](pkg/backend/serializer.go) and `TypeNamed[V](name)`, for a cache that
+     holds several types: a value of a named type is written with its name and read back as that type, a
+     `map[string]int` as a `map[string]int`, an `int64` field with all its digits. It works for the Redis
+     backends as well. `NewTypedJSONSerializer[V]` remains the choice for a cache of one type.
+   - A node without a serializer refuses a serialized value, and a node whose serializer does not know a
+     value's type name refuses that value (`ErrUnknownTypeName`), instead of storing something nobody wrote.
+     The sender keeps the write as a hint. A set of names that cannot be told apart is refused when the
+     serializer is built (`ErrInvalidTypeName`).
+   - Every node needs the same serializer. A node of an earlier version stores the encoded bytes as a string,
+     so turn the option on once the whole cluster runs this version. The default, no serializer, changes
+     nothing on the wire.
+   - A value the serializer cannot encode fails the one write it belongs to and is left out of an
+     anti-entropy batch, which goes on without it.
+   - A transport built by the caller takes the serializer through `DistHTTPTransport.SetSerializer`.
+- **`GetOrSet` is one step on the Redis backends.** New `GetOrSet` on
+  [`backend.Redis`](pkg/backend/redis.go) and [`backend.RedisCluster`](pkg/backend/redis_cluster.go), which
+  the cache uses for its own `GetOrSet`. It used to read the key and then write it, two round trips between
+  which every caller that found the key missing stored, and returned, a value of its own. It is now a single
+  `SET` with `NX` and `GET`: of several callers that store under the same missing key, one writes and all of
+  them are given its value, and the call is one round trip whether the key is there or not.
+   - A server older than Redis 7.0 does not know that form and answers with a syntax error. The backend then
+     switches, for good, to a transaction of a conditional `SET` and a `GET`: still one step on the server and
+     one round trip, at the cost of the stored value being sent back to the caller that stored it.
+   - The value travels with every call. Where a large value is nearly always present, a `Get` first saves
+     sending it.
+   - As before, a value under the key that is not an item of this cache, or an item past its own expiration
+     that the server still holds, counts as missing and is replaced.
+- **`arc` is a default eviction algorithm.** [`eviction.AlgorithmARC`](pkg/eviction/eviction.go),
+  `WithEvictionAlgorithm("arc")`: the Adaptive Replacement Cache of Megiddo and Modha (FAST 2003). It keeps
+  items written once apart from items written again and learns how to divide the cache between the two from
+  the keys it evicted, of which it remembers up to as many as the cache holds. Every eviction shard runs its
+  own ARC on its share of the capacity. The policy follows Fig. 4 of the paper request by request;
+  `TestARC_FollowsThePaper` holds it to the figure, written out separately, on seeded traces. With a single
+  eviction shard and a cache that is written only when a read misses, ARC has nothing to learn from and
+  evicts in arrival order; the README explains why.
+- **A comparison of the eviction algorithms in the README**: which one fits which way of writing, what they
+  cost in memory, and hit ratios on three seeded traces that
+  `go test -tags test -run TestHitRatio -v ./pkg/eviction/` reproduces.
+- **The Go client sends every item of a batch to a node that owns its key.** `BatchSet`, `BatchGet` and
+  `BatchDelete` ([`pkg/client/batch.go`](pkg/client/batch.go),
+  [`pkg/client/batch_split.go`](pkg/client/batch_split.go)) sent a batch to whichever node the rotation
+  pointed at, and that node sent on every item it did not own. A client that knows the ring
+  (`WithTopologyRefresh`, or a call to `RefreshTopology`) now groups the items by the first owner of their key
+  it can address and sends each group to that owner, the groups in flight together. A batch whose keys all
+  belong to one node stays one request and goes to that node; without the ring a batch is one request, as
+  before. Each request fails over and is retried like any other call. Against three nodes on one machine a
+  batch of 200 items took 3.5 ms as one request and 0.32 ms divided by owner for writes at a replication
+  factor of 1, 2.06 ms against 0.35 ms for reads at a factor of 2, and the same 9.5 ms for writes at a
+  factor of 3, where every node owns every key.
+   - A batch may hold any number of items. A group above the 10,000 items a node takes in one request
+     (`client.MaxBatchItems`, held equal to the server's limit by a test) goes out in several requests, one
+     after the other, all asking the same node first; such a batch used to be refused with 400. The limit on
+     the size of one request body is unchanged.
+   - The results mirror the input, one per item and in its order, however the batch was divided. The items
+     of one node keep their order, so a key written twice in one batch still ends with the later value.
+   - New sentinel `client.ErrPartialBatch`, new field `BatchGetResult.Err`. When some requests of a batch
+     were answered and others failed, the command returns the results together with an error matching
+     `ErrPartialBatch`. The items of the failed requests carry the failure in their `Err`, and the error also
+     wraps the failure of the request with the earliest such item. A batch none of whose requests was
+     answered returns nil results and the error it returned before.
+- **The Go client retries a call that every endpoint failed.**
+  [`client.WithRetry(retries, backoff)`](pkg/client/options.go). A call used to fail as soon as each endpoint
+  had failed once, which is what a blip of the network or the wrong moment of a rolling restart does to all
+  of them together. It now waits and goes over the endpoints again, twice by default: after 50 ms and after
+  100 ms, each wait shortened by up to half so that callers which failed together do not return together,
+  and never longer than a second. The caller's context bounds the waits: a call whose deadline falls before
+  the next retry returns the failure it has at once, and cancelling ends a wait. The error after the last
+  walk is what the endpoints answered on that walk and matches the sentinels it matched before.
+- **A benchmark gate and a coverage floor in CI.**
+   - [`bench`](.github/workflows/bench.yml) runs on every pull request that touches Go code. It measures the
+     base and the head on the same runner in ten alternating rounds, each a process of its own, over the
+     single-goroutine benchmarks of the hot paths: the ring, the store, the eviction policies, the cache, the
+     distributed backend in one process, and the client's routing. It fails when the samples vouch for a
+     loss: when the whole confidence interval of the change from base to head lies above a limit. The limit
+     is 10% for time and for bytes per operation, and any growth for allocations. A benchmark whose samples
+     agree fails on a loss little above the limit; one whose samples are spread needs a larger loss, and a
+     difference that could be the machine's doing is not held against the change. The selection and the
+     limits are in [`scripts/ci/bench-compare.sh`](scripts/ci/bench-compare.sh), the method in
+     [`scripts/ci/bench-judge.awk`](scripts/ci/bench-judge.awk); `make bench-compare BASE=<checkout>` runs
+     the same comparison locally, in about twenty minutes.
+   - The limits are measured, on a developer machine. One tree was compared with itself in two runs of 110
+     benchmarks and twenty rounds, and the rounds divided at random into two sides 20,000 times: the gate
+     fails 0.1% to 0.3% of the divisions. Judged by medians more than 20% apart that `benchstat` tells from
+     noise, which is what the gate did at first, 2.4% to 3.6% of them fail, and a limit of 10% fails a fifth.
+     A loss of 15% is caught nine times in ten for 66 to 83 of the 110 benchmarks. The ones on a million
+     keys, whose samples are spread by a quarter, need 30% to 50%. Planted in the read path of the store, a
+     loss of 13% failed the gate and one of 2% passed it. A shared runner has not been measured.
+   - A change that makes something slower on purpose says so in
+     [`scripts/ci/bench-accepted.txt`](scripts/ci/bench-accepted.txt), where its reviewer reads it: the
+     benchmarks, the reason, and a date after which the line no longer counts. The gate reports what such a
+     line covers and does not fail. The change that brings in the workflow has two lines: `cawolfu` does
+     real work now where it was `lru` order, and the exported `LFUAlgorithm` is slower at a million keys
+     (under "Changed"). The label `bench-accepted` on a pull request makes a single run report only.
+   - The gate checks itself before it measures:
+     [`scripts/ci/bench-judge-test.sh`](scripts/ci/bench-judge-test.sh) gives the judge measurements whose
+     verdict is known. A judge that stopped working with the runner's `awk` would find nothing, and a gate
+     that finds nothing passes.
+   - The `test` workflow takes coverage in a job of its own, counted across packages: a line of
+     `pkg/backend` that only a test under `tests/` reaches now counts. The old artifact looked at each
+     package through its own tests only. The job writes a table per package to its summary
+     ([`scripts/ci/coverage-summary.sh`](scripts/ci/coverage-summary.sh)); `make cover` does the same
+     locally. `COVERAGE_MIN` in `.project-settings.env` is the floor, 89%: below it the job fails, and so
+     does `make cover`. The module stands at 90.4% (8,735 of 9,662 statements; a second run differed by one
+     statement), and at 90.3% on Linux in a container with four processors.
+
 - **Decommissioning: a node can leave the cluster for good without losing what it holds.**
   [`DistMemory.Decommission`](pkg/backend/dist_decommission.go), `HyperCache.DistDecommission`, and
   `POST /cluster/decommission` on the server's management port. Until now a node removed from a cluster was
@@ -342,6 +453,82 @@ All notable changes to HyperCache are recorded here. The format follows
 
 ### Changed
 
+- **An in-memory item expires when its time to live is up, whether or not it was read** (CO-6).
+  **Breaking** change of behavior. `Set` documents the expiration as a duration after the write, and the
+  Redis and distributed backends have always counted it that way. The in-memory backend counted from the
+  last read instead: every `Get` pushed the deadline out, so an item in steady use never expired and one
+  value could be served for as long as it kept being asked for. The time to live now counts from the write
+  on every backend ([`Item.ExpiredAt`](pkg/cache/v2/item.go), new `Item.WrittenAt`). A read still updates
+  `LastAccess` and `AccessCount`; neither decides when the item expires. An application that relied on
+  reads keeping an item alive has to write the item again to extend its life.
+   - A cache that is given its first capacity while it already holds keys hands them to the eviction
+     algorithm in the order they were written, not in the order they were last read: the algorithms see
+     writes only.
+   - A read costs what it did: the check the in-memory store makes on every hit is kept small enough to be
+     inlined (99 ns before and after for a hit).
+- **`lfu` ages, `cawolfu` remembers, and `eviction.ARC` follows the paper** (EV-11 to EV-13). **Breaking**
+  changes of behavior:
+   - **`lfu` is LFU with dynamic aging.** It counted writes and never forgot: an item written often and then
+     no more stayed until every other item had been written as often. Now an item ranks by the age at its
+     last write plus its count, which stops at 255, and every eviction raises the age to the rank of the item
+     that left, so newer items overtake an old one. On a trace whose popular keys change, the hit ratio of a
+     write-through cache goes from 15.7% to 57.6%. Every operation is still O(1); a write costs 5% to 10%
+     more than before. `lfu` is the algorithm of `NewConfig`, so a cache built from it ages its counts now.
+   - **`cawolfu` no longer evicts in the order of `lru`.** It is `lfu` with a memory of write frequency that
+     outlives eviction: every write is counted in a count-min sketch with four-bit counters, halved
+     periodically, and an item that is added starts with the count the sketch has for its key, 1 to 15. The
+     algorithms see writes only, and a cache that is filled on a miss writes each key once per stay: exact
+     counts are then all 1, and `lru`, `lfu` and `clock` evict in arrival order. That a popular key returns
+     soon after each eviction is what such a workload does tell, and what the sketch records: 59.0% hit
+     ratio on the cache-aside Zipf trace against 53.7% for arrival order. The sketch takes 16 to 32 bytes per
+     item of the capacity, allocated as the cache fills. A write to a cached key costs about 6 ns more than
+     with `lfu`, the write of a new key with its eviction 20 to 33 ns more.
+   - **`eviction.ARC` is the paper's ARC.** The previous type could hold more keys than its capacity (a new
+     key that found T1 and B1 full dropped a ghost and evicted nothing) and kept ghosts beyond the paper's
+     bound.
+   - **`eviction.LFUAlgorithm`, `eviction.CAWOLFU` and `eviction.ARC` run the code the cache runs.** Their
+     constructors and methods are unchanged, and `Get` still counts as a use. The exported helper types
+     `eviction.Node`, `eviction.FrequencyHeap`, `eviction.CAWOLFUNode` and `eviction.CAWOLFULinkedList`,
+     internals of the implementations that were replaced, are gone. `LFUAlgorithm` no longer allocates for a
+     new key and is a third faster up to 65,536 keys; `CAWOLFU`, which was a bare linked list, takes about
+     twice as long per operation. The three types keep their values in a map of their own, next to the map
+     of the policy that orders the keys. Where neither fits the processor's cache that shows: at a million
+     keys, adding a key and evicting one takes `LFUAlgorithm` a quarter to a half longer than before (+26%,
+     +45% and +54% in three runs, from about 600 ns; a profile puts 38% of the time in each map). A cache is
+     not affected, its tracker holds keys only.
+   - `eviction.Tracker.Resize` now also tells `arc` and `cawolfu` each shard's share of the new capacity. A
+     tracker that is told no capacity leaves `arc` next to no ghosts and `cawolfu` no sketch, which makes it
+     rank keys as `lfu` does.
+- **The rebalancer acts on what changed in the ring, and a joining node is no longer sent what it pulls.**
+  ([`pkg/backend/dist_rebalance.go`](pkg/backend/dist_rebalance.go),
+  [`internal/cluster/ring_changes.go`](internal/cluster/ring_changes.go)) A pass used to walk every key a node
+  holds each time the ring was rebuilt, look each one up, and compare its owners with a record kept per key.
+  A node now compares the ring it last settled on with the current one, which yields the stretches of the hash
+  space whose owners changed, and looks only at the keys in those.
+   - A rebuild that changes no owner, which is what a member going suspect and alive again causes, walks no
+     keys: 8.1 ms before, 22 µs now, for a node holding 60,000 keys. A walk that does have stretches to check
+     costs 0.7 ms for those keys.
+   - The two records kept per key are gone. A write no longer updates them: a quorum write is about 6% faster
+     in process, a write followed by a delete 20% faster with 11 allocations instead of 14.
+   - Members that became owners of a stretch are sent its keys by one node, the first of the old owners that
+     is still on the ring, in batches. Before, the primary sent them key by key, and a node that used to be
+     primary handed the key to the new primary, which sent it to every replica again.
+   - A node that joins pulls its share itself while it starts. Its peers used to send it the same keys at the
+     same time: in a test of three nodes and 300 keys the joiner received 300 items it had already pulled.
+     They now send nothing, and the node that would have sent compares notes with the joiner in one
+     anti-entropy round once it reports ready. A joiner that was told not to pull gets its keys in that round.
+   - If the node that is to send fails first, the other old owners check the new owner themselves: as soon as
+     that node is off the ring, or after 240 ticks for each place they stand behind it.
+   - `WithDistReplicaDiffMaxPerTick` now limits the keys sent per tick to members that gained them after a
+     node left or died. It no longer applies to a join, where nothing is sent. `RebalanceScans` counts walks
+     over the keys, not passes, and `RebalanceLastNanos` is the duration of the last pass.
+   - Handing over the keys a node no longer owns, the removal grace and decommissioning work as before.
+- **Go client: three changes a caller may notice.** Retries are on by default: a call no endpoint serves
+  takes 75 to 150 ms longer to fail and reaches every endpoint three times, and an application with a retry
+  loop of its own multiplies the two unless it passes `client.WithRetry(0, 0)`. A batch command can return
+  results together with an error (`ErrPartialBatch`): code that drops the error of `BatchGet` reads a key the
+  cache was not heard on as a miss, so check `Err`. A batch answer that does not hold one result for every
+  item sent is an error instead of a shorter slice.
 - **The key listing pages by key, and a page costs each node one page.**
   ([`pkg/backend/dist_keys.go`](pkg/backend/dist_keys.go)) `GET /v1/cache/keys` used to ask every node for
   every matching key on every request, merge them all and cut the page out by position: on three nodes
@@ -657,6 +844,24 @@ All notable changes to HyperCache are recorded here. The format follows
 
 ### Fixed
 
+- **`Clear` takes what a node with a faster clock wrote.**
+  ([`pkg/backend/dist_clear.go`](pkg/backend/dist_clear.go)) A clear is a version, taken from the clock of
+  the node that clears, and everything written up to it is gone. A write gets its version from the clock of
+  the node that coordinated it, and that clock can be ahead: two machines disagree about the time, or a node
+  issues versions faster than one a microsecond. Such a write, though finished before `Clear` was called,
+  carried a version above the clear's and survived on every node that held it, unless the clearing node
+  held a copy too. A member that is told of a clear now answers with how far its own clock has run, and
+  `Clear` raises its mark to the clock furthest ahead and tells the members again: one call to each member
+  when the clocks agree, two when they do not. A member that could not be reached is not asked, and what it
+  wrote ahead of the mark stays; so does what a node of an earlier version wrote, which does not report its
+  clock. Found through `make test`: `TestDistClear_EmptiesEveryNodeForGood` writes 200 keys in less than
+  200 µs and failed about one time in ten, with the last key left on two nodes.
+- **Three tests no longer count what the tests beside them allocate.**
+  `TestAlgorithms_BuildWithoutReservingMemory`, `TestTracker_BuildsWithoutReservingMemory` and
+  `TestEviction_BuildingACacheReservesNoMemory` read the process's allocation counter once before and once
+  after a constructor, while the other tests of the package ran, and failed when one of those built
+  something large in between: once in eleven runs of `make test-race`. They take the lowest of five
+  readings, which another test cannot raise.
 - **Numbers keep their Go type and their value between nodes.**
   ([`pkg/backend/dist_http_types.go`](pkg/backend/dist_http_types.go)) Only `[]byte` and `string` were tagged
   on the wire. Every number arrived on a replica as a `float64`, which fails the type assertion of the code

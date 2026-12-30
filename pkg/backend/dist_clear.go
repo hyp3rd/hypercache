@@ -29,17 +29,39 @@ import (
 //     so a node that missed a clear learns of it before it can hand
 //     anything back.
 //
+// The mark has to be past every write made before the clear, and a write
+// is versioned by the clock of the node that coordinated it. That clock
+// can be ahead of the clock of the node that clears: machines disagree
+// about the time, and a node that issues versions faster than one a
+// microsecond runs ahead of it. So a member that is told of a clear
+// answers with how far its own clock has run. When that is past the mark,
+// the member holds writes the mark does not cover, and the clear is told
+// again with a mark that does.
+//
 // A write made after the clear carries a higher version and is kept: the
 // clock of every node that adopts a mark moves past it. As with any two
-// operations ordered by version, a write made on another node at about
-// the same time as the clear lands on one side or the other of the mark.
+// operations ordered by version, a write made on another node while the
+// clear is under way lands on one side or the other of the mark.
+
+// clearRounds bounds how often a clear is told to the members: once with
+// the mark of the node that clears, and again for as long as a member
+// answers that its clock is past the mark. The second round covers what
+// every member it reached had written before the clear. A third covers a
+// member that only then could be reached. Past that, a clock that is
+// still ahead belongs to a member that keeps writing while it is told,
+// and those writes are not older than the clear.
+const clearRounds = 3
 
 // Clear empties the cache on every node of the cluster. When it returns,
-// this node and every member it could reach have dropped what they held.
-// A member that could not be reached drops it when it next reconciles
-// with a node that has, and cannot bring a cleared key back meanwhile.
-// With anti-entropy off (WithDistMerkleAutoSync) such a member keeps its
-// copies, and serves them, until it is restarted.
+// this node and every member it could reach have dropped what they held,
+// whatever clock the writes were made by.
+//
+// A member that could not be reached drops what it holds when it next
+// reconciles with a node that was, and cannot bring a cleared key back
+// meanwhile. With anti-entropy off (WithDistMerkleAutoSync) such a member
+// keeps its copies, and serves them, until it is restarted. Its clock is
+// not known to the clear either: what it wrote with a clock ahead of
+// every node that was reached is ordered after the clear, and stays.
 //
 // A node that refuses writes refuses Clear: sentinel.ErrDraining while it
 // drains, sentinel.ErrClusterTooSmall below its minimum cluster size.
@@ -56,13 +78,44 @@ func (dm *DistMemory) Clear(ctx context.Context) error {
 		return sentinel.ErrClusterTooSmall
 	}
 
-	mark := dm.clock.next()
+	var (
+		mark = dm.clock.next()
+		told clearTold
+	)
 
-	dm.adoptClear(mark)
+	for range clearRounds {
+		dm.adoptClear(mark)
 
-	dm.announceClear(ctx, mark)
+		told = dm.announceClear(ctx, mark)
+		if told.furthest <= mark {
+			break
+		}
+
+		// A member's clock is past the mark: it holds writes made before
+		// the clear that the mark does not cover.
+		mark = told.furthest
+	}
+
+	if told.missed > 0 {
+		dm.logger.Warn(
+			"cache cleared; some members could not be told and catch up when they reconcile",
+			slog.Int("members", told.members),
+			slog.Int("not_told", told.missed),
+		)
+	}
 
 	return nil
+}
+
+// clearTold is what telling the members about a clear came to.
+type clearTold struct {
+	// furthest is how far the clock of the member furthest ahead has run,
+	// zero when no member answered.
+	furthest uint64
+	// members is the number of members there were to tell, and missed
+	// how many of them could not be told.
+	members int
+	missed  int
 }
 
 // adoptClear makes mark this node's clear mark when it is newer than the
@@ -183,10 +236,10 @@ func (dm *DistMemory) dropHintsUpTo(mark uint64) {
 
 // announceClear tells every member on the ring about a clear, all at
 // once. A member that does not confirm catches up when it reconciles.
-func (dm *DistMemory) announceClear(ctx context.Context, mark uint64) {
+func (dm *DistMemory) announceClear(ctx context.Context, mark uint64) clearTold {
 	transport := dm.loadTransport()
 	if transport == nil || dm.membership == nil {
-		return
+		return clearTold{}
 	}
 
 	peers := dm.ringPeers()
@@ -194,11 +247,14 @@ func (dm *DistMemory) announceClear(ctx context.Context, mark uint64) {
 	var (
 		wg   sync.WaitGroup
 		told atomic.Int64
+		// The furthest any member's clock has run: a clock is a value
+		// that only moves up, which is what is wanted here too.
+		furthest versionClock
 	)
 
 	for _, peer := range peers {
 		wg.Go(func() {
-			_, err := transport.Sync(ctx, string(peer.ID), &SyncRequest{
+			resp, err := transport.Sync(ctx, string(peer.ID), &SyncRequest{
 				Op: SyncOpClear, From: string(dm.localNode.ID), ClearedUpTo: mark,
 			})
 			if err != nil {
@@ -212,16 +268,14 @@ func (dm *DistMemory) announceClear(ctx context.Context, mark uint64) {
 			}
 
 			told.Add(1)
+
+			if resp != nil {
+				furthest.observe(resp.Clock)
+			}
 		})
 	}
 
 	wg.Wait()
 
-	if missed := len(peers) - int(told.Load()); missed > 0 {
-		dm.logger.Warn(
-			"cache cleared; some members could not be told and catch up when they reconcile",
-			slog.Int("members", len(peers)),
-			slog.Int("not_told", missed),
-		)
-	}
+	return clearTold{furthest: furthest.latest(), members: len(peers), missed: len(peers) - int(told.Load())}
 }

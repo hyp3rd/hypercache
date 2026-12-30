@@ -241,12 +241,26 @@ type namedCall struct {
 	run  func() error
 }
 
+// getOrSetError runs GetOrSet and returns its error alone.
+func getOrSetError(ctx context.Context, backend redisBackend, key string) error {
+	conditional, ok := backend.(redisConditionalBackend)
+	if !ok {
+		return errNotConditional
+	}
+
+	_, _, err := conditional.GetOrSet(ctx, newItem(key, "v", 0))
+
+	return err
+}
+
 // successfulWrites returns every kind of call that changes a cache, in an
 // order in which each of them succeeds.
 func successfulWrites(ctx context.Context, backend redisBackend) []namedCall {
 	return []namedCall{
 		{name: "Set", run: func() error { return backend.Set(ctx, newItem("k", "v", 0)) }},
 		{name: "Set with expiration", run: func() error { return backend.Set(ctx, newItem("k2", "v", time.Minute)) }},
+		{name: "GetOrSet of a missing key", run: func() error { return getOrSetError(ctx, backend, "k3") }},
+		{name: "GetOrSet of an existing key", run: func() error { return getOrSetError(ctx, backend, "k3") }},
 		{name: "Remove of an existing key", run: func() error { return backend.Remove(ctx, "k") }},
 		{name: "Remove of a missing key", run: func() error { return backend.Remove(ctx, "k") }},
 		{name: "Remove of no keys", run: func() error { return backend.Remove(ctx) }},
@@ -549,6 +563,7 @@ func failures(t *testing.T, backend redisBackend) map[string]error {
 	}
 
 	_, _, results["GetE"] = backend.GetE(ctx, "k")
+	results["GetOrSet"] = getOrSetError(ctx, backend, "k3")
 	_, results["CountE"] = backend.CountE(ctx)
 	_, results["List"] = backend.List(ctx)
 

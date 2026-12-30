@@ -5,8 +5,21 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"slices"
+	"strconv"
 	"time"
 )
+
+// stubMaxBatchItems is the server's limit on the items of one batch
+// request. Like the server, a stub node refuses a larger batch as a whole.
+const stubMaxBatchItems = 10_000
+
+// stubBatchCall is one batch request a node received: its route and the
+// keys it carried, in the order of the request.
+type stubBatchCall struct {
+	route string
+	keys  []string
+}
 
 // Wire shapes of the batch routes, field for field as the server
 // declares them.
@@ -70,6 +83,16 @@ func (n *stubNode) serveBatch(w http.ResponseWriter, r *http.Request, path strin
 		return
 	}
 
+	inFlight := n.batchesInFlight.Add(1)
+	defer n.batchesInFlight.Add(-1)
+
+	for {
+		peak := n.batchPeak.Load()
+		if inFlight <= peak || n.batchPeak.CompareAndSwap(peak, inFlight) {
+			break
+		}
+	}
+
 	switch path {
 	case routeBatchGet:
 		n.serveBatchGet(w, body)
@@ -80,6 +103,71 @@ func (n *stubNode) serveBatch(w http.ResponseWriter, r *http.Request, path strin
 	}
 }
 
+// recordBatch notes a batch request this node received, whatever the
+// node goes on to answer.
+func (n *stubNode) recordBatch(route string, keys []string) {
+	n.seenMu.Lock()
+	defer n.seenMu.Unlock()
+
+	n.batches = append(n.batches, stubBatchCall{route: route, keys: slices.Clone(keys)})
+}
+
+// refusesBatch answers a batch the node does not serve and reports that
+// it did: one above the server's item limit, refused as a whole with 400,
+// and one that carries the poisoned key, failed with 500.
+func (n *stubNode) refusesBatch(w http.ResponseWriter, keys []string) bool {
+	if len(keys) > stubMaxBatchItems {
+		writeError(w, http.StatusBadRequest, codeBadRequest, "a batch holds at most "+strconv.Itoa(stubMaxBatchItems)+" items")
+
+		return true
+	}
+
+	poisoned := n.poisonKey.Load()
+	if poisoned != nil && slices.Contains(keys, *poisoned) && n.poisonLeft.Add(-1) >= 0 {
+		writeError(w, http.StatusInternalServerError, codeInternal, "the batch carries a poisoned key")
+
+		return true
+	}
+
+	return false
+}
+
+// batchCalls returns the keys of every batch request this node received
+// on route, one slice per request, in the order the requests arrived.
+func (n *stubNode) batchCalls(route string) [][]string {
+	n.seenMu.Lock()
+	defer n.seenMu.Unlock()
+
+	var out [][]string
+
+	for _, call := range n.batches {
+		if call.route == route {
+			out = append(out, call.keys)
+		}
+	}
+
+	return out
+}
+
+// poison makes every node fail its next times batch requests that carry
+// key.
+func (sc *stubCluster) poison(key string, times int64) {
+	for _, node := range sc.nodes {
+		node.poisonLeft.Store(times)
+		node.poisonKey.Store(&key)
+	}
+}
+
+// answered returns the results a node writes: all of them, or all but
+// the last when the node is set to answer short.
+func answered[T any](n *stubNode, results []T) []T {
+	if n.shortAnswers.Load() && len(results) > 0 {
+		return results[:len(results)-1]
+	}
+
+	return results
+}
+
 func (n *stubNode) serveBatchGet(w http.ResponseWriter, body []byte) {
 	var req stubBatchGetRequest
 
@@ -87,6 +175,12 @@ func (n *stubNode) serveBatchGet(w http.ResponseWriter, body []byte) {
 	if err != nil {
 		writeError(w, http.StatusBadRequest, codeBadRequest, "invalid JSON: "+err.Error())
 
+		return
+	}
+
+	n.recordBatch(routeBatchGet, req.Keys)
+
+	if n.refusesBatch(w, req.Keys) {
 		return
 	}
 
@@ -111,7 +205,7 @@ func (n *stubNode) serveBatchGet(w http.ResponseWriter, body []byte) {
 		})
 	}
 
-	writeJSON(w, http.StatusOK, map[string]any{jsonResults: results, jsonNode: n.id})
+	writeJSON(w, http.StatusOK, map[string]any{jsonResults: answered(n, results), jsonNode: n.id})
 }
 
 func (n *stubNode) serveBatchPut(w http.ResponseWriter, body []byte) {
@@ -124,9 +218,20 @@ func (n *stubNode) serveBatchPut(w http.ResponseWriter, body []byte) {
 		return
 	}
 
+	keys := make([]string, 0, len(req.Items))
+	for _, item := range req.Items {
+		keys = append(keys, item.Key)
+	}
+
+	n.recordBatch(routeBatchPut, keys)
+
 	if n.draining.Load() && !n.perItemDraining.Load() {
 		writeError(w, http.StatusServiceUnavailable, codeDraining, msgDraining)
 
+		return
+	}
+
+	if n.refusesBatch(w, keys) {
 		return
 	}
 
@@ -135,7 +240,7 @@ func (n *stubNode) serveBatchPut(w http.ResponseWriter, body []byte) {
 		results = append(results, n.applyBatchPut(item))
 	}
 
-	writeJSON(w, http.StatusOK, map[string]any{jsonResults: results, jsonNode: n.id})
+	writeJSON(w, http.StatusOK, map[string]any{jsonResults: answered(n, results), jsonNode: n.id})
 }
 
 // applyBatchPut stores one batch item, or reports why it could not.
@@ -174,9 +279,15 @@ func (n *stubNode) serveBatchDelete(w http.ResponseWriter, body []byte) {
 		return
 	}
 
+	n.recordBatch(routeBatchDelete, req.Keys)
+
 	if n.draining.Load() && !n.perItemDraining.Load() {
 		writeError(w, http.StatusServiceUnavailable, codeDraining, msgDraining)
 
+		return
+	}
+
+	if n.refusesBatch(w, req.Keys) {
 		return
 	}
 
@@ -186,7 +297,7 @@ func (n *stubNode) serveBatchDelete(w http.ResponseWriter, body []byte) {
 		results = append(results, n.applyBatchDelete(key))
 	}
 
-	writeJSON(w, http.StatusOK, map[string]any{jsonResults: results, jsonNode: n.id})
+	writeJSON(w, http.StatusOK, map[string]any{jsonResults: answered(n, results), jsonNode: n.id})
 }
 
 // applyBatchDelete removes one key, or reports why it could not.

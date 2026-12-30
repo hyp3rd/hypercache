@@ -27,6 +27,10 @@ On equal versions the lower origin wins. Replicas apply both writes and deletes 
 so a re-delivered or reordered message is harmless.
 
 Concurrent writes to one key are ordered, not merged, and the order follows wall clocks: run NTP on every node.
+Two operations on one key that are sent through different nodes, closer together than the clocks of those
+nodes are apart, can be ordered the wrong way round: a write or a delete sent through the node whose clock is
+behind is acknowledged and loses to the copy it was meant to replace. A node knows the version of a copy only
+when it holds one.
 
 ## Consistency levels
 
@@ -223,11 +227,20 @@ node's clock; that version is the clear mark, and every write and delete up to i
 - marks only grow, and two nodes that reconcile exchange theirs before they compare what they hold, so a
   node that missed a clear learns of it before it can hand anything back.
 
-When `Clear` returns, the node and every member it could reach have dropped what they held. A member that
-could not be reached catches up at its next reconciliation (`WithDistMerkleAutoSync`, 30 s on the server);
-with anti-entropy off it keeps its copies, and serves them, until it is restarted. A write made after the
-clear carries a higher version and is kept. A write made on another node at about the same moment lands on
-one side of the mark or the other, like any two operations ordered by version.
+The mark has to be past every write made before the clear, and a write gets its version from the clock of
+the node that coordinated it. That clock can be ahead of the clock of the node that clears: machines disagree
+about the time, and a node that issues versions faster than one a microsecond runs ahead of it. So every
+member answers a clear with how far its own clock has run. When one is past the mark, it holds writes the
+mark does not cover: the mark is raised to that clock and every member is told again. A clear takes one call
+to each member when the clocks agree and two when they do not.
+
+When `Clear` returns, the node and every member it could reach have dropped what they held, whatever clock
+the writes were made by. A member that could not be reached catches up at its next reconciliation
+(`WithDistMerkleAutoSync`, 30 s on the server); with anti-entropy off it keeps its copies, and serves them,
+until it is restarted. Its clock is not known to the clear either: what it wrote with a clock ahead of every
+node that was reached counts as written after the clear, and stays. A write made after the clear carries a
+higher version and is kept. A write made on another node while the clear is under way lands on one side of
+the mark or the other, like any two operations ordered by version.
 
 `Clear` is a write: a draining node refuses it with `ErrDraining`, a node below its minimum cluster size
 with `ErrClusterTooSmall`. The server exposes it as `POST /clear` on the management port.
@@ -279,17 +292,33 @@ Recency follows writes on every owner, and reads on the node that served them.
 
 ## Rebalancing
 
-When the ring changes, each node looks after the keys it holds:
+A node remembers the ring it last brought its keys in line with. When the ring has been rebuilt it compares
+the two, which gives the stretches of the hash space whose owners changed. Keys outside those stretches are
+not looked at, and a rebuild that changed no owner, such as a member that was suspected and is alive again,
+costs no walk over the keys at all. Nothing is recorded per key.
 
-- A key it no longer owns is handed to the key's primary, which passes it to its replicas. The local copy is
-  released once the primary confirmed it, at once or after `WithDistRemovalGrace`.
-- A key whose primary moved away from this node is handed over the same way.
-- A key it is still primary for is sent to the replicas that are new, at most
-  `WithDistReplicaDiffMaxPerTick` per tick.
+For a stretch a node was an owner of:
 
-A pass over the local keys runs when the ring was rebuilt, when the previous pass left work undone, and
-occasionally as a safety net; an idle tick does no work. A hand-over that fails is queued as a hint and
-retried on the next pass. A key is never released before another node is known to hold it.
+- **It is no longer an owner.** Every key it holds there is handed to the key's primary, which passes it to
+  its replicas. The local copy is released once the primary confirmed it, at once or after
+  `WithDistRemovalGrace`.
+- **It still is, and other members became owners.** One node sends them the keys: the first of the old owners
+  that is still on the ring. Every node works that out the same way, so a key reaches a new owner once. The
+  sends go in batches, at most `WithDistReplicaDiffMaxPerTick` keys per tick.
+- **The new owner has just joined.** A joining node pulls its share itself while it starts (see
+  [Starting and restarting a node](#starting-and-restarting-a-node)), so it is sent nothing. Once it reports
+  that it has caught up, the node that would have sent the keys compares notes with it in one anti-entropy
+  round, which moves only what is missing: nothing after a complete start, everything when the new node was
+  told not to pull.
+
+The node that is to send can fail before it has. The other old owners of a stretch check the new owner in
+the same way when that node drops off the ring, or after 240 ticks for each place they stand behind it,
+whichever comes first.
+
+A pass that could not finish leaves the remembered ring where it was, so the next pass finds the same work
+plus whatever changed in between. A hand-over that fails is queued as a hint as well. A key is never released
+before another node is known to hold it. Every 240 ticks a walk over all keys looks for the ones a node holds
+without owning them; an idle tick does no work.
 
 ## Tombstones and expiry
 
@@ -303,10 +332,47 @@ retried on the next pass. A key is never released before another node is known t
 - TTL expiry is local: every replica drops the item when the absolute deadline carried with it passes. It
   leaves no tombstone and sends nothing.
 
+## Value types between nodes
+
+A value keeps its Go type from node to node when it is a `[]byte`, a `string`, a `bool`, or one of the
+integer and float types. The server binary stores bytes only, so this is all it needs.
+
+A program that embeds the backend and stores structs, maps or slices has to say how they travel. Without
+that they go as JSON: a node that stores a replicated copy holds a `map[string]any`, a `[]any` or a
+`float64`, and a node that reads the value from another is handed the raw JSON, so the type depends on which
+node answered. `WithDistSerializer` fixes it with the same `Serializer` the Redis backends take:
+
+```go
+serializer, err := backend.NewNamedTypesJSONSerializer(
+    backend.TypeNamed[Session]("session"),
+    backend.TypeNamed[map[string]int]("counters"),
+)
+// ...
+backend.WithDistSerializer(serializer)
+```
+
+| Serializer | A struct or map arrives on another node as |
+| --- | --- |
+| none (the default) | `map[string]any`, slices as `[]any`, numbers as `float64`; raw JSON on a forwarded read |
+| `backend.NewTypedJSONSerializer[V]()` | `V`, for a cache whose serialized values all have one type |
+| `backend.NewNamedTypesJSONSerializer(...)` | the named type; a type that was not named arrives as with none |
+| your own `backend.Serializer` | whatever it decodes into the `*any` it is given |
+
+- Every node needs the same serializer. A node without one refuses a serialized value instead of storing its
+  bytes, and a node whose serializer does not know a value's type name refuses that value: the write is kept
+  as a hint and delivered once the node can read it.
+- In a cluster that is being upgraded, turn the serializer on once every node runs a version that knows it:
+  a node of an earlier version stores the encoded bytes as a string.
+- The node a value is written on keeps the value it was given. The serializer is what makes the other nodes
+  agree with it.
+- A transport built by the caller and passed with `WithDistTransport` is given the serializer with
+  `DistHTTPTransport.SetSerializer`.
+
 ## Transports
 
 `DistTransport` is the interface nodes talk through. `DistHTTPTransport` is used between processes;
-`InProcessTransport` connects nodes inside one process for tests.
+`InProcessTransport` connects nodes inside one process for tests. Nodes on the in-process transport hand each
+other the values themselves, so no serializer is involved there.
 
 | Route (peer port) | Purpose |
 | --- | --- |

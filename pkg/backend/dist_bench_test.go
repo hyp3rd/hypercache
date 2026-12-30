@@ -57,24 +57,24 @@ func benchDistCluster(b *testing.B, n int, opts ...DistMemoryOption) []*DistMemo
 		nodes = append(nodes, dm)
 	}
 
-	benchWaitReady(b, nodes)
+	waitReady(b, nodes)
 
 	return nodes
 }
 
-// benchWaitReady blocks until every node has finished the pull it runs
+// waitReady blocks until every node has finished the pull it runs
 // at start. A node still catching up does not answer reads for its
 // peers, so a benchmark started earlier would time the cluster's first
 // moments instead of its steady state.
-func benchWaitReady(b *testing.B, nodes []*DistMemory) {
-	b.Helper()
+func waitReady(tb testing.TB, nodes []*DistMemory) {
+	tb.Helper()
 
 	deadline := time.Now().Add(10 * time.Second)
 
 	for _, node := range nodes {
 		for !node.Ready() {
 			if time.Now().After(deadline) {
-				b.Fatalf("node %s is not ready", node.LocalNodeID())
+				tb.Fatalf("node %s is not ready", node.LocalNodeID())
 			}
 
 			time.Sleep(time.Millisecond)
@@ -239,31 +239,32 @@ func BenchmarkDistGet_3Nodes_One_Parallel(b *testing.B) {
 	})
 }
 
-// benchLoopbackAddr returns a free loopback address for a benchmark node.
-func benchLoopbackAddr(b *testing.B) string {
-	b.Helper()
+// loopbackAddr returns a free loopback address for a node.
+func loopbackAddr(tb testing.TB) string {
+	tb.Helper()
 
 	var lc net.ListenConfig
 
 	ln, err := lc.Listen(context.Background(), "tcp", "127.0.0.1:0")
 	if err != nil {
-		b.Fatalf("allocate port: %v", err)
+		tb.Fatalf("allocate port: %v", err)
 	}
 
 	addr := ln.Addr().String()
 
 	err = ln.Close()
 	if err != nil {
-		b.Fatalf("release port: %v", err)
+		tb.Fatalf("release port: %v", err)
 	}
 
 	return addr
 }
 
-// benchHTTPCluster builds a three-node, RF=3 cluster whose nodes
-// replicate over the real HTTP transport on loopback.
-func benchHTTPCluster(b *testing.B, opts ...DistMemoryOption) []*DistMemory {
-	b.Helper()
+// httpCluster builds a three-node cluster whose nodes replicate over the
+// real HTTP transport on loopback, every key to all three unless opts
+// say otherwise.
+func httpCluster(tb testing.TB, opts ...DistMemoryOption) []*DistMemory {
+	tb.Helper()
 
 	const nodeCount = 3
 
@@ -272,7 +273,7 @@ func benchHTTPCluster(b *testing.B, opts ...DistMemoryOption) []*DistMemory {
 
 	for i := range nodeCount {
 		ids[i] = "http-bench-" + strconv.Itoa(i+1)
-		addrs[i] = benchLoopbackAddr(b)
+		addrs[i] = loopbackAddr(tb)
 	}
 
 	nodes := make([]*DistMemory, 0, nodeCount)
@@ -294,20 +295,20 @@ func benchHTTPCluster(b *testing.B, opts ...DistMemoryOption) []*DistMemory {
 
 		bi, err := NewDistMemory(context.Background(), nodeOpts...)
 		if err != nil {
-			b.Fatalf("new node: %v", err)
+			tb.Fatalf("new node: %v", err)
 		}
 
 		dm, ok := bi.(*DistMemory)
 		if !ok {
-			b.Fatalf("unexpected backend type %T", bi)
+			tb.Fatalf("unexpected backend type %T", bi)
 		}
 
-		b.Cleanup(func() { _ = dm.Stop(context.Background()) })
+		tb.Cleanup(func() { _ = dm.Stop(context.Background()) })
 
 		nodes = append(nodes, dm)
 	}
 
-	benchWaitReady(b, nodes)
+	waitReady(tb, nodes)
 
 	return nodes
 }
@@ -316,7 +317,7 @@ func benchHTTPCluster(b *testing.B, opts ...DistMemoryOption) []*DistMemory {
 // the HTTP transport, the path a real cluster takes. The coordinator
 // rotates across the nodes.
 func BenchmarkDistSet_HTTP_3Nodes_Quorum(b *testing.B) {
-	nodes := benchHTTPCluster(b, WithDistWriteConsistency(ConsistencyQuorum))
+	nodes := httpCluster(b, WithDistWriteConsistency(ConsistencyQuorum))
 	ctx := context.Background()
 	keys := benchKeys()
 	value := []byte(strings.Repeat("v", benchValueSize))
@@ -338,7 +339,7 @@ func BenchmarkDistSet_HTTP_3Nodes_Quorum(b *testing.B) {
 // HTTP from many goroutines: the connection pool between nodes is what
 // this exercises.
 func BenchmarkDistSet_HTTP_3Nodes_Parallel(b *testing.B) {
-	nodes := benchHTTPCluster(b, WithDistWriteConsistency(ConsistencyQuorum))
+	nodes := httpCluster(b, WithDistWriteConsistency(ConsistencyQuorum))
 	ctx := context.Background()
 	keys := benchKeys()
 	value := []byte(strings.Repeat("v", benchValueSize))
@@ -358,7 +359,7 @@ func BenchmarkDistSet_HTTP_3Nodes_Parallel(b *testing.B) {
 
 // BenchmarkDistGet_HTTP_3Nodes_Quorum measures a quorum read over HTTP.
 func BenchmarkDistGet_HTTP_3Nodes_Quorum(b *testing.B) {
-	nodes := benchHTTPCluster(b,
+	nodes := httpCluster(b,
 		WithDistWriteConsistency(ConsistencyAll),
 		WithDistReadConsistency(ConsistencyQuorum),
 	)
@@ -496,9 +497,11 @@ func BenchmarkDistRebalance_IdleTick(b *testing.B) {
 	}
 }
 
-// BenchmarkDistRebalance_Pass measures a full pass over 60k keys, as runs
-// after the ring changed, when no key has to move.
-func BenchmarkDistRebalance_Pass(b *testing.B) {
+// BenchmarkDistRebalance_RebuildWithoutChange measures what a node
+// holding 60k keys does when the ring was rebuilt and no owner changed,
+// which is what most rebuilds are: a member that was suspected and is
+// alive again. The rebuild itself is part of what is measured.
+func BenchmarkDistRebalance_RebuildWithoutChange(b *testing.B) {
 	const keys = 60_000
 
 	nodes := benchDistCluster(b, 3, WithDistHydration(false))
@@ -512,10 +515,80 @@ func BenchmarkDistRebalance_Pass(b *testing.B) {
 		}
 	}
 
+	members := nodes[0].membership.List()
+
 	b.ReportAllocs()
 
 	for b.Loop() {
-		nodes[0].rebalancePass(ctx)
+		nodes[0].ring.Build(members)
+		nodes[0].runRebalanceTick(ctx)
+	}
+}
+
+// BenchmarkDistRebalance_Walk measures the walk over 60k keys that a pass
+// makes when owners did change, with none of the keys in a stretch that
+// changed: the cost of telling which keys a change concerns.
+func BenchmarkDistRebalance_Walk(b *testing.B) {
+	const keys = 60_000
+
+	nodes := benchDistCluster(b, 3, WithDistHydration(false))
+	value := make([]byte, benchValueSize)
+	ctx := context.Background()
+
+	for i := range keys {
+		err := nodes[0].Set(ctx, &cache.Item{Key: "walk-" + strconv.Itoa(i), Value: value})
+		if err != nil {
+			b.Fatalf("seed: %v", err)
+		}
+	}
+
+	nodes[0].runRebalanceTick(ctx)
+
+	// One stretch that holds no key: the walk looks every key up in it
+	// and finds nothing to do.
+	plans := []stretchPlan{{first: 0, last: 0, lost: true}}
+
+	b.ReportAllocs()
+
+	for b.Loop() {
+		found := 0
+
+		for _, sh := range nodes[0].shards {
+			for key := range sh.items.All() {
+				if planFor(plans, cluster.KeyHash(key)) != nil {
+					found++
+				}
+			}
+		}
+
+		if found > 1 {
+			b.Fatalf("%d keys hashed to zero", found)
+		}
+	}
+}
+
+// BenchmarkDistRebalance_StrayWalk measures the safety walk over 60k
+// keys, which looks every key up on the ring.
+func BenchmarkDistRebalance_StrayWalk(b *testing.B) {
+	const keys = 60_000
+
+	nodes := benchDistCluster(b, 3, WithDistHydration(false))
+	value := make([]byte, benchValueSize)
+	ctx := context.Background()
+
+	for i := range keys {
+		err := nodes[0].Set(ctx, &cache.Item{Key: "stray-" + strconv.Itoa(i), Value: value})
+		if err != nil {
+			b.Fatalf("seed: %v", err)
+		}
+	}
+
+	b.ReportAllocs()
+
+	for b.Loop() {
+		if strays := nodes[0].strayKeys(); len(strays) != 0 {
+			b.Fatalf("%d strays in a settled cluster", len(strays))
+		}
 	}
 }
 

@@ -1,9 +1,10 @@
 // Package client provides a Go client for hypercache-server clusters.
 // It wraps the REST API with a typed surface, authenticates (bearer,
 // Basic, OIDC client-credentials, or a caller-supplied HTTP client for
-// mutual TLS), rides out node failures by trying other endpoints, and
-// can follow the cluster's membership so that each request for a key
-// goes straight to a node that owns it.
+// mutual TLS), rides out node failures by trying other endpoints and
+// trying again, and can follow the cluster's membership so that each
+// request for a key, and each item of a batch, goes straight to a node
+// that owns it.
 //
 // # Quickstart
 //
@@ -66,12 +67,40 @@
 //     so that a dead node does not cost every call an attempt. The pause
 //     starts at half a second and doubles up to thirty; when it is over,
 //     one request probes the endpoint, with a bounded share of its time.
+//   - When every endpoint has failed, the call waits and goes over them
+//     again, twice by default. The first wait is 50 ms, the next twice
+//     that, and each is shortened by up to half so that callers which
+//     failed together do not return together. WithRetry sets both
+//     numbers, or switches the retries off. A call does not wait into a
+//     deadline it can see: when its deadline falls before the next retry
+//     it returns the failure it has.
 //   - When the caller's context ends, the call ends with the context's
-//     error. It does not go on to the remaining endpoints.
+//     error. It does not go on to the remaining endpoints, and it does
+//     not wait for a retry.
 //
 // Every command of this package is safe to deliver twice, which is what
 // allows a request that may have reached one endpoint to be sent to
-// another.
+// another, or to the same one again.
+//
+// # Batches
+//
+// BatchSet, BatchGet and BatchDelete take any number of items. A client
+// that knows the ring groups them by the node that owns their key and
+// sends each group to its owner, the groups side by side, so that no
+// node has to pass an item on to another; a batch whose keys all belong
+// to one node stays one request. Without the ring the batch is one
+// group, sent to one node. A request carries at most MaxBatchItems
+// items, the most a node takes: a larger group goes out in several
+// requests, one after the other, all asking the same node first. The
+// items of a group keep their order, so a key written twice in one
+// batch ends with the later value.
+//
+// Each request of a batch is a call like any other: it moves on to
+// other endpoints and is retried. The results mirror the input, one per
+// item and in its order. When some requests were answered and others
+// failed, the command returns the results together with an error
+// matching ErrPartialBatch, and the items of the failed requests carry
+// the failure in their Err.
 //
 // # Errors
 //
@@ -86,8 +115,11 @@
 //   - ErrInternal: a server-side failure.
 //   - ErrDraining: a node refused because it is shutting down.
 //   - ErrRedirect: an endpoint answered with a redirect.
-//   - ErrAllEndpointsFailed: no endpoint served the call. The same
-//     error still matches what each endpoint answered.
+//   - ErrAllEndpointsFailed: no endpoint served the call, on the last
+//     of its walks over them. The same error still matches what each
+//     endpoint answered.
+//   - ErrPartialBatch: a batch was answered in part. The results come
+//     with the error, and the same error still matches the failure.
 //   - ErrTokenAcquisition: no access token could be obtained.
 //   - ErrTopologyUnsupported: the cluster does not serve its topology.
 //   - ErrClosed: the client was closed.

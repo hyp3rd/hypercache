@@ -123,6 +123,36 @@ bench:
 bench-baseline:
 	go test -tags test -run '^$$' -bench='$(BENCH)' -benchmem -benchtime=$(BENCHTIME) -count=5 -timeout 60m ./... | tee bench-baseline.txt
 
+# bench-compare measures the working tree against another checkout of this
+# module on this machine, and fails when the working tree is slower or
+# allocates more past the limits scripts/ci/bench-compare.sh documents. It
+# is what the bench workflow runs on a pull request, with the base of the
+# pull request as the other checkout, and takes about twenty minutes. A
+# loss made on purpose is named in scripts/ci/bench-accepted.txt. It needs
+# benchstat:
+#   go install golang.org/x/perf/cmd/benchstat@latest
+#   git worktree add ../hypercache-base origin/main
+#   make bench-compare BASE=../hypercache-base
+BASE ?=
+
+bench-compare:
+	@if [ -z "$(BASE)" ]; then echo "usage: make bench-compare BASE=<path to the other checkout>"; exit 2; fi
+	bash scripts/ci/bench-compare.sh "$(BASE)" . bench-compare
+
+# cover runs every test once and writes coverage.out, with coverage counted
+# across packages: a line of pkg/backend that only a test under tests/
+# reaches counts as covered. The helper packages under tests/ are not part
+# of what is measured. It fails when the module's coverage is below
+# COVERAGE_MIN percent, the floor .project-settings.env sets for this
+# target and for the coverage job of the test workflow alike:
+#   make cover COVERAGE_MIN=95    (another floor for one run)
+#   make cover COVERAGE_MIN=      (no floor)
+COVERPKGS = $(shell go list ./... | grep -v '/tests' | paste -sd, -)
+
+cover:
+	RUN_INTEGRATION_TEST=yes go test -tags test -count=1 -timeout=15m -covermode=atomic -coverpkg='$(COVERPKGS)' -coverprofile=coverage.out ./...
+	@COVERAGE_MIN='$(COVERAGE_MIN)' bash scripts/ci/coverage-summary.sh coverage.out
+
 # run-example runs the example specified in the example variable with the optional arguments specified in the ARGS variable.
 run-example:
 	go run ./__examples/$(group)/*.go $(ARGS)
@@ -243,7 +273,7 @@ sec:
 	govulncheck ./...
 
 	@echo "\nRunning gosec..."
-	gosec -exclude-generated -exclude-dir=__examples/size ./...
+	gosec -exclude-generated -exclude-dir=__examples/size -exclude-dir=.claude ./...
 
 docs-build:
 	PYENV_VERSION=mkdocs mkdocs build --strict
@@ -284,6 +314,8 @@ help:
 	@echo "  test-race\t\t\tRun tests with -race -count=10 -shuffle=on"
 	@echo "  bench\t\t\t\tRun every benchmark (BENCH=<regexp> BENCHTIME=<duration> to narrow)"
 	@echo "  bench-baseline\t\tRecord five runs of every benchmark in bench-baseline.txt"
+	@echo "  bench-compare\t\t\tCompare benchmarks with another checkout (BASE=<path>) and fail on a regression"
+	@echo "  cover\t\t\t\tRun the tests once with coverage counted across packages (coverage.out)"
 	@echo
 	@echo "Code quality commands:"
 	@echo "  ci\t\t\t\tRun the full quality gate (lint typecheck test-race sec build)"
@@ -303,5 +335,5 @@ help:
 	@echo
 	@echo "For more information, see the project README."
 
-.PHONY: init prepare-toolchain prepare-base-tools update-toolchain test test-race typecheck build examples ci bench bench-baseline vet update-deps lint sec help \
+.PHONY: init prepare-toolchain prepare-base-tools update-toolchain test test-race typecheck build examples ci bench bench-baseline bench-compare cover vet update-deps lint sec help \
 	start-dev-cluster stop-dev-cluster start-oidc stop-oidc clean-oidc

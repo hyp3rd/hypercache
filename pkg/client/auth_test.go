@@ -632,6 +632,11 @@ func TestOIDC_LogsEachTokenRotation(t *testing.T) {
 			}
 		}
 
+		// The line is written after the callers that waited for the token
+		// have been let go, so it can still be on its way here.
+		eventually(t, 5*time.Second, func() bool { return strings.Contains(logs.String(), "oidc token rotated") },
+			"the rotation is logged")
+
 		if got := strings.Count(logs.String(), "oidc token rotated"); got != 1 {
 			t.Errorf("logger first=%v: %d rotation lines for one fetched token:\n%s", loggerFirst, got, logs.String())
 		}

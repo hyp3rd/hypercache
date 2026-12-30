@@ -136,12 +136,14 @@ func TestDistRebalance_IdleClusterUnderTrafficIsSilent(t *testing.T) {
 }
 
 // requireFirstRebalancePass waits until every node of the cluster has
-// run a rebalance pass.
+// run a rebalance pass. A pass that finds no owner changed does not walk
+// the keys, so the walk counter says nothing here; the time the last
+// pass took is set by every pass.
 func requireFirstRebalancePass(t *testing.T, dc *DistCluster) {
 	t.Helper()
 
 	for i, node := range dc.Nodes {
-		if !Eventually(settleTimeout, func() bool { return node.Metrics().RebalanceScans > 0 }) {
+		if !Eventually(settleTimeout, func() bool { return node.Metrics().RebalanceLastNanos > 0 }) {
 			t.Fatalf("node %d never ran a rebalance pass", i)
 		}
 	}
@@ -170,37 +172,31 @@ func TestDistRebalance_LostOwnershipDrainsOnce(t *testing.T) {
 		backend.WithDistRebalanceInterval(50*time.Millisecond),
 	)
 
-	// Every node has looked at its keys once before anything is planted.
-	// The keys are then out of place with nothing else having changed,
-	// which is the case to cover: whether they were drained must not
-	// depend on a node's first pass happening to come after the planting.
+	// Every node has run a pass before anything is planted. The keys are
+	// then out of place with nothing else having changed, which is the
+	// case to cover: whether they were drained must not depend on a
+	// node's first pass happening to come after the planting.
 	requireFirstRebalancePass(t, dc)
 
-	// Plant one stuck key per node by injecting into the shards of
-	// nodes that are NOT in the ring's owner set for that key.
-	stuckPerNode := make(map[int]int)
+	stuckPerNode := plantStuckKeys(t, dc)
 
-	for i, node := range dc.Nodes {
-		key := "stuck-" + cacheKeySuffix(i)
-
-		owners := dc.Ring.Lookup(key)
-		ownedByThisNode := slices.Contains(owners, node.LocalNodeID())
-
-		if !ownedByThisNode {
-			node.DebugInject(&cache.Item{Key: key, Value: "stuck"})
-
-			stuckPerNode[i] = 1
-		}
-	}
-
-	if len(stuckPerNode) == 0 {
-		t.Fatalf("test fixture didn't produce any stuck keys (all keys hashed onto their host node)")
-	}
-
-	// First observation: let several ticks fire so the drain
-	// completes. Each stuck key should produce exactly one
+	// First observation: the drain completes. It takes a tick or two,
+	// which a busy machine can stretch, so it is waited for and not
+	// given a fixed time. Each stuck key should produce exactly one
 	// migration.
-	time.Sleep(rebalanceStressDuration)
+	drained := func() bool {
+		for i, want := range stuckPerNode {
+			if dc.Nodes[i].Metrics().RebalancedPrimary < int64(want) {
+				return false
+			}
+		}
+
+		return true
+	}
+
+	if !Eventually(settleTimeout, drained) {
+		t.Fatalf("the stuck keys were not drained within %v", settleTimeout)
+	}
 
 	afterDrain := make(map[int]backend.DistMetrics, len(dc.Nodes))
 	for i, node := range dc.Nodes {
@@ -229,6 +225,31 @@ func TestDistRebalance_LostOwnershipDrainsOnce(t *testing.T) {
 				i, want, got)
 		}
 	}
+}
+
+// plantStuckKeys plants one key on every node that does not own it, by
+// injecting it into the node's shards, and returns how many keys each
+// node was given.
+func plantStuckKeys(t *testing.T, dc *DistCluster) map[int]int {
+	t.Helper()
+
+	stuckPerNode := make(map[int]int)
+
+	for i, node := range dc.Nodes {
+		key := "stuck-" + cacheKeySuffix(i)
+
+		if !slices.Contains(dc.Ring.Lookup(key), node.LocalNodeID()) {
+			node.DebugInject(&cache.Item{Key: key, Value: "stuck"})
+
+			stuckPerNode[i] = 1
+		}
+	}
+
+	if len(stuckPerNode) == 0 {
+		t.Fatalf("test fixture didn't produce any stuck keys (all keys hashed onto their host node)")
+	}
+
+	return stuckPerNode
 }
 
 // cacheKeySuffix is a small itoa-shim that avoids dragging strconv

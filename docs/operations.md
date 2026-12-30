@@ -89,13 +89,16 @@ reachable.
 
 ## Failure mode — rebalance under load
 
-**Symptom.** Adding a node triggers a rebalance scan that migrates keys to their new primary. Under sustained
-write load the migration saturates and `dist.rebalance.throttle` increments — batches queue behind the
+**Symptom.** A change of membership moves keys. The nodes that lost ownership of a key hand it to its new
+primary, and after a node left or died the remaining owners send its keys to the members that take its place.
+(A node that joins pulls its own share; see [distributed.md](distributed.md#rebalancing).) Under sustained
+write load the hand-over saturates and `dist.rebalance.throttle` increments — batches queue behind the
 configured concurrency cap.
 
-**Detection.** `dist.rebalance.last_ns` (gauge — last full scan duration) climbs. `dist.rebalance.throttle`
+**Detection.** `dist.rebalance.last_ns` (gauge — duration of the last pass) climbs. `dist.rebalance.throttle`
 (counter) increments when the concurrency limit blocks a batch dispatch. `dist.rebalance.batches` should still
-climb steadily.
+climb steadily. `dist.rebalance.replica_diff_throttle` counts the passes cut short by
+`WithDistReplicaDiffMaxPerTick`, the limit on keys sent per tick to members that gained them.
 
 **Resolution.**
 

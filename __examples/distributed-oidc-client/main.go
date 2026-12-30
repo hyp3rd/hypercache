@@ -135,10 +135,12 @@ func demo(ctx context.Context, c *client.Client) error {
 
 	fmt.Fprintln(os.Stdout, "deleted")
 
-	// Batch shape: write three keys in a single round-trip. The
-	// per-item Stored / Err fields surface per-key results; the
-	// outer error fires only on transport / auth / HTTP-level
-	// failures (4xx / 5xx).
+	// Batch shape: write three keys with one call. This client follows
+	// the topology, so each key goes to a node that owns it: one
+	// request per owner, sent together. The per-item Stored / Err
+	// fields surface per-key results; the outer error reports a batch
+	// that was not answered, or answered only in part
+	// (client.ErrPartialBatch, which comes with the results).
 	batchResults, err := c.BatchSet(ctx, []client.BatchSetItem{
 		{Key: "batch-1", Value: []byte("one"), TTL: time.Minute},
 		{Key: "batch-2", Value: []byte("two"), TTL: time.Minute},
