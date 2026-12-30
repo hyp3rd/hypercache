@@ -98,9 +98,10 @@ type Client struct {
 // to that seed only.
 func New(seeds []string, opts ...Option) (*Client, error) {
 	c := &Client{
-		logger: slog.New(slog.DiscardHandler),
-		clock:  monotonic{origin: time.Now()},
-		known:  map[string]*endpoint{},
+		logger:   slog.New(slog.DiscardHandler),
+		clock:    monotonic{origin: time.Now()},
+		known:    map[string]*endpoint{},
+		settings: settings{retries: defaultRetries, retryBackoff: defaultRetryBackoff},
 	}
 
 	err := c.addSeeds(seeds)

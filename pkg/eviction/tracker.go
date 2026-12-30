@@ -87,8 +87,13 @@ type Shard struct {
 // algorithm registered by the application.
 //
 // shardCount must be a positive power of two. capacity is the number of
-// keys the cache intends to hold; only algorithms registered as an
-// IAlgorithm, which are built for a fixed capacity, make use of it.
+// keys the cache intends to hold, zero when it has no limit. The tracker
+// does not enforce it. It is there for the algorithms that size
+// something by it: "arc" and "cawolfu" bound what they remember of
+// evicted keys by each shard's share of the capacity, and an algorithm
+// registered as an IAlgorithm is built for it. Without a capacity "arc"
+// keeps next to no ghosts and "cawolfu" no memory of evicted keys, which
+// makes it rank keys as "lfu" does. Resize tells the tracker a new one.
 func NewTracker(algorithm string, shardCount, capacity int) (*Tracker, error) {
 	return NewAlgorithmRegistry().NewTracker(algorithm, shardCount, capacity)
 }
@@ -104,15 +109,16 @@ func buildTracker(source algorithmSource, shardCount, capacity int) (*Tracker, e
 		return nil, sentinel.ErrInvalidCapacity
 	}
 
-	// An algorithm registered as an IAlgorithm cannot rank its candidate
-	// against the candidate of another instance, so it runs as one.
-	if source.policy == nil {
-		shardCount = 1
-	}
+	shardCount = source.shardCount(shardCount)
 
 	mask, err := converters.ToUint32(shardCount - 1)
 	if err != nil {
 		return nil, ewrap.Wrapf(err, "shardCount %d", shardCount)
+	}
+
+	policies, err := source.newPolicies(shardCount, capacity)
+	if err != nil {
+		return nil, ewrap.Wrap(err, "building the eviction algorithm")
 	}
 
 	tracker := &Tracker{
@@ -123,12 +129,7 @@ func buildTracker(source algorithmSource, shardCount, capacity int) (*Tracker, e
 		classes: make([]atomic.Uint64, shardCount),
 	}
 
-	for i := range tracker.shards {
-		shardPolicy, err := source.newPolicy(capacity)
-		if err != nil {
-			return nil, ewrap.Wrapf(err, "shard %d", i)
-		}
-
+	for i, shardPolicy := range policies {
 		_, tracker.classed = shardPolicy.(classRanked)
 
 		tracker.shards[i] = Shard{policy: shardPolicy, tracker: tracker, index: i}
@@ -204,26 +205,40 @@ func (t *Tracker) Reset() {
 	t.length.Store(0)
 }
 
-// Resize tells the tracker the capacity of the cache changed. Only
-// algorithms registered as an IAlgorithm need it: they are rebuilt with
-// room for the new capacity when it grew.
+// Resize tells the tracker the capacity of the cache changed. The
+// algorithms that size something by the capacity follow: "arc" and
+// "cawolfu" adjust what they remember of evicted keys to each shard's
+// share of the new capacity, and an algorithm registered as an
+// IAlgorithm is rebuilt with room for it when it grew. No key is evicted
+// or forgotten by a resize.
 func (t *Tracker) Resize(capacity int) error {
+	share := shardShare(capacity, len(t.shards))
+
 	for i := range t.shards {
 		shard := &t.shards[i]
 
-		resizable, ok := shard.policy.(bounded)
-		if !ok {
-			continue
-		}
+		switch resizable := shard.policy.(type) {
+		case apportioned:
+			shard.mu.Lock()
+			resizable.apportion(share)
+			// A new share can change which key the algorithm gives up
+			// next.
+			shard.publish()
+			shard.mu.Unlock()
 
-		shard.mu.Lock()
+		case bounded:
+			shard.mu.Lock()
 
-		err := resizable.resize(capacity)
+			err := resizable.resize(capacity)
 
-		shard.mu.Unlock()
+			shard.mu.Unlock()
 
-		if err != nil {
-			return err
+			if err != nil {
+				return err
+			}
+
+		default:
+			// The other algorithms take no notice of the capacity.
 		}
 	}
 
@@ -487,14 +502,17 @@ func (s *Shard) Track(key string, at time.Time) (string, bool) {
 // Untrack forgets key and reports whether it was tracked. The caller
 // holds the shard.
 func (s *Shard) Untrack(key string) bool {
-	if !s.policy.remove(key) {
-		return false
+	tracked := s.policy.remove(key)
+	if tracked {
+		s.tracker.length.Add(-1)
 	}
 
-	s.tracker.length.Add(-1)
+	// The candidate is published also when the key was not tracked. An
+	// algorithm that remembers evicted keys may have remembered this one,
+	// and choose its next victim differently now that it is forgotten.
 	s.publish()
 
-	return true
+	return tracked
 }
 
 // evictLocked asks the shard's algorithm for a victim, passes it to drop

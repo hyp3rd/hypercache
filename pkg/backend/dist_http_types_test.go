@@ -52,7 +52,7 @@ func TestWireItem_RefusesWhatCannotBeStored(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
-			item, err := tc.in.toItem(time.Now(), false)
+			item, err := wireValues{}.toItem(&tc.in, time.Now(), false)
 			if !errors.Is(err, tc.want) {
 				t.Fatalf("got item=%+v err=%v, want %v", item, err, tc.want)
 			}
@@ -105,24 +105,43 @@ func TestWireItem_RoundTripsTypeAndExpiry(t *testing.T) {
 	}
 }
 
+// encodeForWire renders item the way the given node sends it.
+func encodeForWire(t *testing.T, values wireValues, item *cache.Item) []byte {
+	t.Helper()
+
+	wire, err := values.toWireItem(item)
+	if err != nil {
+		t.Fatalf("toWireItem: %v", err)
+	}
+
+	encoded, err := json.Marshal(wire)
+	if err != nil {
+		t.Fatalf("encode: %v", err)
+	}
+
+	return encoded
+}
+
+// decodeFromWire reads what a node received into the wire form.
+func decodeFromWire(t *testing.T, encoded []byte) *wireItemIn {
+	t.Helper()
+
+	var in wireItemIn
+
+	err := json.Unmarshal(encoded, &in)
+	if err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+
+	return &in
+}
+
 // throughTheWire encodes item as a sender does and decodes it as a
 // receiver does.
 func throughTheWire(t *testing.T, item *cache.Item) *cache.Item {
 	t.Helper()
 
-	encoded, err := json.Marshal(toWireItem(item))
-	if err != nil {
-		t.Fatalf("encode: %v", err)
-	}
-
-	var in wireItemIn
-
-	err = json.Unmarshal(encoded, &in)
-	if err != nil {
-		t.Fatalf("decode: %v", err)
-	}
-
-	got, err := in.toItem(time.Now(), false)
+	got, err := wireValues{}.toItem(decodeFromWire(t, encodeForWire(t, wireValues{}, item)), time.Now(), false)
 	if err != nil {
 		t.Fatalf("toItem: %v", err)
 	}
@@ -195,20 +214,10 @@ func TestWireItem_ScalarsKeepTheirGoTypeAndValue(t *testing.T) {
 	for _, value := range values {
 		sent := &cache.Item{Key: "k", Value: value, Version: 1, Origin: "sender"}
 
-		encoded, err := json.Marshal(toWireItem(sent))
-		if err != nil {
-			t.Fatalf("%T %v: encode: %v", value, value, err)
-		}
+		encoded := encodeForWire(t, wireValues{}, sent)
 
 		for _, readPath := range []bool{false, true} {
-			var in wireItemIn
-
-			err = json.Unmarshal(encoded, &in)
-			if err != nil {
-				t.Fatalf("%T %v: decode: %v", value, value, err)
-			}
-
-			got, itemErr := in.toItem(time.Now(), readPath)
+			got, itemErr := wireValues{}.toItem(decodeFromWire(t, encoded), time.Now(), readPath)
 			if itemErr != nil {
 				t.Fatalf("%T %v: toItem: %v", value, value, itemErr)
 			}
@@ -242,7 +251,7 @@ func TestWireItem_RefusesAScalarThatDoesNotFitItsType(t *testing.T) {
 			t.Fatalf("%s: decode: %v", name, err)
 		}
 
-		item, err := in.toItem(time.Now(), false)
+		item, err := wireValues{}.toItem(&in, time.Now(), false)
 		if err == nil {
 			t.Errorf("%s: stored as %T %v, want it refused", name, item.Value, item.Value)
 		}
@@ -284,5 +293,113 @@ func TestWireItem_NumbersSurviveExactlyAcrossTheirRange(t *testing.T) {
 				t.Fatalf("sent %T %v, received %T %v", value, value, got.Value, got.Value)
 			}
 		}
+	}
+}
+
+// wireOrder is a struct an application sends between nodes.
+type wireOrder struct {
+	ID    int64    `json:"id"`
+	Lines []string `json:"lines"`
+}
+
+// wireSender is the node the items of these tests come from.
+const wireSender = "sender"
+
+// refusingSerializer fails every call. A value that reaches it was not
+// meant to.
+type refusingSerializer struct{}
+
+var errRefusingSerializer = errors.New("this value has a wire tag of its own")
+
+func (refusingSerializer) Marshal(any) ([]byte, error) { return nil, errRefusingSerializer }
+
+func (refusingSerializer) Unmarshal([]byte, any) error { return errRefusingSerializer }
+
+// A node with a serializer sends a struct as the serializer's bytes, and
+// a node with the same serializer restores the struct from them: when it
+// stores a replicated write and when it hands back a read it forwarded.
+func TestWireItem_SerializedValueKeepsItsType(t *testing.T) {
+	t.Parallel()
+
+	const largeID = int64(1)<<60 + 1
+
+	values := wireValues{serializer: NewTypedJSONSerializer[wireOrder]()}
+	sent := &cache.Item{Key: "k", Value: wireOrder{ID: largeID, Lines: []string{"a", "b"}}, Version: 1, Origin: wireSender}
+	encoded := encodeForWire(t, values, sent)
+
+	if tag := decodeFromWire(t, encoded).ValueType; tag != wireValueSerialized {
+		t.Fatalf("a struct travels under the tag %q, want %q (wire: %s)", tag, wireValueSerialized, encoded)
+	}
+
+	for _, readPath := range []bool{false, true} {
+		got, err := values.toItem(decodeFromWire(t, encoded), time.Now(), readPath)
+		if err != nil {
+			t.Fatalf("toItem (read path: %v): %v", readPath, err)
+		}
+
+		if !reflect.DeepEqual(got.Value, sent.Value) {
+			t.Errorf("sent %T %v, received %T %v (read path: %v)", sent.Value, sent.Value, got.Value, got.Value, readPath)
+		}
+	}
+}
+
+// A node without a serializer does not store the bytes of one, and a
+// node whose serializer cannot restore the value does not store what is
+// left of it.
+func TestWireItem_RefusesASerializedValueItCannotRestore(t *testing.T) {
+	t.Parallel()
+
+	sender := wireValues{serializer: NewTypedJSONSerializer[wireOrder]()}
+	encoded := encodeForWire(t, sender, &cache.Item{Key: "k", Value: wireOrder{ID: 1}, Version: 1, Origin: wireSender})
+
+	item, err := wireValues{}.toItem(decodeFromWire(t, encoded), time.Now(), false)
+	if !errors.Is(err, errWireNoSerializer) || item != nil {
+		t.Errorf("a node without a serializer: (%v, %v), want errWireNoSerializer", item, err)
+	}
+
+	item, err = wireValues{serializer: refusingSerializer{}}.toItem(decodeFromWire(t, encoded), time.Now(), false)
+	if !errors.Is(err, errRefusingSerializer) || item != nil {
+		t.Errorf("a node whose serializer fails: (%v, %v), want the serializer's error", item, err)
+	}
+}
+
+// The values that have a wire tag of their own never reach the
+// serializer, whose form of them could differ from node to node.
+func TestWireItem_TaggedValuesBypassTheSerializer(t *testing.T) {
+	t.Parallel()
+
+	values := wireValues{serializer: refusingSerializer{}}
+
+	for _, value := range []any{[]byte{0, 1}, "text", true, int64(-7), uint8(9), float32(1.5)} {
+		sent := &cache.Item{Key: "k", Value: value, Version: 1, Origin: wireSender}
+
+		got, err := values.toItem(decodeFromWire(t, encodeForWire(t, values, sent)), time.Now(), false)
+		if err != nil {
+			t.Fatalf("%T: %v", value, err)
+		}
+
+		if !reflect.DeepEqual(got.Value, value) {
+			t.Errorf("sent %T %v, received %T %v", value, value, got.Value, got.Value)
+		}
+	}
+}
+
+// A value the serializer cannot encode fails the one write it belongs
+// to, and is left out of a batch without taking the batch with it.
+func TestWireItem_ValueThatCannotBeEncodedDoesNotSinkABatch(t *testing.T) {
+	t.Parallel()
+
+	values := wireValues{serializer: refusingSerializer{}}
+	bad := &cache.Item{Key: "bad", Value: wireOrder{ID: 1}, Version: 1, Origin: wireSender}
+	good := &cache.Item{Key: "good", Value: "text", Version: 1, Origin: wireSender}
+
+	_, err := values.toWireItem(bad)
+	if !errors.Is(err, errRefusingSerializer) {
+		t.Errorf("toWireItem of a value the serializer refuses = %v, want its error", err)
+	}
+
+	batch := values.toWireItems([]*cache.Item{bad, nil, good})
+	if len(batch) != 1 || batch[0].Key != "good" {
+		t.Errorf("the batch holds %d items, want only the one that could be encoded", len(batch))
 	}
 }

@@ -109,3 +109,6 @@ tags
 
 ### Python bytecode caches from MkDocs hooks ###
 _mkdocs/__pycache__/
+
+# Output of make bench-compare
+bench-compare/

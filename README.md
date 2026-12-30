@@ -21,17 +21,17 @@ It is optimized for performance and flexibility:
 It ships with a default [histogram stats collector](./pkg/stats/histogramcollector.go) and several eviction algorithms. You can register new ones by implementing the [Eviction Algorithm interface](./pkg/eviction/eviction.go) and passing a registry to `WithEvictionAlgorithmRegistry` (see [Eviction algorithms](#eviction-algorithms)):
 
 - [Least recently written (`lru`)](./pkg/eviction/policy_lru.go)
-- [Least frequently written (`lfu`)](./pkg/eviction/policy_lfu.go)
+- [Least frequently written, with aging (`lfu`)](./pkg/eviction/policy_lfu.go)
 - [Second chance (`clock`)](./pkg/eviction/policy_clock.go)
-- [Cache-Aware Write-Optimized LFU (`cawolfu`)](./pkg/eviction/cawolfu.go) — currently evicts in the same order as `lru`
-- [Adaptive Replacement Cache (ARC)](./pkg/eviction/arc.go) — experimental and not selectable by name
+- [Cache-Aware Write-Optimized LFU (`cawolfu`)](./pkg/eviction/policy_cawolfu.go): `lfu` with a memory of how often keys were written that outlives their eviction
+- [Adaptive Replacement Cache (`arc`)](./pkg/eviction/policy_arc.go)
 
 ### Features
 
 - Thread-safe & lock‑optimized (sharded map + worker pool)
 - High-performance (low allocations on hot paths, pooled items, values sized only when a size limit asks for it)
 - Multiple backends (extensible): 1. [In-memory](./pkg/backend/inmemory.go) 1. [Redis](./pkg/backend/redis.go) 1. [Redis Cluster](./pkg/backend/redis_cluster.go)
-- Item expiration & proactive expiration triggering (debounced/coalesced)
+- Item expiration & proactive expiration triggering (debounced/coalesced). An item's time to live counts from the write, on every backend: reading an item does not extend its life
 - Background or write-path (interval = 0) eviction using pluggable algorithms
 - Manual, non-blocking eviction triggering (`TriggerEviction()`)
 - Maximum cache size (bytes) & capacity (item count) controls for the in-memory backend
@@ -145,14 +145,37 @@ Use your preferred OpenTelemetry SDK setup for exporters and processors in produ
 
 Algorithm names you can pass to `WithEvictionAlgorithm` (matched without regard to case):
 
-- "lru" — evicts the item that was written longest ago (default of `NewInMemoryWithDefaults`)
-- "lfu" — evicts the item that was written the fewest times, the oldest among equals (default of `NewConfig`)
-- "clock" — second chance: first in, first out, sparing once an item that was written again while it waited
-- "cawolfu" — Cache-Aware Write-Optimized LFU; currently evicts in the same order as "lru"
+- "lru": evicts the item that was written longest ago (default of `NewInMemoryWithDefaults`)
+- "lfu": evicts the item that was written the fewest times since it was added, the oldest among equals (default of `NewConfig`). The count ages: an item written often long ago is overtaken by newer items and evicted, where a plain count would keep it for good (LFU with dynamic aging)
+- "clock": second chance: first in, first out, sparing once an item that was written again while it waited
+- "cawolfu": Cache-Aware Write-Optimized LFU: "lfu" with a memory of how often keys were written that outlives their eviction. A key that keeps coming back after it was evicted is kept longer than a key seen once
+- "arc": Adaptive Replacement Cache (Megiddo and Modha, FAST 2003): keeps items written once apart from items written again, and learns from the keys it evicted how to divide the cache between the two
 
-`New` returns an error for a name that is not registered. ARC (`pkg/eviction/arc.go`) is experimental and not registered.
+`New` returns an error for a name that is not registered.
 
 **The algorithms see writes, not reads.** Reading an item with `Get` does not protect it from eviction: "lru" is least recently *written*, and "lfu" counts writes. Reads are kept off the eviction path on purpose, so that a `Get` never takes the eviction lock; see [RFC 0001](docs/rfcs/0001-backend-owned-eviction.md) for the measurements behind that choice.
+
+#### Choosing an algorithm
+
+Because the algorithms see writes only, what matters is how the application writes.
+
+- **It writes a key only when a read misses** (cache-aside, `GetOrSet`). Every item is then written exactly once per stay in the cache. The time of the last write, a count of writes and a second chance for rewritten items all come to the same thing, and "lru", "lfu" and "clock" evict in the order the items arrived. What such a workload still tells an algorithm is that a popular key is written again soon after it was evicted. "cawolfu" exists for this case: it counts every write in a small sketch that is kept apart from the items held, and an item that is added starts with the count the sketch has for its key, from 1 to 15, where "lfu" starts every item at 1. "arc" picks up the same signal through the evicted keys it remembers.
+- **It writes keys again while they are cached** (write-through, counters, periodic refreshes). The writes then carry recency and frequency. "lfu" and "cawolfu" keep what is written often, and "arc" balances recently written against repeatedly written items. All three hold on to items in steady use while a long run of items that are written once passes through, which "lru" does not.
+
+Hit ratios in percent on three synthetic workloads, each replayed both ways: a cache of 500 items with the default 32 eviction shards, 100,000 requests, Zipf popularity over 10,000 keys. "Shifting" hands the popularity to other keys eight times during the run; "scans" interrupts a popular set at regular intervals with a run of keys that are requested once. The numbers come from `go test -tags test -run TestHitRatio -v ./pkg/eviction/`, which replays the same traces on every run.
+
+| Algorithm | Static, cache-aside | Static, write-through | Shifting, cache-aside | Shifting, write-through | Scans, cache-aside | Scans, write-through |
+| --------- | ------------------- | --------------------- | --------------------- | ----------------------- | ------------------ | -------------------- |
+| "lru"     | 53.7                | 58.4                  | 53.4                  | 57.8                    | 37.5               | 41.3                 |
+| "clock"   | 53.7                | 59.6                  | 53.4                  | 58.9                    | 37.5               | 42.6                 |
+| "lfu"     | 53.7                | 63.1                  | 53.4                  | 57.6                    | 37.5               | 46.7                 |
+| "cawolfu" | 59.0                | 64.7                  | 55.6                  | 59.1                    | 43.2               | 48.7                 |
+| "arc"     | 60.2                | 62.0                  | 56.6                  | 59.5                    | 46.7               | 48.5                 |
+
+Two things the table does not show:
+
+- **Memory.** Every algorithm keeps the key and a list node for each item. "cawolfu" adds its sketch, 16 to 32 bytes per item of the capacity whatever the keys are, allocated as the cache fills. "arc" remembers evicted keys, up to as many as the cache holds; each costs its key and a list node, about what tracking a cached item costs without its value.
+- **"arc" with a single eviction shard.** Each eviction shard runs its own ARC on its share of the capacity. With `WithEvictionShardCount(1)` ARC balances the whole cache at once, which serves a write-through workload better (65.6 instead of 62.0 on the static one above). A cache-aside workload it then cannot learn from at all: every item it holds was written once, those items fill the cache, and ARC keeps no memory of an item evicted in that state, so it evicts in arrival order like "lru". With several shards, the shards that hold less than their share at the moment remember what they evict, and that is where the numbers above come from.
 
 #### Capacity
 
@@ -183,7 +206,7 @@ The order of writes across shards is taken from the clock, so two keys in differ
 Implement `eviction.IAlgorithm`, register it with a registry and hand the registry to the cache:
 
 ```go
-registry := eviction.NewAlgorithmRegistry() // comes with lru, lfu, clock, cawolfu
+registry := eviction.NewAlgorithmRegistry() // comes with lru, lfu, clock, cawolfu, arc
 registry.Register("mine", func(capacity int) (eviction.IAlgorithm, error) {
     return newMine(capacity), nil
 })
@@ -248,7 +271,7 @@ The backend names (`hypercache.InMemoryBackend`, `RedisBackend`, `RedisClusterBa
 | `WithExpirationInterval`        | Periodic scan for expired items.                                                                  |
 | `WithExpirationTriggerBuffer`   | Kept for compatibility; no effect (at most one expiration request is ever pending).               |
 | `WithExpirationTriggerDebounce` | Drop rapid-fire triggers within a window.                                                         |
-| `WithEvictionAlgorithm`         | Select eviction algorithm (lru, lfu, clock, cawolfu, or one you registered).                      |
+| `WithEvictionAlgorithm`         | Select eviction algorithm (lru, lfu, clock, cawolfu, arc, or one you registered).                 |
 | `WithEvictionAlgorithmRegistry` | Registry the algorithm name is looked up in; use it to add algorithms of your own.                |
 | `WithEvictionShardCount`        | Number of eviction-algorithm shards (default 32; 1 disables sharding).                            |
 | `WithMaxEvictionCount`          | Cap number of items evicted per background pass (default `0`: as many as needed).                 |
@@ -323,6 +346,7 @@ hc, err := hypercache.New(ctx, hypercache.GetDefaultManager(), &hypercache.Confi
 | Operation          | Redis                                   | Redis Cluster                                                      |
 | ------------------ | --------------------------------------- | ------------------------------------------------------------------ |
 | `Set`, `Get`       | 1 command                               | 1 command                                                          |
+| `GetOrSet`         | 1 command (1 transaction before 7.0)    | the same                                                           |
 | `Remove` of n keys | 1 command per 1000 keys, 1 round trip   | n commands, 1 pipeline per master                                  |
 | `Count`            | 1 scan step per ~1000 keys in the DB    | the same on every master, in parallel                              |
 | `List`             | scan, then 1 read per 1000 items        | scan of every master, then n reads, 1 pipeline per master          |
@@ -336,9 +360,14 @@ hc, err := hypercache.New(ctx, hypercache.GetDefaultManager(), &hypercache.Confi
 | ------------------------------------------- | ------------------------------------------------ | ---------------------- |
 | `backend.NewJSONSerializer()` (the default) | `map[string]any`, slices as `[]any`              | `float64`              |
 | `backend.NewTypedJSONSerializer[V]()`       | `V` — use it with `hypercache.NewTyped[T, V]`    | as declared in `V`     |
+| `backend.NewNamedTypesJSONSerializer(...)`  | its own type, for each type given a name         | as the type declares   |
 | your own `backend.Serializer`               | whatever it decodes into the `*any` it is given  | up to the serializer   |
 
 A named type such as `time.Duration` is not one of the listed types and goes through the serializer too. The cache measures the size of every value with the configured serializer.
+
+A cache that holds several types names them: `backend.NewNamedTypesJSONSerializer(backend.TypeNamed[Session]("session"), backend.TypeNamed[map[string]int]("counters"))`. A value of a named type is stored with its name and read back as that type; a value of any other type is stored as plain JSON. Reading a name the serializer was not given fails with `backend.ErrUnknownTypeName`. The distributed backend takes the same serializers through `backend.WithDistSerializer`, which is what makes a struct or a map arrive on another node as itself (see [docs/distributed.md](./docs/distributed.md#value-types-between-nodes)).
+
+**`GetOrSet`.** On the Redis backends the check and the write are one step on the server: of several callers that store under the same missing key at the same time, one writes and all of them are given its value. It is a single `SET` with `NX` and `GET` on Redis 7.0 or later; on an older server the backend switches by itself to a transaction of two commands, still one round trip. The value travels with every call, whether the key is there or not: where a large value is nearly always present, a `Get` first saves sending it.
 
 **Errors.** `Set`, `Remove`, `List` and `Clear` return the go-redis error, wrapped. `Get` and `Count` cannot return one and report a miss and zero. Code that uses a backend directly can call `GetE` and `CountE` on `*backend.Redis` / `*backend.RedisCluster` for the reason; `backend.ErrInvalidRedisRecord` in that error marks a key holding something this backend did not write.
 

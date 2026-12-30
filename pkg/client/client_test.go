@@ -324,19 +324,49 @@ func TestClient_New_OptionErrors(t *testing.T) {
 		{"basic empty pass", client.WithBasicAuth("user", "")},
 		{"refresh too fast", client.WithTopologyRefresh(time.Millisecond)},
 		{"http client nil", client.WithHTTPClient(nil)},
+		{"negative retries", client.WithRetry(-1, time.Second)},
+		{"negative retry backoff", client.WithRetry(2, -time.Millisecond)},
+		{"negative retry backoff without retries", client.WithRetry(0, -time.Millisecond)},
+		{"retry backoff too short", client.WithRetry(2, time.Microsecond)},
+		{"retries without a backoff", client.WithRetry(2, 0)},
 	}
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
-			c, err := client.New([]string{"http://cache-0.invalid:8080"}, tc.opt)
+			c, err := client.New([]string{offlineSeed}, tc.opt)
 			if err == nil {
 				_ = c.Close()
 
 				t.Errorf("%s: want error, got nil", tc.name)
 			}
 		})
+	}
+}
+
+// TestClient_New_RetryOptionsThatAreAccepted pins the other side of the
+// retry option's validation: retries can be switched off without naming
+// a backoff, and a backoff above the cap is taken, not refused.
+func TestClient_New_RetryOptionsThatAreAccepted(t *testing.T) {
+	t.Parallel()
+
+	options := map[string]client.Option{
+		"disabled":               client.WithRetry(0, 0),
+		"disabled, backoff set":  client.WithRetry(0, time.Second),
+		"the shortest backoff":   client.WithRetry(1, time.Millisecond),
+		"a backoff past the cap": client.WithRetry(3, time.Minute),
+	}
+
+	for name, opt := range options {
+		c, err := client.New([]string{offlineSeed}, opt)
+		if err != nil {
+			t.Errorf("%s: %v", name, err)
+
+			continue
+		}
+
+		_ = c.Close()
 	}
 }
 

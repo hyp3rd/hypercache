@@ -8,6 +8,7 @@ import (
 	"math"
 	"net"
 	"net/http"
+	"strconv"
 	"sync"
 	"testing"
 	"time"
@@ -128,9 +129,16 @@ func serveOnceThenDrop(conn net.Conn) {
 
 	_, _ = io.Copy(io.Discard, req.Body)
 
-	const answer = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}"
+	// A batch is answered with a result for its one key: the client
+	// refuses a batch answer that does not account for every item.
+	answer := "{}"
+	if req.URL.Path == routeBatchDelete {
+		answer = `{"results":[{"key":"k","deleted":true}]}`
+	}
 
-	_, err = io.WriteString(conn, answer)
+	head := "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " + strconv.Itoa(len(answer)) + "\r\n\r\n"
+
+	_, err = io.WriteString(conn, head+answer)
 	if err != nil {
 		return
 	}

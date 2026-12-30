@@ -229,12 +229,12 @@ func (dm *DistMemory) handOverEverything(ctx context.Context, transport DistTran
 	delay := handOverRetryBase
 
 	for {
-		keys := dm.collectRebalanceWork().handOver
+		keys := dm.strayKeys()
 		if len(keys) == 0 {
 			return delivered, nil
 		}
 
-		undelivered := dm.migrateItems(ctx, keys)
+		undelivered := len(dm.migrateItems(ctx, keys))
 
 		delivered += len(keys) - undelivered
 		if undelivered == 0 {

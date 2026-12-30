@@ -232,6 +232,11 @@ type DistMemory struct {
 	// behavior as before WithDistHTTPAuth was added.
 	httpAuth DistHTTPAuth
 
+	// serializer, when set, carries the values that have no wire tag of
+	// their own to the other nodes and restores the ones they send; see
+	// WithDistSerializer.
+	serializer Serializer
+
 	// lifeCtx is the server-lifetime context. Derived from the
 	// constructor ctx but with its own cancel func wired into Stop, so
 	// in-flight HTTP handlers and replica forwards observe Done() when
@@ -401,14 +406,12 @@ type distShard struct {
 	// then on the shard takes no new item (see applyItem). Because the
 	// flag is read under the lock every store takes anyway, no write can
 	// land behind the hand-over that follows.
-	closed            bool
-	tombs             map[string]tombstone        // per-key tombstones; guarded by mu
-	originalPrimary   map[string]cluster.NodeID   // recorded primary owner at first insert
-	originalPrimaryMu sync.RWMutex                // guards originalPrimary
-	originalOwners    map[string][]cluster.NodeID // recorded full owner set at first insert (for replica diff)
-	originalOwnersMu  sync.RWMutex                // guards originalOwners
-	removedAt         map[string]time.Time        // when we first observed we are no longer an owner (for grace shedding)
-	removedAtMu       sync.Mutex                  // guards removedAt
+	closed bool
+	tombs  map[string]tombstone // per-key tombstones; guarded by mu
+	// removedAt holds, for a key handed to its new owner and kept for the
+	// removal grace, when it was handed over.
+	removedAt   map[string]time.Time
+	removedAtMu sync.Mutex // guards removedAt
 }
 
 // DistMemoryOption configures DistMemory backend.
@@ -494,7 +497,13 @@ func WithDistRebalanceMaxConcurrent(n int) DistMemoryOption {
 	}
 }
 
-// WithDistReplicaDiffMaxPerTick limits number of replica-diff replication operations performed per rebalance tick (0 = unlimited).
+// WithDistReplicaDiffMaxPerTick limits how many keys a node sends, per
+// rebalance tick, to members that became owners of them (0 = unlimited).
+// A pass that reaches the limit goes on where it stopped on the next tick.
+//
+// The limit paces the node that is to send a key after the ring changed.
+// It does not apply to a node that joins, which pulls its share itself,
+// nor to the anti-entropy round an old owner runs to check a new one.
 func WithDistReplicaDiffMaxPerTick(n int) DistMemoryOption {
 	return func(dm *DistMemory) {
 		if n > 0 {
@@ -730,6 +739,36 @@ func WithDistHTTPAuth(auth DistHTTPAuth) DistMemoryOption {
 	return func(dm *DistMemory) { dm.httpAuth = auth }
 }
 
+// WithDistSerializer makes structs, maps and slices keep their Go type
+// from node to node.
+//
+// Byte slices, strings, booleans and the integer and float types always
+// arrive as the type that was written. Any other value travels as JSON
+// and, without this option, arrives in the shapes JSON has: a node that
+// stores it holds a map[string]any, a []any or a float64, and a node that
+// reads it from another is handed the raw JSON. The value then has a
+// different type depending on which node answers.
+//
+// With a serializer such a value is encoded by the node that sends it and
+// restored by the node that receives it, so a node holds what the
+// serializer's Unmarshal returns: a V with NewTypedJSONSerializer[V], the
+// named type with NewNamedTypesJSONSerializer. The node a value is written
+// on keeps the value it was given; the serializer is what makes the other
+// nodes agree with it.
+//
+// Every node of a cluster needs the same serializer, and a cluster that
+// is being upgraded should turn it on once all its nodes run a version
+// that knows it. A node without a serializer refuses a serialized value
+// instead of storing its bytes, and so does a node whose serializer does
+// not know the value's type.
+//
+// This option covers the HTTP server and client a node creates for
+// itself. A transport handed over with WithDistTransport is configured by
+// its owner: see DistHTTPTransport.SetSerializer.
+func WithDistSerializer(serializer Serializer) DistMemoryOption {
+	return func(dm *DistMemory) { dm.serializer = serializer }
+}
+
 // WithDistLogger supplies a structured logger for the dist backend's
 // background loops (heartbeat, hint replay, rebalance, gossip, merkle
 // auto-sync) and operational error surfaces (HTTP listener failures,
@@ -889,6 +928,7 @@ func NewDistMemory(ctx context.Context, opts ...DistMemoryOption) (IBackend[Dist
 	dm.settleLimits()
 	dm.ensureShardConfig()
 	dm.initMembershipIfNeeded()
+	dm.settleRebalanceBase()
 
 	// Pass the lifecycle ctx to subsystems that capture it (HTTP handlers,
 	// background loops). The constructor ctx is used only for operations
@@ -1116,8 +1156,8 @@ func (dm *DistMemory) DebugInject(it *cache.Item) {
 	// Every other way in refuses a key this node does not own, so the
 	// rebalancer only looks at the keys again when the ring changes. A
 	// key planted here may be out of place with the ring as it is: have
-	// the next tick look.
-	dm.rebalance.pending.Store(true)
+	// the next tick walk the keys.
+	dm.rebalance.sweep.Store(true)
 }
 
 // LocalNodeID returns this instance's node ID (testing helper).
@@ -1204,10 +1244,10 @@ type distMetrics struct {
 	rebalancedKeys               atomic.Int64 // keys migrated during rebalancing
 	rebalanceBatches             atomic.Int64 // number of batches processed
 	rebalanceThrottle            atomic.Int64 // times rebalance was throttled due to concurrency limits
-	rebalanceLastNanos           atomic.Int64 // duration of last full rebalance scan (ns)
-	rebalanceScans               atomic.Int64 // full passes over local keys made by the rebalancer
-	rebalanceReplicaDiff         atomic.Int64 // number of keys whose value was pushed to newly added replicas (replica-only diff)
-	rebalanceReplicaDiffThrottle atomic.Int64 // number of times replica diff scan exited early due to per-tick limit
+	rebalanceLastNanos           atomic.Int64 // duration of the last rebalance pass (ns)
+	rebalanceScans               atomic.Int64 // walks over the local keys made by the rebalancer
+	rebalanceReplicaDiff         atomic.Int64 // keys sent to members that became owners of them
+	rebalanceReplicaDiffThrottle atomic.Int64 // passes cut short by the per-tick limit on those sends
 	rebalancedPrimary            atomic.Int64 // number of keys whose primary ownership changed (migrations to new primary)
 }
 
@@ -1270,8 +1310,8 @@ type DistMetrics struct {
 	RebalancedKeys               int64
 	RebalanceBatches             int64
 	RebalanceThrottle            int64
-	RebalanceLastNanos           int64
-	RebalanceScans               int64 // full passes over local keys made by the rebalancer
+	RebalanceLastNanos           int64 // duration of the last rebalance pass
+	RebalanceScans               int64 // walks over the local keys made by the rebalancer
 	RebalancedReplicaDiff        int64
 	RebalanceReplicaDiffThrottle int64
 	RebalancedPrimary            int64
@@ -1646,14 +1686,11 @@ func (dm *DistMemory) ensureShardConfig() {
 	dm.shardCountU, _ = converters.SafeUint64FromInt(dm.shardCount) // shardCount is positive here
 
 	for len(dm.shards) < dm.shardCount { // grow
-		// originalPrimary & originalOwners protected by their mutexes for concurrent rebalance scans/migrations.
 		dm.shards = append(dm.shards,
 			&distShard{
-				items:           cache.New(),
-				tombs:           make(map[string]tombstone),
-				originalPrimary: make(map[string]cluster.NodeID),
-				originalOwners:  make(map[string][]cluster.NodeID),
-				removedAt:       make(map[string]time.Time),
+				items:     cache.New(),
+				tombs:     make(map[string]tombstone),
+				removedAt: make(map[string]time.Time),
 			})
 	}
 }
@@ -1696,6 +1733,7 @@ func (dm *DistMemory) tryStartHTTP(ctx context.Context) error {
 
 	server.ctx = dm.lifeCtx // handler-side cancellation tied to Stop
 	server.logger = dm.logger
+	server.values = wireValues{serializer: dm.serializer}
 
 	err := server.start(ctx, dm)
 	if err != nil {
@@ -1720,7 +1758,10 @@ func (dm *DistMemory) tryStartHTTP(ctx context.Context) error {
 
 	resolver := dm.makePeerURLResolver(limits)
 
-	dm.storeTransport(NewDistHTTPTransportWithAuth(limits, dm.httpAuth, resolver))
+	transport := NewDistHTTPTransportWithAuth(limits, dm.httpAuth, resolver)
+	transport.SetSerializer(dm.serializer)
+
+	dm.storeTransport(transport)
 
 	return nil
 }
@@ -2147,12 +2188,12 @@ var distMetricSpecs = []distMetricSpec{
 	},
 	{
 		name: "dist.rebalance.last_ns", unit: unitNanos, counter: false,
-		desc: "Duration of last rebalance scan",
+		desc: "Duration of the last rebalance pass",
 		get:  func(m DistMetrics) int64 { return m.RebalanceLastNanos },
 	},
 	{
 		name: "dist.rebalance.scans", unit: unitTick, counter: true,
-		desc: "Full passes over local keys made by the rebalancer",
+		desc: "Walks over the local keys made by the rebalancer",
 		get:  func(m DistMetrics) int64 { return m.RebalanceScans },
 	},
 	{

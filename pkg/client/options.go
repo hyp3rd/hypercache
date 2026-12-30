@@ -18,18 +18,39 @@ type Option func(*Client) error
 
 // Static option errors.
 var (
-	errBearerEmpty    = ewrap.New("client: WithBearerAuth: empty token")
-	errBearerInvalid  = ewrap.New("client: WithBearerAuth: token is not a valid header value")
-	errBasicEmpty     = ewrap.New("client: WithBasicAuth: empty username or password")
-	errOIDCEmpty      = ewrap.New("client: WithOIDCClientCredentials: missing required field")
-	errHTTPClientNil  = ewrap.New("client: WithHTTPClient: nil *http.Client")
-	errRefreshTooFast = ewrap.New("client: WithTopologyRefresh: interval below 1s floor")
+	errBearerEmpty          = ewrap.New("client: WithBearerAuth: empty token")
+	errBearerInvalid        = ewrap.New("client: WithBearerAuth: token is not a valid header value")
+	errBasicEmpty           = ewrap.New("client: WithBasicAuth: empty username or password")
+	errOIDCEmpty            = ewrap.New("client: WithOIDCClientCredentials: missing required field")
+	errHTTPClientNil        = ewrap.New("client: WithHTTPClient: nil *http.Client")
+	errRefreshTooFast       = ewrap.New("client: WithTopologyRefresh: interval below 1s floor")
+	errRetriesNegative      = ewrap.New("client: WithRetry: negative number of retries")
+	errRetryBackoffNegative = ewrap.New("client: WithRetry: negative backoff")
+	errRetryBackoffTooShort = ewrap.New("client: WithRetry: backoff below 1ms floor")
 )
 
 // minRefreshInterval is the floor below which a topology refresh costs
 // the cluster more than it saves the client: each one makes up to
 // topologyFanout nodes serialize their membership.
 const minRefreshInterval = time.Second
+
+// What a call does once every endpoint has failed it.
+const (
+	// defaultRetries is how many more times a call goes over the
+	// endpoints. Two retries ride out what usually takes every endpoint
+	// away at once and briefly: a blip of the network, or the moment in
+	// a rolling restart when the node that is back is not ready yet.
+	defaultRetries = 2
+	// defaultRetryBackoff is the pause before the first of them.
+	defaultRetryBackoff = 50 * time.Millisecond
+	// maxRetryBackoff caps the pause before any retry, however many came
+	// before it.
+	maxRetryBackoff = time.Second
+	// minRetryBackoff is the shortest backoff the option takes. Below it
+	// the retries of a call follow each other so closely that they meet
+	// the same outage and only add to the load on a cluster in trouble.
+	minRetryBackoff = time.Millisecond
+)
 
 // settings is what the options record for New to assemble.
 type settings struct {
@@ -42,6 +63,11 @@ type settings struct {
 	oidc *clientcredentials.Config
 	// refreshInterval is the topology refresh period; zero disables it.
 	refreshInterval time.Duration
+	// retries is how many more times a call goes over the endpoints
+	// after all of them failed, and retryBackoff the pause before the
+	// first of those walks.
+	retries      int
+	retryBackoff time.Duration
 }
 
 // WithBearerAuth sends `Authorization: Bearer <token>` on every request
@@ -144,7 +170,7 @@ func WithHTTPClient(httpClient *http.Client) Option {
 // keep that view current: once right away, then every interval. From
 // the topology it takes each member's client API address and the hash
 // ring, which lets it send a request for a key straight to a node that
-// owns the key.
+// owns the key, and divide a batch among the nodes that own its keys.
 //
 // The seeds stay in use as the last resort whatever a refresh reports.
 // Against servers that do not serve the topology route the client
@@ -164,9 +190,50 @@ func WithTopologyRefresh(interval time.Duration) Option {
 	}
 }
 
+// WithRetry sets what a call does once it has asked every endpoint and
+// none served it: it waits, then goes over the endpoints again, at most
+// retries more times. The wait before the first retry is backoff and
+// doubles before each further one, up to one second. Every wait is then
+// shortened by up to half, by an amount that differs from call to call,
+// so that callers which failed together do not come back together.
+//
+// The default is 2 retries with a backoff of 50 ms. Pass 0 retries to
+// have a call fail as soon as every endpoint has; the backoff is then
+// not used. A negative number of retries, a negative backoff, and a
+// backoff below one millisecond together with retries are rejected. A
+// backoff above one second is taken as one second.
+//
+// Only a call that every endpoint failed is retried. An answer that
+// settles a call, such as a miss or a refused credential, still ends it
+// at the first endpoint.
+//
+// The caller's context bounds the retries as it bounds everything else:
+// a call whose deadline falls before the next retry could start returns
+// the failure it has instead of waiting for a timeout, and a context
+// that ends during a wait ends the call.
+func WithRetry(retries int, backoff time.Duration) Option {
+	return func(c *Client) error {
+		switch {
+		case retries < 0:
+			return errRetriesNegative
+		case backoff < 0:
+			return errRetryBackoffNegative
+		case retries > 0 && backoff < minRetryBackoff:
+			return errRetryBackoffTooShort
+		default:
+		}
+
+		c.settings.retries = retries
+		c.settings.retryBackoff = min(backoff, maxRetryBackoff)
+
+		return nil
+	}
+}
+
 // WithLogger sets the structured logger the client uses for background
-// events (topology refreshes, calls that fail over, token rotations). The default
-// discards everything. Passing nil restores the default.
+// events (topology refreshes, calls that fail over or are retried, token
+// rotations). The default discards everything. Passing nil restores the
+// default.
 func WithLogger(logger *slog.Logger) Option {
 	return func(c *Client) error {
 		if logger == nil {

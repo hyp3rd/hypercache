@@ -22,7 +22,9 @@ import (
 //     the integers and the floats. JSON alone turns []byte into a base64
 //     string and every number into a float64, which is why a value used
 //     to change type, and a large integer its value, from node to node.
-//     Structs, maps and slices carry no tag and arrive as generic JSON.
+//     Structs, maps and slices carry no tag and arrive as generic JSON,
+//     unless the nodes were given a serializer: they then travel as its
+//     bytes and arrive as what it restores (see wireValues).
 //   - an absolute expiry instant, so every replica drops the item at the
 //     same moment no matter how many hops it took to arrive.
 //   - the (version, origin) stamp that orders it against other writes.
@@ -45,6 +47,9 @@ const (
 	wireValueUint64  = "uint64"
 	wireValueFloat32 = "float32"
 	wireValueFloat64 = "float64"
+	// wireValueSerialized marks a value that travels as the bytes a
+	// Serializer made of it. Only a node that was given one sends it.
+	wireValueSerialized = "serialized"
 )
 
 // The floats JSON has no notation for travel as these strings.
@@ -63,7 +68,19 @@ var (
 	errWireMissingValue = ewrap.New("dist wire: item has no value")
 	errWireBadTTL       = ewrap.New("dist wire: expiration out of range")
 	errWireBadFloat     = ewrap.New("dist wire: value is not a float")
+	errWireNoSerializer = ewrap.New("dist wire: value needs a serializer and this node has none")
 )
+
+// wireValues is how one node writes and reads the values that have no
+// type tag of their own: everything but []byte, string and the scalars.
+//
+// Without a serializer such a value travels as plain JSON, and arrives as
+// the shapes JSON has. With one it travels as the serializer's bytes and
+// arrives as whatever the serializer restores, which is how a struct or a
+// map keeps its Go type from node to node. The zero value has none.
+type wireValues struct {
+	serializer Serializer
+}
 
 // wireItem is the outbound wire form of a cache item.
 type wireItem struct {
@@ -136,8 +153,9 @@ type httpGetResponseIn struct {
 	Tombstone *httpTombstone `json:"tombstone"`
 }
 
-// toWireItem renders an item for the wire.
-func toWireItem(item *cache.Item) wireItem {
+// toWireItem renders an item for the wire. It fails only when the
+// serializer cannot encode the value.
+func (v wireValues) toWireItem(item *cache.Item) (wireItem, error) {
 	out := wireItem{
 		Key:     item.Key,
 		Value:   item.Value,
@@ -146,6 +164,15 @@ func toWireItem(item *cache.Item) wireItem {
 	}
 
 	out.ValueType, out.Value = wireValueOf(item.Value)
+
+	if out.ValueType == "" && v.serializer != nil {
+		encoded, err := v.serializer.Marshal(item.Value)
+		if err != nil {
+			return wireItem{}, ewrap.Wrapf(err, "dist wire: serialize the value of %q", item.Key)
+		}
+
+		out.ValueType, out.Value = wireValueSerialized, encoded
+	}
 
 	if item.Expiration > 0 {
 		// Round up so a sub-millisecond TTL does not become "no TTL".
@@ -156,14 +183,14 @@ func toWireItem(item *cache.Item) wireItem {
 		}
 	}
 
-	return out
+	return out, nil
 }
 
 // toItem rebuilds a cache item from its wire form. keepRaw selects how a
 // value without a type tag is decoded: as raw JSON (the read path, which
 // hands the bytes back untouched) or generically into Go values (the
 // write path).
-func (w *wireItemIn) toItem(now time.Time, keepRaw bool) (*cache.Item, error) {
+func (v wireValues) toItem(w *wireItemIn, now time.Time, keepRaw bool) (*cache.Item, error) {
 	if w.Key == "" {
 		return nil, errWireMissingKey
 	}
@@ -172,7 +199,7 @@ func (w *wireItemIn) toItem(now time.Time, keepRaw bool) (*cache.Item, error) {
 		return nil, sentinel.ErrKeyTooLong
 	}
 
-	value, err := w.decodeValue(keepRaw)
+	value, err := v.decodeValue(w, keepRaw)
 	if err != nil {
 		return nil, err
 	}
@@ -214,12 +241,15 @@ func (w *wireItemIn) toItem(now time.Time, keepRaw bool) (*cache.Item, error) {
 
 // decodeValue turns the raw wire value back into a Go value according
 // to its type tag.
-func (w *wireItemIn) decodeValue(keepRaw bool) (any, error) {
+func (v wireValues) decodeValue(w *wireItemIn, keepRaw bool) (any, error) {
 	if len(w.Value) == 0 {
 		return nil, nil //nolint:nilnil // an absent value is reported by the caller as errWireMissingValue
 	}
 
 	switch w.ValueType {
+	case wireValueSerialized:
+		return v.restore(w.Value)
+
 	case wireValueBytes:
 		var decoded []byte
 
@@ -262,6 +292,31 @@ func (w *wireItemIn) decodeValue(keepRaw bool) (any, error) {
 
 		return decoded, nil
 	}
+}
+
+// restore turns the bytes a serializer made of a value back into that
+// value. A node without a serializer refuses them: stored as they came,
+// they would be a value nobody wrote.
+func (v wireValues) restore(raw json.RawMessage) (any, error) {
+	if v.serializer == nil {
+		return nil, errWireNoSerializer
+	}
+
+	var encoded []byte
+
+	err := json.Unmarshal(raw, &encoded)
+	if err != nil {
+		return nil, ewrap.Wrap(err, "dist wire: decode serialized value")
+	}
+
+	var value any
+
+	err = v.serializer.Unmarshal(encoded, &value)
+	if err != nil {
+		return nil, ewrap.Wrap(err, "dist wire: restore serialized value")
+	}
+
+	return value, nil
 }
 
 // wireValueOf returns the type tag for value and the form it travels in.
@@ -494,6 +549,7 @@ type httpSyncResponse struct {
 	Applied int             `json:"applied,omitempty"`
 	Refused int             `json:"refused,omitempty"`
 	Cleared uint64          `json:"cleared,omitempty"`
+	Clock   uint64          `json:"clock,omitempty"`
 }
 
 // httpSyncResponseIn is the inbound form of httpSyncResponse.
@@ -507,6 +563,7 @@ type httpSyncResponseIn struct {
 	Applied int             `json:"applied"`
 	Refused int             `json:"refused"`
 	Cleared uint64          `json:"cleared"`
+	Clock   uint64          `json:"clock"`
 }
 
 var errWireBadLeaves = ewrap.New("dist wire: tree leaves are not a whole number of 8-byte words")
@@ -537,7 +594,10 @@ func fromWireDigests(digests []httpKeyDigest) []KeyDigest {
 	return out
 }
 
-func toWireItems(items []*cache.Item) []wireItem {
+// toWireItems renders the items of a sync payload. An item the serializer
+// cannot encode is left out rather than failing the whole batch, as an
+// item that does not decode is on the other side.
+func (v wireValues) toWireItems(items []*cache.Item) []wireItem {
 	if len(items) == 0 {
 		return nil
 	}
@@ -545,8 +605,13 @@ func toWireItems(items []*cache.Item) []wireItem {
 	out := make([]wireItem, 0, len(items))
 
 	for _, item := range items {
-		if item != nil {
-			out = append(out, toWireItem(item))
+		if item == nil {
+			continue
+		}
+
+		wire, err := v.toWireItem(item)
+		if err == nil {
+			out = append(out, wire)
 		}
 	}
 
@@ -556,7 +621,7 @@ func toWireItems(items []*cache.Item) []wireItem {
 // fromWireItems rebuilds the items of a sync payload. An item that does
 // not decode is skipped rather than failing the whole batch: the next
 // round asks for it again.
-func fromWireItems(items []wireItemIn, now time.Time) []*cache.Item {
+func (v wireValues) fromWireItems(items []wireItemIn, now time.Time) []*cache.Item {
 	if len(items) == 0 {
 		return nil
 	}
@@ -564,7 +629,7 @@ func fromWireItems(items []wireItemIn, now time.Time) []*cache.Item {
 	out := make([]*cache.Item, 0, len(items))
 
 	for i := range items {
-		item, err := items[i].toItem(now, false)
+		item, err := v.toItem(&items[i], now, false)
 		if err == nil {
 			out = append(out, item)
 		}
@@ -574,14 +639,14 @@ func fromWireItems(items []wireItemIn, now time.Time) []*cache.Item {
 }
 
 // toWireSyncRequest renders a SyncRequest for the wire.
-func toWireSyncRequest(req *SyncRequest) httpSyncRequest {
+func (v wireValues) toWireSyncRequest(req *SyncRequest) httpSyncRequest {
 	return httpSyncRequest{
 		Op:      string(req.Op),
 		From:    req.From,
 		Leaves:  req.Leaves,
 		Want:    req.Want,
 		Keys:    req.Keys,
-		Items:   toWireItems(req.Items),
+		Items:   v.toWireItems(req.Items),
 		Deletes: toWireDigests(req.Deletes),
 		Evict:   toWireDigests(req.Evict),
 		Cleared: req.ClearedUpTo,
@@ -589,14 +654,14 @@ func toWireSyncRequest(req *SyncRequest) httpSyncRequest {
 }
 
 // toSyncRequest rebuilds a SyncRequest from its wire form.
-func (in *httpSyncRequestIn) toSyncRequest(now time.Time) *SyncRequest {
+func (v wireValues) toSyncRequest(in *httpSyncRequestIn, now time.Time) *SyncRequest {
 	return &SyncRequest{
 		Op:      SyncOp(in.Op),
 		From:    in.From,
 		Leaves:  in.Leaves,
 		Want:    in.Want,
 		Keys:    in.Keys,
-		Items:   fromWireItems(in.Items, now),
+		Items:   v.fromWireItems(in.Items, now),
 		Deletes: fromWireDigests(in.Deletes),
 		Evict:   fromWireDigests(in.Evict),
 
@@ -605,13 +670,14 @@ func (in *httpSyncRequestIn) toSyncRequest(now time.Time) *SyncRequest {
 }
 
 // toWireSyncResponse renders a SyncResponse for the wire.
-func toWireSyncResponse(resp *SyncResponse) httpSyncResponse {
+func (v wireValues) toWireSyncResponse(resp *SyncResponse) httpSyncResponse {
 	out := httpSyncResponse{
 		Digests: toWireDigests(resp.Digests),
-		Items:   toWireItems(resp.Items),
+		Items:   v.toWireItems(resp.Items),
 		Applied: resp.Applied,
 		Refused: resp.Refused,
 		Cleared: resp.ClearedUpTo,
+		Clock:   resp.Clock,
 	}
 
 	if resp.Tree != nil {
@@ -629,14 +695,15 @@ func toWireSyncResponse(resp *SyncResponse) httpSyncResponse {
 }
 
 // toSyncResponse rebuilds a SyncResponse from its wire form.
-func (in *httpSyncResponseIn) toSyncResponse(now time.Time) (*SyncResponse, error) {
+func (v wireValues) toSyncResponse(in *httpSyncResponseIn, now time.Time) (*SyncResponse, error) {
 	resp := &SyncResponse{
 		Digests: fromWireDigests(in.Digests),
-		Items:   fromWireItems(in.Items, now),
+		Items:   v.fromWireItems(in.Items, now),
 		Applied: in.Applied,
 		Refused: in.Refused,
 
 		ClearedUpTo: in.Cleared,
+		Clock:       in.Clock,
 	}
 
 	if !in.HasTree {

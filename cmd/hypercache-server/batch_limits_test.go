@@ -116,16 +116,39 @@ func postBatchPut(t *testing.T, app *fiber.App, items []batchPutItem) batchPutRe
 	return out
 }
 
+// overlapPatience is how long a visit waits for a second one to start
+// before it gives up. It only runs out when the visits are made one
+// after the other, which is the defect the test is there to find.
+const overlapPatience = 2 * time.Second
+
 // visitLog records what forEachItem did with a run of indexes.
 type visitLog struct {
 	mu       sync.Mutex
 	visits   []int
 	inFlight atomic.Int64
 	peak     atomic.Int64
+	// overlapped is closed once two visits were in flight together, or
+	// once a visit gave up waiting for that. It is nil for a run too
+	// short to overlap, whose visits do not wait.
+	overlapped chan struct{}
+	settle     sync.Once
+}
+
+// newVisitLog returns the log for a run of count indexes.
+func newVisitLog(count int) *visitLog {
+	log := &visitLog{visits: make([]int, count)}
+	if count > 1 {
+		log.overlapped = make(chan struct{})
+	}
+
+	return log
 }
 
 // visit is the work of one index: it notes how many are in flight, stays
-// a moment so that others overlap with it, and counts the visit.
+// until a second visit has started, and counts the visit. Waiting for the
+// second visit, instead of sleeping and hoping it starts in that time,
+// keeps the overlap the test looks for from depending on how busy the
+// machine is.
 func (v *visitLog) visit(index int) {
 	now := v.inFlight.Add(1)
 
@@ -136,7 +159,17 @@ func (v *visitLog) visit(index int) {
 		}
 	}
 
-	time.Sleep(50 * time.Microsecond)
+	if v.overlapped != nil {
+		if now > 1 {
+			v.settle.Do(func() { close(v.overlapped) })
+		}
+
+		select {
+		case <-v.overlapped:
+		case <-time.After(overlapPatience):
+			v.settle.Do(func() { close(v.overlapped) })
+		}
+	}
 
 	v.mu.Lock()
 
@@ -153,7 +186,7 @@ func TestForEachItem(t *testing.T) {
 	t.Parallel()
 
 	for _, count := range []int{0, 1, 2, batchWorkers, batchWorkers + 1, 1000} {
-		log := &visitLog{visits: make([]int, count)}
+		log := newVisitLog(count)
 
 		forEachItem(count, log.visit)
 

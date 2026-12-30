@@ -14,16 +14,30 @@ import (
 
 // Names of the algorithms every registry created by NewAlgorithmRegistry
 // knows. Names are matched without regard to case.
+//
+// In a cache the algorithms see writes, not reads, and that is how they
+// are described here.
 const (
 	// AlgorithmLRU evicts the key that was written longest ago.
 	AlgorithmLRU = "lru"
-	// AlgorithmLFU evicts the key that was written the fewest times.
+	// AlgorithmLFU evicts the key that was written the fewest times
+	// since it was added, the one written longest ago among equals. The
+	// count ages (LFU with dynamic aging): a key written often long ago
+	// is overtaken by newer keys and evicted. See LFUAlgorithm.
 	AlgorithmLFU = "lfu"
 	// AlgorithmClock is the second-chance algorithm: first in, first out,
 	// except that a key written again while it waits is spared once.
 	AlgorithmClock = "clock"
-	// AlgorithmCAWOLFU orders keys the way AlgorithmLRU does.
+	// AlgorithmCAWOLFU is AlgorithmLFU with a memory of how often keys
+	// were written that outlives their eviction: a key that keeps coming
+	// back after it was evicted is kept longer than keys seen once. The
+	// memory takes 16 to 32 bytes per key of the capacity. See CAWOLFU.
 	AlgorithmCAWOLFU = "cawolfu"
+	// AlgorithmARC is the Adaptive Replacement Cache of Megiddo and
+	// Modha. It balances keys written once against keys written again,
+	// and remembers up to as many evicted keys as the cache holds to
+	// learn where the balance lies. See ARC.
+	AlgorithmARC = "arc"
 )
 
 // IAlgorithm is the interface that must be implemented by eviction algorithms.
@@ -54,14 +68,24 @@ type AlgorithmRegistry struct {
 	// Tracker runs: keys only, no capacity. Registering a constructor
 	// under one of their names replaces the algorithm for trackers too,
 	// so Register drops the entry.
-	policies map[string]func() policy
+	policies map[string]policyBuilder
 }
+
+// policyBuilder returns the policies of one tracker, one for each of
+// its shards. share is the number of keys of the cache's capacity that
+// fall to one shard, zero when the tracker was told no capacity.
+//
+// A builder is called once per tracker and returns all policies at
+// once, so that they can share state, as those of the frequency
+// algorithms do. Policies of different trackers share nothing.
+type policyBuilder func(shards, share int) []policy
 
 // algorithmSource is what a Tracker needs to run one algorithm.
 type algorithmSource struct {
-	// policy builds the key-only form of an algorithm this package ships.
-	policy func() policy
-	// build is the registered constructor, used when policy is nil.
+	// policies builds the key-only form of an algorithm this package
+	// ships.
+	policies policyBuilder
+	// build is the registered constructor, used when policies is nil.
 	build func(capacity int) (IAlgorithm, error)
 }
 
@@ -80,18 +104,33 @@ func getDefaultAlgorithms() map[string]func(capacity int) (IAlgorithm, error) {
 		AlgorithmCAWOLFU: func(capacity int) (IAlgorithm, error) {
 			return NewCAWOLFU(capacity)
 		},
+		AlgorithmARC: func(capacity int) (IAlgorithm, error) {
+			return NewARCAlgorithm(capacity)
+		},
 	}
 }
 
 // getDefaultPolicies returns the tracker form of the default algorithms.
-// CAWOLFU moves a key to the front on every write and evicts from the
-// back, which is the order of the least-recently-written policy.
-func getDefaultPolicies() map[string]func() policy {
-	return map[string]func() policy{
-		AlgorithmLRU:     newLRUPolicy,
-		AlgorithmClock:   newClockPolicy,
-		AlgorithmLFU:     newLFUPolicy,
-		AlgorithmCAWOLFU: newLRUPolicy,
+func getDefaultPolicies() map[string]policyBuilder {
+	return map[string]policyBuilder{
+		AlgorithmLRU:     independentPolicies(newLRUPolicy),
+		AlgorithmClock:   independentPolicies(newClockPolicy),
+		AlgorithmLFU:     newLFUPolicies,
+		AlgorithmCAWOLFU: newCAWOLFUPolicies,
+		AlgorithmARC:     newARCPolicies,
+	}
+}
+
+// independentPolicies builds the policies of an algorithm whose shards
+// have nothing in common and need to know nothing about the capacity.
+func independentPolicies(build func() policy) policyBuilder {
+	return func(shards, _ int) []policy {
+		policies := make([]policy, shards)
+		for i := range policies {
+			policies[i] = build()
+		}
+
+		return policies
 	}
 }
 
@@ -108,7 +147,7 @@ func NewAlgorithmRegistry() *AlgorithmRegistry {
 func NewEmptyAlgorithmRegistry() *AlgorithmRegistry {
 	return &AlgorithmRegistry{
 		algorithms: make(map[string]func(capacity int) (IAlgorithm, error)),
-		policies:   make(map[string]func() policy),
+		policies:   make(map[string]policyBuilder),
 	}
 }
 
@@ -191,16 +230,50 @@ func (r *AlgorithmRegistry) source(algorithmName string) (algorithmSource, error
 		return algorithmSource{}, ewrap.Wrap(sentinel.ErrAlgorithmNotFound, algorithmName)
 	}
 
-	return algorithmSource{policy: r.policies[name], build: build}, nil
+	return algorithmSource{policies: r.policies[name], build: build}, nil
 }
 
-// newPolicy returns one instance of the algorithm for a tracker shard.
-func (s algorithmSource) newPolicy(capacity int) (policy, error) {
-	if s.policy != nil {
-		return s.policy(), nil
+// shardCount returns the number of shards a tracker for this algorithm
+// has when it is asked for requested. An algorithm registered as an
+// IAlgorithm cannot rank its candidate against the candidate of another
+// instance, so it runs as one.
+func (s algorithmSource) shardCount(requested int) int {
+	if s.policies == nil {
+		return 1
 	}
 
-	return newAlgorithmPolicy(s.build, capacity)
+	return requested
+}
+
+// newPolicies returns the policies of a tracker with the given number
+// of shards, for a cache of the given capacity.
+func (s algorithmSource) newPolicies(shards, capacity int) ([]policy, error) {
+	if s.policies != nil {
+		return s.policies(shards, shardShare(capacity, shards)), nil
+	}
+
+	adapter, err := newAlgorithmPolicy(s.build, capacity)
+	if err != nil {
+		return nil, err
+	}
+
+	return []policy{adapter}, nil
+}
+
+// shardShare returns the number of keys of a cache's capacity that fall
+// to each of its shards, rounded up. A cache without a capacity has no
+// share to give.
+func shardShare(capacity, shards int) int {
+	if capacity <= 0 {
+		return 0
+	}
+
+	share := capacity / shards
+	if capacity%shards != 0 {
+		share++
+	}
+
+	return share
 }
 
 // NewEvictionAlgorithm creates a new eviction algorithm with the given capacity.

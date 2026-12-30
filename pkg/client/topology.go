@@ -113,13 +113,20 @@ type view struct {
 // place adds ep to a tier unless the view lists it already. It is used
 // only while a view is being built.
 func (v *view) place(tier int, ep *endpoint) {
-	for _, listed := range v.tiers {
-		if slices.Contains(listed, ep) {
-			return
+	if !v.lists(ep) {
+		v.tiers[tier] = append(v.tiers[tier], ep)
+	}
+}
+
+// lists reports whether ep is one of the endpoints of the view.
+func (v *view) lists(ep *endpoint) bool {
+	for _, tier := range v.tiers {
+		if slices.Contains(tier, ep) {
+			return true
 		}
 	}
 
-	v.tiers[tier] = append(v.tiers[tier], ep)
+	return false
 }
 
 // endpoints returns every endpoint of the view in dialing order.
@@ -133,26 +140,38 @@ func (v *view) endpoints() []*endpoint {
 }
 
 // plan appends to out the endpoints to try for one request, best first:
-// the owners of key in ring order when the ring is known, then every
-// other endpoint tier by tier. Within a tier the starting point moves
-// with rotation, which spreads the requests that have no owner to go
-// to.
+// the endpoint the request prefers, or else the owners of its key in
+// ring order when the ring is known, then every other endpoint tier by
+// tier. Within a tier the starting point moves with rotation, which
+// spreads the requests that have no owner to go to.
 //
 // The primary owner comes first for reads as well as writes. A replica
 // may be a write behind, and asking the primary first keeps a caller
 // reading what it has just written.
-func (v *view) plan(key string, rotation int64, out []*endpoint) []*endpoint {
-	if v.owners != nil && key != "" {
-		out = v.owners.owners(key, out)
+//
+// A preferred endpoint was picked from an earlier view, and a refresh may
+// have dropped it since, because the cluster no longer lists the node.
+// It is asked first only while this view still holds it; otherwise the
+// request has no first choice and starts where the rotation points.
+func (v *view) plan(req *request, rotation int64, out []*endpoint) []*endpoint {
+	switch {
+	case req.preferred != nil:
+		if v.lists(req.preferred) {
+			out = append(out, req.preferred)
+		}
+
+	case v.owners != nil && req.key != "":
+		out = v.owners.owners(req.key, out)
+	default:
 	}
 
-	owners := len(out)
+	first := len(out)
 
 	for _, tier := range v.tiers {
 		count := int64(len(tier))
 		for i := range count {
 			ep := tier[(rotation+i)%count]
-			if !slices.Contains(out[:owners], ep) {
+			if !slices.Contains(out[:first], ep) {
 				out = append(out, ep)
 			}
 		}

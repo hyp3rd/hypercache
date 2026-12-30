@@ -57,19 +57,22 @@ it also bumps once per peer that learns about the new node.
 
 ## Cold replica
 
-**What's happening.** A new replica is in the membership but its shards haven't been hydrated yet. Reads
-against keys whose primary is elsewhere succeed (replica forward), but reads against keys this node should own
-return misses until rebalance migrates them in.
+**What's happening.** A new replica is in the membership but has not caught up yet. It pulls its share from
+its peers while it starts and reports not ready (`/readyz`) until it has. Reads against keys whose primary is
+elsewhere succeed (replica forward), but reads against keys this node should own return misses until it has
+pulled them.
 
-**What you'll see in logs.** No errors — this is normal. After the first `rebalance loop started` line, expect
-periodic ticks `rebalance.batches` increments visible at `/dist/metrics`.
+**What you'll see in logs.** No errors — this is normal. The node logs `hydration finished: node is ready`
+with the number of keys it pulled. The other nodes hand over the keys they no longer own, which shows as
+`rebalance.batches` increments at `/dist/metrics`; they do not send the new node the keys it pulls.
 
 **Metrics to check.**
 
-- `dist.rebalance.batches` (counter) — incrementing means migration is happening.
-- `dist.rebalance.keys` (counter) — total keys migrated this process-lifetime.
-- `dist.rebalance.last_ns` (gauge) — duration of the last full scan. Compare to `WithDistRebalanceInterval` —
-  if scan duration exceeds the interval, you have a sustained backlog.
+- `dist.merkle.keys_pulled` (counter, on the new node) — the keys it has pulled so far.
+- `dist.rebalance.batches` (counter) — incrementing means keys are being handed over.
+- `dist.rebalance.keys` (counter) — total keys moved by the rebalancer this process-lifetime.
+- `dist.rebalance.last_ns` (gauge) — duration of the last pass. Compare to `WithDistRebalanceInterval` —
+  if a pass takes longer than the interval, you have a sustained backlog.
 
 **What to do.** Usually wait. If wait is unbounded, see
 [Rebalance under load](operations.md#failure-mode-rebalance-under-load).
@@ -197,8 +200,10 @@ A sustained sequence of these (non-zero `evicted` on every tick) is the symptom.
 1. Raise capacity (`WithMaxCacheSize` or per-backend equivalent).
 1. Audit `Set` callers — is something setting keys with no TTL and no key reuse? Eviction is doing the work
    TTL should.
-1. Switch eviction algorithm — `WithEvictionAlgorithm("lru")` vs `"lfu"` vs `"cawolfu"` have very different
-   working-set fit.
+1. Switch eviction algorithm: `WithEvictionAlgorithm` takes `"lru"`, `"lfu"`, `"clock"`, `"cawolfu"` and
+   `"arc"`, which fit very different working sets. For a cache that is written only when a read misses,
+   `"cawolfu"` and `"arc"` are the ones that tell popular keys from the rest; the README's eviction section
+   has the comparison.
 1. Increase `WithEvictionShardCount` (default 32) — eviction contention is per-shard.
 
 ## Split-brain reconciliation

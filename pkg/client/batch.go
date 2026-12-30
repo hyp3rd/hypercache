@@ -27,6 +27,14 @@ const (
 	decimal = 10
 )
 
+// MaxBatchItems is the number of items the server takes in one batch
+// request; it refuses a larger one as a whole. The batch commands take
+// any number of items and send them in requests of at most this many.
+//
+// The number is the server's. A test next to the server keeps the two
+// from drifting apart.
+const MaxBatchItems = 10_000
+
 // BatchSetItem is one entry in a BatchSet call. Each item carries its
 // own TTL, with the same meaning as in Set: zero or less means the
 // entry does not expire, and a positive TTL below one millisecond is
@@ -40,19 +48,29 @@ type BatchSetItem struct {
 // BatchGetResult is the per-key result of a BatchGet call. Found
 // reports whether the key existed; Item carries the value and its
 // metadata when it did and is nil otherwise.
+//
+// Err is nil when the cluster answered for the key. It is set when the
+// request that carried the key failed while others of the same batch
+// were answered, which BatchGet reports as ErrPartialBatch; it then
+// holds the failure of that request. With Err set, Found is false and
+// says nothing about the key: the cache was not heard on it.
 type BatchGetResult struct {
 	Key   string
 	Found bool
 	Item  *Item
+	Err   error
 }
 
 // BatchPutResult is the per-key result of a BatchSet call. Stored
 // reports whether the item was written; Bytes and Owners are set when
 // it was.
 //
-// Err is nil for a stored item. For a refused one it holds the server's
-// reason as a *StatusError: match it with errors.Is against the
-// sentinels, or reach the code and message with errors.As.
+// Err is nil for a stored item. For one the server refused it holds the
+// server's reason as a *StatusError: match it with errors.Is against the
+// sentinels, or reach the code and message with errors.As. For an item
+// whose request failed while others of the same batch were answered,
+// which BatchSet reports as ErrPartialBatch, it holds the failure of
+// that request; such an item may or may not have been written.
 type BatchPutResult struct {
 	Key    string
 	Stored bool
@@ -63,8 +81,11 @@ type BatchPutResult struct {
 
 // BatchDeleteResult is the per-key result of a BatchDelete call.
 // Deleted is true for a key that is gone afterwards, whether or not it
-// existed before. Err is nil for a deleted item and holds the server's
-// reason, as a *StatusError, for one it could not delete.
+// existed before. Err is nil for a deleted item. It holds the server's
+// reason, as a *StatusError, for one the server could not delete, and
+// the failure of the request for an item whose request failed while
+// others of the same batch were answered, which BatchDelete reports as
+// ErrPartialBatch; such an item may or may not have been deleted.
 type BatchDeleteResult struct {
 	Key     string
 	Deleted bool
@@ -129,13 +150,35 @@ type batchDeleteResponse struct {
 
 // --- commands ---
 
-// BatchSet stores several key/value pairs in one round trip.
+// BatchSet stores several key/value pairs.
 //
-// The returned slice mirrors items in order. An item the server refused
-// carries its reason in Err while the call itself succeeds. The call
-// fails when the request as a whole did, which includes a node that is
-// draining: the batch then goes to another node, and only when every
-// node refuses does the call return an error, matching ErrDraining.
+// A client that knows the ring (see WithTopologyRefresh) groups the
+// items by the node that owns their key and sends each group to its
+// owner, the groups side by side, so that no node has to pass an item on
+// to another. Without the ring the batch is one group, sent to one node.
+// A request carries at most MaxBatchItems items: a group with more goes
+// out as several requests, one after the other, all asking the same node
+// first. Each request moves on to other endpoints and is retried like
+// any other call.
+//
+// The items of one group keep their order, so a batch that writes a key
+// more than once leaves it with the value named last.
+//
+// The returned slice mirrors items: one result per item, in the same
+// order. The error says how much of the batch was answered:
+//
+//   - A nil error: all of it. An item the server refused carries the
+//     reason in its Err while the call itself succeeds.
+//   - An error matching ErrPartialBatch: some requests were answered and
+//     some failed. The results are returned with it. The items of a
+//     request that failed carry its failure in their Err, and the other
+//     items are as the server answered them. The error also wraps the
+//     failure of the request that carried the earliest such item, for
+//     errors.Is and errors.As.
+//   - Any other error: none of it, and the results are nil. That is the
+//     case when every node is draining: a request a draining node
+//     refuses goes to another node, and fails only when all of them
+//     refuse, with an error matching ErrDraining.
 //
 // Empty input sends nothing and returns an empty slice.
 func (c *Client) BatchSet(ctx context.Context, items []BatchSetItem) ([]BatchPutResult, error) {
@@ -143,6 +186,74 @@ func (c *Client) BatchSet(ctx context.Context, items []BatchSetItem) ([]BatchPut
 		return []BatchPutResult{}, nil
 	}
 
+	route := c.routeBatch(len(items), func(i int) string { return items[i].Key })
+	if route.whole() {
+		return sendBatchSet(ctx, c, route.preferred, items)
+	}
+
+	return runBatch(ctx, c, items, route, batchCommand[BatchSetItem, BatchPutResult]{
+		send:   sendBatchSet,
+		failed: func(item *BatchSetItem, err error) BatchPutResult { return BatchPutResult{Key: item.Key, Err: err} },
+	})
+}
+
+// BatchGet fetches several keys. Every requested key gets a result; a
+// key the cache does not hold has Found false and is not an error.
+//
+// The keys are grouped by owner, sent and answered as the items of a
+// BatchSet are: the results mirror keys, an error matching
+// ErrPartialBatch comes with results in which the keys of a request that
+// failed have their Err set, and any other error comes with nil results.
+//
+// Empty input sends nothing and returns an empty slice.
+func (c *Client) BatchGet(ctx context.Context, keys []string) ([]BatchGetResult, error) {
+	if len(keys) == 0 {
+		return []BatchGetResult{}, nil
+	}
+
+	route := c.routeBatch(len(keys), func(i int) string { return keys[i] })
+	if route.whole() {
+		return sendBatchGet(ctx, c, route.preferred, keys)
+	}
+
+	return runBatch(ctx, c, keys, route, batchCommand[string, BatchGetResult]{
+		send:   sendBatchGet,
+		failed: func(key *string, err error) BatchGetResult { return BatchGetResult{Key: *key, Err: err} },
+	})
+}
+
+// BatchDelete removes several keys. A key that was not there is
+// reported as deleted, as with Delete.
+//
+// The keys are grouped by owner, sent and answered as the items of a
+// BatchSet are, draining nodes included: the results mirror keys, an
+// item the server could not delete carries the reason in its Err while
+// the call succeeds, an error matching ErrPartialBatch comes with
+// results in which the keys of a request that failed carry its failure,
+// and any other error comes with nil results.
+//
+// Empty input sends nothing and returns an empty slice.
+func (c *Client) BatchDelete(ctx context.Context, keys []string) ([]BatchDeleteResult, error) {
+	if len(keys) == 0 {
+		return []BatchDeleteResult{}, nil
+	}
+
+	route := c.routeBatch(len(keys), func(i int) string { return keys[i] })
+	if route.whole() {
+		return sendBatchDelete(ctx, c, route.preferred, keys)
+	}
+
+	return runBatch(ctx, c, keys, route, batchCommand[string, BatchDeleteResult]{
+		send:   sendBatchDelete,
+		failed: func(key *string, err error) BatchDeleteResult { return BatchDeleteResult{Key: *key, Err: err} },
+	})
+}
+
+// --- one request each ---
+
+// sendBatchSet stores items with one request, which goes to preferred
+// first when it is set, and returns one result for each item, in order.
+func sendBatchSet(ctx context.Context, c *Client, preferred *endpoint, items []BatchSetItem) ([]BatchPutResult, error) {
 	encoded, err := encodeBatchPut(items)
 	if err != nil {
 		return nil, err
@@ -156,6 +267,7 @@ func (c *Client) BatchSet(ctx context.Context, items []BatchSetItem) ([]BatchPut
 		body:        encoded,
 		hasBody:     true,
 		contentType: contentTypeJSON,
+		preferred:   preferred,
 		idempotent:  true,
 		inspect: func(answer []byte) error {
 			out = batchPutResponse{}
@@ -168,6 +280,11 @@ func (c *Client) BatchSet(ctx context.Context, items []BatchSetItem) ([]BatchPut
 			return drainingBatch(len(out.Results), func(i int) string { return out.Results[i].Code })
 		},
 	})
+	if err != nil {
+		return nil, err
+	}
+
+	err = matchBatchAnswer(len(out.Results), len(items))
 	if err != nil {
 		return nil, err
 	}
@@ -186,16 +303,9 @@ func (c *Client) BatchSet(ctx context.Context, items []BatchSetItem) ([]BatchPut
 	return results, nil
 }
 
-// BatchGet fetches several keys in one round trip. Every requested key
-// gets a result; a key the cache does not hold has Found false and is
-// not an error.
-//
-// Empty input sends nothing and returns an empty slice.
-func (c *Client) BatchGet(ctx context.Context, keys []string) ([]BatchGetResult, error) {
-	if len(keys) == 0 {
-		return []BatchGetResult{}, nil
-	}
-
+// sendBatchGet fetches keys with one request, which goes to preferred
+// first when it is set, and returns one result for each key, in order.
+func sendBatchGet(ctx context.Context, c *Client, preferred *endpoint, keys []string) ([]BatchGetResult, error) {
 	encoded, err := json.Marshal(batchGetRequest{Keys: keys})
 	if err != nil {
 		return nil, fmt.Errorf("marshal batch get: %w", err)
@@ -207,6 +317,7 @@ func (c *Client) BatchGet(ctx context.Context, keys []string) ([]BatchGetResult,
 		body:        encoded,
 		hasBody:     true,
 		contentType: contentTypeJSON,
+		preferred:   preferred,
 		idempotent:  true,
 	})
 	if err != nil {
@@ -218,6 +329,11 @@ func (c *Client) BatchGet(ctx context.Context, keys []string) ([]BatchGetResult,
 	err = json.Unmarshal(body, &out)
 	if err != nil {
 		return nil, fmt.Errorf("decode batch get response: %w", err)
+	}
+
+	err = matchBatchAnswer(len(out.Results), len(keys))
+	if err != nil {
+		return nil, err
 	}
 
 	results := make([]BatchGetResult, 0, len(out.Results))
@@ -238,16 +354,9 @@ func (c *Client) BatchGet(ctx context.Context, keys []string) ([]BatchGetResult,
 	return results, nil
 }
 
-// BatchDelete removes several keys in one round trip. A key that was
-// not there is reported as deleted, as with Delete. Per-item failures
-// and a draining node are handled as in BatchSet.
-//
-// Empty input sends nothing and returns an empty slice.
-func (c *Client) BatchDelete(ctx context.Context, keys []string) ([]BatchDeleteResult, error) {
-	if len(keys) == 0 {
-		return []BatchDeleteResult{}, nil
-	}
-
+// sendBatchDelete removes keys with one request, which goes to preferred
+// first when it is set, and returns one result for each key, in order.
+func sendBatchDelete(ctx context.Context, c *Client, preferred *endpoint, keys []string) ([]BatchDeleteResult, error) {
 	encoded, err := json.Marshal(batchDeleteRequest{Keys: keys})
 	if err != nil {
 		return nil, fmt.Errorf("marshal batch delete: %w", err)
@@ -261,6 +370,7 @@ func (c *Client) BatchDelete(ctx context.Context, keys []string) ([]BatchDeleteR
 		body:        encoded,
 		hasBody:     true,
 		contentType: contentTypeJSON,
+		preferred:   preferred,
 		idempotent:  true,
 		inspect: func(answer []byte) error {
 			out = batchDeleteResponse{}
@@ -273,6 +383,11 @@ func (c *Client) BatchDelete(ctx context.Context, keys []string) ([]BatchDeleteR
 			return drainingBatch(len(out.Results), func(i int) string { return out.Results[i].Code })
 		},
 	})
+	if err != nil {
+		return nil, err
+	}
+
+	err = matchBatchAnswer(len(out.Results), len(keys))
 	if err != nil {
 		return nil, err
 	}

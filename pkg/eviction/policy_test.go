@@ -1,6 +1,7 @@
 package eviction
 
 import (
+	"reflect"
 	"slices"
 	"strconv"
 	"testing"
@@ -35,7 +36,6 @@ func (s *sequence) below(limit int) int {
 type modelEntry struct {
 	key        string
 	stamp      uint64
-	count      uint64
 	referenced bool
 }
 
@@ -58,7 +58,7 @@ func (m *policyModel) indexOf(key string) int {
 func (m *policyModel) touch(key string, stamp uint64) {
 	index := m.indexOf(key)
 	if index < 0 {
-		m.entries = append(m.entries, modelEntry{key: key, stamp: stamp, count: 1})
+		m.entries = append(m.entries, modelEntry{key: key, stamp: stamp})
 
 		return
 	}
@@ -107,35 +107,10 @@ func oldestIndex(entries []modelEntry) int {
 	return best
 }
 
-// rarestIndex returns the index of the entry written the fewest times,
-// the oldest among equals.
-func rarestIndex(entries []modelEntry) int {
-	best := 0
-
-	for i, entry := range entries {
-		current := entries[best]
-		if entry.count < current.count || (entry.count == current.count && entry.stamp < current.stamp) {
-			best = i
-		}
-	}
-
-	return best
-}
-
 func newLRUModel() *policyModel {
 	return &policyModel{
 		pick:  oldestIndex,
 		write: func(entry *modelEntry, stamp uint64) { entry.stamp = stamp },
-	}
-}
-
-func newLFUModel() *policyModel {
-	return &policyModel{
-		pick: rarestIndex,
-		write: func(entry *modelEntry, stamp uint64) {
-			entry.stamp = stamp
-			entry.count++
-		},
 	}
 }
 
@@ -156,18 +131,29 @@ func newClockModel() *policyModel {
 	}
 }
 
-// policyCase pairs a policy with its reference model.
+// policyCase pairs a policy with its reference model. The frequency
+// policies and ARC have none here: their order depends on more than the
+// stamps of the keys held, and each is checked against a model of its
+// own, in policy_lfu_test.go and policy_arc_test.go. What "cawolfu"
+// adds to the frequency policy is covered in cawolfu_test.go and
+// sketch_test.go.
 type policyCase struct {
 	name      string
 	newPolicy func() policy
 	newModel  func() *policyModel
 }
 
+// testShare is the share of a cache's capacity the policies of the
+// tests are built for, where a policy asks for one.
+const testShare = 64
+
 func policyCases() []policyCase {
 	return []policyCase{
 		{name: AlgorithmLRU, newPolicy: newLRUPolicy, newModel: newLRUModel},
-		{name: AlgorithmLFU, newPolicy: newLFUPolicy, newModel: newLFUModel},
 		{name: AlgorithmClock, newPolicy: newClockPolicy, newModel: newClockModel},
+		{name: AlgorithmLFU, newPolicy: func() policy { return newLFUPolicy(&lfuAge{}) }},
+		{name: AlgorithmCAWOLFU, newPolicy: func() policy { return newCAWOLFUPolicy(&lfuAge{}, testShare) }},
+		{name: AlgorithmARC, newPolicy: func() policy { return newARCPolicy(testShare) }},
 	}
 }
 
@@ -211,6 +197,10 @@ func TestPolicy_MatchesReferenceModel(t *testing.T) {
 	t.Parallel()
 
 	for _, tc := range policyCases() {
+		if tc.newModel == nil {
+			continue
+		}
+
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
@@ -353,6 +343,33 @@ func TestClockPolicy_SparesReferencedKeyOnce(t *testing.T) {
 
 	if key, ok := subject.evict(6); !ok || key != "a" {
 		t.Fatalf("third evict: got (%q, %v), want a", key, ok)
+	}
+}
+
+// TestNode_PolicyFieldsCostNoMemory checks that the fields the frequency
+// policy and ARC keep in a node fit into the room the alignment of the
+// node leaves over. The least-recently-written and the second-chance
+// policy use the same node, and must not pay for fields they never
+// read.
+//
+// The node ends with the machine word that holds the reference bit of
+// the second-chance policy. As long as that is so, whatever was added
+// after the bit shares its word.
+func TestNode_PolicyFieldsCostNoMemory(t *testing.T) {
+	t.Parallel()
+
+	var (
+		nodeType = reflect.TypeFor[node]()
+		word     = reflect.TypeFor[uintptr]().Size()
+	)
+
+	referenced, found := nodeType.FieldByName("referenced")
+	if !found {
+		t.Fatal("the node has no reference bit to measure from")
+	}
+
+	if got, want := nodeType.Size(), (referenced.Offset/word+1)*word; got != want {
+		t.Fatalf("a node takes %d bytes, want %d: the word of the reference bit must be its last", got, want)
 	}
 }
 

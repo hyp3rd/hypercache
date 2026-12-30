@@ -12,7 +12,8 @@ import (
 
 // Set adds an item to the cache with the given key and value. If an item with the same key already
 // exists, it updates the value. If the expiration duration is greater than zero, the item will
-// expire after the specified duration.
+// expire after the specified duration, counted from this write: reading the item does not
+// extend its life, on any backend.
 //
 // If the write takes the cache over its capacity:
 //   - when evictionInterval == 0 room is made as part of the write: as
@@ -95,11 +96,13 @@ func (hyperCache *HyperCache[T]) GetWithInfo(ctx context.Context, key string) (*
 // expiration duration, and returns that value. An item that has expired counts as not found and is replaced.
 // If the capacity of the cache is reached, leverage the eviction algorithm.
 //
-// With the in-memory backend the check and the write are one step: of
-// several callers that find the key missing at the same time, one stores
-// its value and all of them get that value back. With the other backends
-// the check and the write are two calls to the backend, and callers
-// racing for a missing key may each store and return their own value.
+// With the in-memory and the Redis backends the check and the write are
+// one step: of several callers that find the key missing at the same time,
+// one stores its value and all of them get that value back. On Redis that
+// step is a single command, which carries the value whether the key is
+// there or not. With the distributed backend the check and the write are
+// two calls, and callers racing for a missing key may each store and
+// return their own value.
 func (hyperCache *HyperCache[T]) GetOrSet(ctx context.Context, key string, value any, expiration time.Duration) (any, error) {
 	if hyperCache.store == nil {
 		return hyperCache.getOrSetRemote(ctx, key, value, expiration)
@@ -225,10 +228,11 @@ func (hyperCache *HyperCache[T]) Clear(ctx context.Context) error {
 // it is given.
 func newItem(key string, value any, expiration time.Duration, now time.Time) *cache.Item {
 	return &cache.Item{
-		Key:        key,
-		Value:      value,
-		Expiration: expiration,
-		LastAccess: now,
+		Key:         key,
+		Value:       value,
+		Expiration:  expiration,
+		LastAccess:  now,
+		LastUpdated: now,
 	}
 }
 
@@ -247,6 +251,7 @@ func (hyperCache *HyperCache[T]) pooledItem(key string, value any, expiration ti
 	item.Value = value
 	item.Expiration = expiration
 	item.LastAccess = now
+	item.LastUpdated = now
 
 	if hyperCache.maxCacheSize.Load() <= 0 {
 		return item, nil
@@ -394,19 +399,52 @@ func (hyperCache *HyperCache[T]) fetch(ctx context.Context, key string) (*cache.
 }
 
 // getOrSetRemote is GetOrSet for backends that are not a store held in
-// this process.
+// this process. A backend that can check and write as one step does so;
+// with any other the check and the write are two calls.
 func (hyperCache *HyperCache[T]) getOrSetRemote(ctx context.Context, key string, value any, expiration time.Duration) (any, error) {
-	item, ok := hyperCache.fetch(ctx, key)
-	if ok {
-		return item.Value, nil
+	conditional, ok := hyperCache.backend.(conditionalBackend)
+	if !ok {
+		item, found := hyperCache.fetch(ctx, key)
+		if found {
+			return item.Value, nil
+		}
+
+		err := hyperCache.backend.Set(ctx, newItem(key, value, expiration, time.Now()))
+		if err != nil {
+			return nil, err
+		}
+
+		return value, nil
 	}
 
-	err := hyperCache.backend.Set(ctx, newItem(key, value, expiration, time.Now()))
+	item := newItem(key, value, expiration, time.Now())
+
+	held, found, err := conditional.GetOrSet(ctx, item)
 	if err != nil {
 		return nil, err
 	}
 
-	return value, nil
+	if !found {
+		return value, nil
+	}
+
+	// The backend can hold an item a moment past its time: Redis keeps
+	// expirations in whole milliseconds, rounded up. Such an item counts
+	// as missing here as it does for a read, and is replaced.
+	if held.Expired() {
+		hyperCache.execTriggerExpiration()
+
+		err = hyperCache.backend.Set(ctx, item)
+		if err != nil {
+			return nil, err
+		}
+
+		return value, nil
+	}
+
+	hyperCache.touchItem(ctx, key, held)
+
+	return held.Value, nil
 }
 
 // touchItem records an access on the backend (when supported) and on the item itself.

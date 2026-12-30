@@ -62,6 +62,12 @@ type stubCluster struct {
 	mu    sync.Mutex
 	store map[string]stubEntry
 	nodes []*stubNode
+
+	// ringOnce guards shared, the ring of the members, which is built the
+	// first time it is asked for: a batch of thousands of items asks for
+	// the owners of every one of them.
+	ringOnce sync.Once
+	shared   *cluster.Ring
 }
 
 // stubEntry is one stored value.
@@ -97,11 +103,23 @@ type stubNode struct {
 	topology atomic.Pointer[topologyAnswer]
 	// bearer, when set, is the only credential this node accepts.
 	bearer atomic.Pointer[string]
+	// poisonKey, when set, makes the node answer 500 to a batch request
+	// that carries this key, for as long as poisonLeft is above zero.
+	poisonKey  atomic.Pointer[string]
+	poisonLeft atomic.Int64
+	// shortAnswers makes a batch answer leave out its last result.
+	shortAnswers atomic.Bool
 
 	conns atomic.Int64
+	// batchesInFlight counts the batch requests being served right now,
+	// batchPeak the most there have been at once.
+	batchesInFlight atomic.Int64
+	batchPeak       atomic.Int64
 
 	seenMu sync.Mutex
 	seen   []string
+	// batches holds the batch requests this node received, in order.
+	batches []stubBatchCall
 	// onRequest, when set, observes every request before it is served.
 	onRequest func(r *http.Request)
 }
@@ -177,18 +195,21 @@ func (sc *stubCluster) urls() []string {
 	return out
 }
 
-// ring builds the ring the cluster's members agree on, with the
-// advertised replication and virtual nodes.
+// ring returns the ring the cluster's members agree on, with the
+// advertised replication and virtual nodes. The members of a stub
+// cluster never change, so one ring serves every lookup.
 func (sc *stubCluster) ring() *cluster.Ring {
-	nodes := make([]*cluster.Node, 0, len(sc.nodes))
-	for _, n := range sc.nodes {
-		nodes = append(nodes, &cluster.Node{ID: cluster.NodeID(n.id)})
-	}
+	sc.ringOnce.Do(func() {
+		nodes := make([]*cluster.Node, 0, len(sc.nodes))
+		for _, n := range sc.nodes {
+			nodes = append(nodes, &cluster.Node{ID: cluster.NodeID(n.id)})
+		}
 
-	ring := cluster.NewRing(cluster.WithReplication(stubReplication), cluster.WithVirtualNodes(stubVirtualNodes))
-	ring.Build(nodes)
+		sc.shared = cluster.NewRing(cluster.WithReplication(stubReplication), cluster.WithVirtualNodes(stubVirtualNodes))
+		sc.shared.Build(nodes)
+	})
 
-	return ring
+	return sc.shared
 }
 
 // owners returns the ids of the nodes owning key, primary first.

@@ -70,7 +70,12 @@ func TestARC_Delete_RemovesResidentAndGhost(t *testing.T) {
 	arc.Delete("b") // whether resident or ghost, Delete should handle it
 }
 
-func TestARC_B1GhostHitPromotesToT2(t *testing.T) {
+// TestARC_KeyEvictedAndWrittenAgainIsKept follows a key out of the
+// cache and back in. "b" is evicted while "a", which was read, stays.
+// When "b" is written again ARC remembers that it evicted it not long
+// ago, takes that as a sign that it gives up new keys too early, and
+// keeps "b" where it used to keep "a".
+func TestARC_KeyEvictedAndWrittenAgainIsKept(t *testing.T) {
 	t.Parallel()
 
 	arc, err := NewARCAlgorithm(2)
@@ -80,14 +85,57 @@ func TestARC_B1GhostHitPromotesToT2(t *testing.T) {
 
 	arc.Set("a", 1)
 	arc.Set("b", 2)
-	// cause eviction of one resident into ghosts by adding 'c'
-	arc.Set("c", 3)
-	// Now reinsert one of the early keys to hit a ghost (B1/B2) path
-	arc.Set("a", 10)
 
-	if v, ok := arc.Get("a"); !ok {
-		t.Fatalf("expected a present after B1/B2 hit, got ok=%v", ok)
-	} else if got, ok := v.(int); !ok || got != 10 {
-		t.Fatalf("expected updated a=10 resident after B1/B2 hit, got %v", v)
+	if _, ok := arc.Get("a"); !ok {
+		t.Fatal("expected a present")
+	}
+
+	arc.Set("c", 3)
+
+	if _, ok := arc.Get("b"); ok {
+		t.Fatal("b was written once and must make room for c")
+	}
+
+	arc.Set("b", 20)
+
+	if v, ok := arc.Get("b"); !ok || v != 20 {
+		t.Fatalf("expected b=20 after it was written again, got (%v, %v)", v, ok)
+	}
+
+	if _, ok := arc.Get("a"); ok {
+		t.Fatal("a must have made room for the key that came back")
+	}
+
+	if _, ok := arc.Get("c"); !ok {
+		t.Fatal("c must still be held")
+	}
+}
+
+// TestARC_DeleteForgetsAnEvictedKey deletes a key ARC no longer holds
+// but still remembers. Written again, it is a new key like any other.
+func TestARC_DeleteForgetsAnEvictedKey(t *testing.T) {
+	t.Parallel()
+
+	arc, err := NewARCAlgorithm(2)
+	if err != nil {
+		t.Fatalf("NewARCAlgorithm error: %v", err)
+	}
+
+	arc.Set("a", 1)
+	arc.Set("b", 2)
+	arc.Get("a")
+	arc.Set("c", 3) // evicts b, which ARC remembers
+	arc.Delete("b")
+	arc.Set("b", 20)
+
+	// Had ARC still remembered b, a would have left, as in
+	// TestARC_KeyEvictedAndWrittenAgainIsKept. As a new key, b takes
+	// the place of c, the other key written once.
+	if _, ok := arc.Get("a"); !ok {
+		t.Fatal("a must stay: b came back as a key ARC has never seen")
+	}
+
+	if _, ok := arc.Get("c"); ok {
+		t.Fatal("c must have made room for b")
 	}
 }

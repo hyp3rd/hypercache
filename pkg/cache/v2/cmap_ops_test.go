@@ -85,6 +85,73 @@ func TestConcurrentMap_ReadRecordsAccess(t *testing.T) {
 	}
 }
 
+// The time to live of an item counts from the moment it was written. A
+// read records the access and leaves the deadline where it is: an item
+// that is read all the time still expires when its time is up.
+func TestConcurrentMap_ReadDoesNotExtendTheTimeToLive(t *testing.T) {
+	t.Parallel()
+
+	const ttl = time.Minute
+
+	cm := New()
+	written := time.Now()
+
+	cm.Set(opsKey, &Item{Key: opsKey, Value: opsKey, LastUpdated: written, LastAccess: written, Expiration: ttl})
+
+	for _, elapsed := range []time.Duration{ttl / 4, ttl / 2, ttl * 3 / 4} {
+		if _, status := cm.ReadAt(opsKey, written.Add(elapsed)); status != ReadHit {
+			t.Fatalf("read %v after the write: got %v, want ReadHit", elapsed, status)
+		}
+	}
+
+	if value, status := cm.ReadAt(opsKey, written.Add(ttl+time.Second)); status != ReadExpired || value != nil {
+		t.Fatalf("read after the time to live, a quarter of it after the last read: got (%v, %v), want ReadExpired", value, status)
+	}
+
+	if _, removed := cm.RemoveExpired(opsKey, written.Add(ttl+time.Second)); !removed {
+		t.Fatal("the item was not removed as expired although its time to live had passed")
+	}
+}
+
+// An item counts its time to live from LastUpdated, the time of the
+// write. One that carries no write time, as an item read back from a
+// store that records a single time does, counts from LastAccess.
+func TestItem_TimeToLiveCountsFromTheWrite(t *testing.T) {
+	t.Parallel()
+
+	const ttl = time.Minute
+
+	written := time.Now()
+	read := written.Add(ttl / 2)
+
+	withWriteTime := &Item{Key: opsKey, Value: opsKey, LastUpdated: written, LastAccess: read, Expiration: ttl}
+	if !withWriteTime.WrittenAt().Equal(written) {
+		t.Errorf("WrittenAt = %v, want the write time %v", withWriteTime.WrittenAt(), written)
+	}
+
+	if withWriteTime.ExpiredAt(written.Add(ttl - time.Second)) {
+		t.Error("the item expired before its time to live had passed since the write")
+	}
+
+	if !withWriteTime.ExpiredAt(written.Add(ttl + time.Second)) {
+		t.Error("the item outlived its time to live because it was read in between")
+	}
+
+	withoutWriteTime := &Item{Key: opsKey, Value: opsKey, LastAccess: read, Expiration: ttl}
+	if !withoutWriteTime.WrittenAt().Equal(read) {
+		t.Errorf("WrittenAt of an item without a write time = %v, want its last access %v", withoutWriteTime.WrittenAt(), read)
+	}
+
+	if withoutWriteTime.ExpiredAt(read.Add(ttl-time.Second)) || !withoutWriteTime.ExpiredAt(read.Add(ttl+time.Second)) {
+		t.Error("an item without a write time must count its time to live from its last access")
+	}
+
+	forever := &Item{Key: opsKey, Value: opsKey, LastUpdated: written}
+	if forever.ExpiredAt(written.Add(1000 * time.Hour)) {
+		t.Error("an item without a time to live expired")
+	}
+}
+
 func TestConcurrentMap_ReadReportsMiss(t *testing.T) {
 	t.Parallel()
 

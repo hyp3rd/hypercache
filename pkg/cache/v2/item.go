@@ -77,8 +77,8 @@ func (m *ItemPoolManager) Put(it *Item) {
 type Item struct {
 	Key         string        // key of the item
 	Value       any           // value of the item
-	LastAccess  time.Time     // last access time
-	LastUpdated time.Time     // last write/version assignment time (distributed usage)
+	LastAccess  time.Time     // last time the item was written or read
+	LastUpdated time.Time     // time of the write; the time to live counts from it
 	Size        int64         // size in bytes
 	Expiration  time.Duration // expiration duration
 	AccessCount uint32        // number of times the item has been accessed
@@ -125,8 +125,23 @@ func (it *Item) Expired() bool {
 
 // ExpiredAt reports whether the item has expired at the given time. It
 // lets a caller that checks many items read the clock once.
+//
+// The time to live counts from the write (see WrittenAt). Reading an
+// item moves LastAccess and does not extend its life.
 func (it *Item) ExpiredAt(now time.Time) bool {
-	return it.Expiration > 0 && now.Sub(it.LastAccess) > it.Expiration
+	return it.Expiration > 0 && now.Sub(it.WrittenAt()) > it.Expiration
+}
+
+// WrittenAt returns the moment the item was written, which is what its
+// time to live counts from: LastUpdated, or LastAccess for an item that
+// carries no write time, as one read back from a store that records a
+// single time does.
+func (it *Item) WrittenAt() time.Time {
+	if it.LastUpdated.IsZero() {
+		return it.LastAccess
+	}
+
+	return it.LastUpdated
 }
 
 // SetSize computes the size of the item's value with SizeOf and stores
@@ -140,4 +155,12 @@ func (it *Item) SetSize() error {
 	it.Size = size
 
 	return nil
+}
+
+// expiredInStore is ExpiredAt for an item a ConcurrentMap holds. Such an
+// item always carries its write time (see pinWriteTime), so the check
+// reads one field and stays small enough for the compiler to inline it
+// into every read: with the general form a hit cost about 5 ns more.
+func (it *Item) expiredInStore(now time.Time) bool {
+	return it.Expiration > 0 && now.Sub(it.LastUpdated) > it.Expiration
 }

@@ -60,6 +60,9 @@ type distHTTPServer struct {
 	// running with a configured logger now see them in their log stream
 	// at the moment of failure, not just on demand.
 	logger *slog.Logger
+	// values is how this node reads and writes the values that have no
+	// wire tag of their own. It follows the parent's serializer.
+	values wireValues
 }
 
 // DistHTTPAuth configures authentication for the dist HTTP server
@@ -399,7 +402,7 @@ func (s *distHTTPServer) handleSet(fctx fiber.Ctx, dm *DistMemory) error {
 		return fctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{constants.ErrorLabel: unmarshalErr.Error()})
 	}
 
-	item, itemErr := req.toItem(time.Now(), false)
+	item, itemErr := s.values.toItem(&req.wireItemIn, time.Now(), false)
 	if itemErr != nil {
 		return fctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{constants.ErrorLabel: itemErr.Error()})
 	}
@@ -428,7 +431,7 @@ func (s *distHTTPServer) registerSet(dm *DistMemory) {
 //
 // A node still catching up after its start answers 503: the reader must
 // not count it toward its consistency level, and asks another owner.
-func (*distHTTPServer) handleGet(fctx fiber.Ctx, dm *DistMemory) error {
+func (s *distHTTPServer) handleGet(fctx fiber.Ctx, dm *DistMemory) error {
 	key := fctx.Query("key")
 	if key == "" || len(key) > MaxDistKeyBytes {
 		return fctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{constants.ErrorLabel: constants.ErrMsgMissingCacheKey})
@@ -441,7 +444,10 @@ func (*distHTTPServer) handleGet(fctx fiber.Ctx, dm *DistMemory) error {
 	// loadLocal returns a private copy and never an expired item, so the
 	// response is not racing a concurrent Touch on the stored item.
 	if item, ok := dm.loadLocal(key); ok {
-		wire := toWireItem(item)
+		wire, err := s.values.toWireItem(item)
+		if err != nil {
+			return fctx.Status(fiber.StatusInternalServerError).JSON(fiber.Map{constants.ErrorLabel: err.Error()})
+		}
 
 		return fctx.JSON(httpGetResponse{Found: true, Item: &wire})
 	}
@@ -624,12 +630,12 @@ func (s *distHTTPServer) registerSync(dm *DistMemory) {
 			return fctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{constants.ErrorLabel: err.Error()})
 		}
 
-		resp, err := dm.serveSync(s.ctx, wire.toSyncRequest(time.Now()))
+		resp, err := dm.serveSync(s.ctx, s.values.toSyncRequest(&wire, time.Now()))
 		if err != nil {
 			return fctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{constants.ErrorLabel: err.Error()})
 		}
 
-		return fctx.JSON(toWireSyncResponse(resp))
+		return fctx.JSON(s.values.toWireSyncResponse(resp))
 	}))
 
 	// The page route comes first: fiber matches in order, and the two

@@ -203,13 +203,20 @@ func WithEvictionShardCount[T backend.IBackendConstrain](shardCount int) Option[
 // The eviction algorithm name determines which eviction algorithm will be used to evict items from the cache.
 // Names are matched without regard to case. The algorithms available by default are:
 //   - "lru" - evicts the item that was written longest ago
-//   - "lfu" - evicts the item that was written the fewest times, the oldest among equals
+//   - "lfu" - evicts the item that was written the fewest times since it was added, the oldest
+//     among equals; the count ages, so an item written often long ago does not stay for good
 //   - "clock" - second chance: first in, first out, sparing once an item that was written again
-//   - "cawolfu" - currently evicts in the same order as "lru"
+//   - "cawolfu" - "lfu" with a memory of how often keys were written that outlives their
+//     eviction: a key that keeps coming back is kept longer than a key seen once
+//   - "arc" - Adaptive Replacement Cache: balances items written once against items written
+//     again, and remembers up to as many evicted keys as the cache holds to learn the balance
 //
 // The algorithms see writes only. Reading an item does not protect it
 // from eviction: "lru" is least recently written, not least recently
-// read.
+// read. A cache that is written only when a read misses writes every
+// item once per stay, and "lru", "lfu" and "clock" then all evict in
+// the order the items arrived; "cawolfu" and "arc" are the ones that
+// tell the keys that come back from the rest. See eviction.CAWOLFU.
 //
 // Other algorithms can be registered with an eviction.AlgorithmRegistry
 // passed to WithEvictionAlgorithmRegistry. New reports a name that is

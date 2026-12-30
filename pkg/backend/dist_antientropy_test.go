@@ -160,9 +160,10 @@ func TestSyncResponse_WireRoundTrip(t *testing.T) {
 		Refused: 1,
 
 		ClearedUpTo: 1 << 50,
+		Clock:       1<<50 + 3,
 	}
 
-	raw, err := json.Marshal(toWireSyncResponse(original))
+	raw, err := json.Marshal(wireValues{}.toWireSyncResponse(original))
 	if err != nil {
 		t.Fatalf("marshal: %v", err)
 	}
@@ -174,7 +175,7 @@ func TestSyncResponse_WireRoundTrip(t *testing.T) {
 		t.Fatalf("unmarshal: %v", err)
 	}
 
-	got, err := wire.toSyncResponse(now)
+	got, err := wireValues{}.toSyncResponse(&wire, now)
 	if err != nil {
 		t.Fatalf("decode: %v", err)
 	}
@@ -192,8 +193,14 @@ func TestSyncResponse_WireRoundTrip(t *testing.T) {
 		t.Fatalf("items changed in transit: %+v", got.Items)
 	}
 
-	if got.Applied != 7 || got.Refused != 1 || got.ClearedUpTo != original.ClearedUpTo {
-		t.Fatalf("counters or the clear mark changed in transit: %d/%d, mark %d", got.Applied, got.Refused, got.ClearedUpTo)
+	type numbers struct {
+		applied, refused int
+		cleared, clock   uint64
+	}
+
+	sent := numbers{original.Applied, original.Refused, original.ClearedUpTo, original.Clock}
+	if arrived := (numbers{got.Applied, got.Refused, got.ClearedUpTo, got.Clock}); arrived != sent {
+		t.Fatalf("the counters, the clear mark or the clock changed in transit: %+v, want %+v", arrived, sent)
 	}
 }
 
@@ -201,7 +208,7 @@ func TestSyncResponse_WireRoundTrip(t *testing.T) {
 func TestSyncResponse_TruncatedLeavesAreRefused(t *testing.T) {
 	t.Parallel()
 
-	_, err := (&httpSyncResponseIn{HasTree: true, Leaves: []byte{1, 2, 3}}).toSyncResponse(time.Now())
+	_, err := wireValues{}.toSyncResponse(&httpSyncResponseIn{HasTree: true, Leaves: []byte{1, 2, 3}}, time.Now())
 	if !errors.Is(err, errWireBadLeaves) {
 		t.Fatalf("truncated leaves: got %v, want %v", err, errWireBadLeaves)
 	}
@@ -217,7 +224,7 @@ func TestSyncRequest_ClearMarkSurvivesTheWire(t *testing.T) {
 	for _, op := range []SyncOp{SyncOpClear, SyncOpTree} {
 		original := &SyncRequest{Op: op, From: requester, Leaves: 64, ClearedUpTo: 1 << 50}
 
-		raw, err := json.Marshal(toWireSyncRequest(original))
+		raw, err := json.Marshal(wireValues{}.toWireSyncRequest(original))
 		if err != nil {
 			t.Fatalf("%s: marshal: %v", op, err)
 		}
@@ -229,7 +236,7 @@ func TestSyncRequest_ClearMarkSurvivesTheWire(t *testing.T) {
 			t.Fatalf("%s: unmarshal: %v", op, err)
 		}
 
-		got := wire.toSyncRequest(time.Now())
+		got := wireValues{}.toSyncRequest(&wire, time.Now())
 		if got.Op != op || got.From != requester || got.ClearedUpTo != original.ClearedUpTo {
 			t.Fatalf("%s: the request changed in transit: %+v", op, got)
 		}

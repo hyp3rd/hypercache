@@ -7,6 +7,7 @@ import (
 	"math"
 	"slices"
 	"sort"
+	"sync"
 	"sync/atomic"
 
 	"github.com/cespare/xxhash/v2"
@@ -19,13 +20,18 @@ type Ring struct {
 	vnPerNode   int
 	replication int
 	state       atomic.Pointer[ringState]
-	builds      atomic.Uint64
+	// building orders the builds, so that the ring's version only grows
+	// and always names the build that is in effect.
+	building sync.Mutex
+	builds   uint64 // guarded by building
 }
 
 // ringState is one immutable build of the ring.
 type ringState struct {
-	vnodes []vnode // sorted by hash, then node ID
-	nodes  int     // distinct nodes on the ring
+	vnodes  []vnode  // sorted by hash, then node ID
+	nodes   int      // distinct nodes on the ring
+	ids     []NodeID // those nodes, sorted
+	version uint64   // which build of its ring this is, counted from one
 }
 
 type vnode struct {
@@ -99,14 +105,24 @@ func (r *Ring) Build(nodes []*Node) {
 		return cmp.Or(cmp.Compare(a.hash, b.hash), cmp.Compare(a.nid, b.nid))
 	})
 
-	r.state.Store(&ringState{vnodes: vnodes, nodes: len(distinct)})
-	r.builds.Add(1)
+	ids := make([]NodeID, 0, len(distinct))
+	for id := range distinct {
+		ids = append(ids, id)
+	}
+
+	slices.Sort(ids)
+
+	r.building.Lock()
+	defer r.building.Unlock()
+
+	r.builds++
+	r.state.Store(&ringState{vnodes: vnodes, nodes: len(distinct), ids: ids, version: r.builds})
 }
 
 // Version counts how many times the ring has been rebuilt. Key ownership
 // can only have changed when it has: code that reacts to ownership
 // changes compares it with the value it last acted on.
-func (r *Ring) Version() uint64 { return r.builds.Load() }
+func (r *Ring) Version() uint64 { return r.View().Version() }
 
 // Lookup returns the owners of key: the primary first, then the replicas,
 // up to the replication factor or the number of nodes, whichever is

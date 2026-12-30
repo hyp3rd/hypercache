@@ -45,6 +45,8 @@ type RedisCluster struct {
 	// Serializer encodes the values the backend does not encode itself.
 	// See the Serializer type for which those are.
 	Serializer Serializer
+	// conditional is how GetOrSet writes on this deployment.
+	conditional redisConditional
 }
 
 // NewRedisCluster creates a Redis Cluster backend with the given options.
@@ -142,6 +144,24 @@ func (cacheBackend *RedisCluster) GetE(ctx context.Context, key string) (*cache.
 // to the millisecond; zero means the item does not expire.
 func (cacheBackend *RedisCluster) Set(ctx context.Context, item *cache.Item) error {
 	return redisSet(ctx, cacheBackend.rdb, cacheBackend.space, cacheBackend.Serializer, item)
+}
+
+// GetOrSet stores the item unless its key already holds one, as a single
+// step on the cluster: of several callers that store under the same missing
+// key at the same time, one writes and the others are given its item. It
+// returns the item that was there, and true, when there was one, and
+// leaves that item and its expiration as they are.
+//
+// On Redis 7.0 or later this is one command. On an older server it is one
+// transaction of two commands, which the backend switches to by itself the
+// first time the server refuses the command. A value under the key that is
+// not an item of this cache counts as missing and is replaced.
+//
+// The item travels to the server with every call, whether the key is
+// there or not. A caller that expects a large value to be present nearly
+// always saves that by reading first.
+func (cacheBackend *RedisCluster) GetOrSet(ctx context.Context, item *cache.Item) (*cache.Item, bool, error) {
+	return redisGetOrSet(ctx, cacheBackend.rdb, cacheBackend.space, cacheBackend.Serializer, &cacheBackend.conditional, item)
 }
 
 // List returns the items of the cache that pass the given filters, in the

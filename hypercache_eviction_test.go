@@ -2,6 +2,7 @@ package hypercache
 
 import (
 	"context"
+	"math"
 	"runtime"
 	"slices"
 	"strconv"
@@ -20,7 +21,13 @@ import (
 // defaultAlgorithms are the eviction algorithms a cache knows without a
 // registry of its own.
 func defaultAlgorithms() []string {
-	return []string{eviction.AlgorithmLRU, eviction.AlgorithmLFU, eviction.AlgorithmClock, eviction.AlgorithmCAWOLFU}
+	return []string{
+		eviction.AlgorithmLRU,
+		eviction.AlgorithmLFU,
+		eviction.AlgorithmClock,
+		eviction.AlgorithmCAWOLFU,
+		eviction.AlgorithmARC,
+	}
 }
 
 // TestEviction_InlineNeverExceedsCapacity writes far more keys than fit
@@ -170,10 +177,45 @@ func TestEviction_OnePassRestoresCapacity(t *testing.T) {
 			require.Equal(t, int64(writes-capacity), statSum(hyperCache, statItemEvictedCount))
 			requireTrackerMatchesStore(t, hyperCache)
 
-			if oldest := oldestStored(t, hyperCache); oldest < writes-capacity-orderSlack {
-				t.Fatalf("the pass kept key %d and evicted newer ones", oldest)
-			}
+			requireNewestKept(t, hyperCache, name, writes-capacity-orderSlack)
 		})
+	}
+}
+
+// requireNewestKept fails the test unless the cache evicted its oldest
+// keys: every key numbered below oldestAllowed must be gone.
+//
+// "cawolfu" is held to less. It starts a key at the number of writes
+// its sketch has counted for it, and a sketch shares its counters
+// between keys: it can take a key written once for one written twice,
+// and keeps that key a little longer. Most of what it keeps is still the
+// newest keys.
+func requireNewestKept(t *testing.T, hyperCache *HyperCache[backend.InMemory], algorithm string, oldestAllowed int) {
+	t.Helper()
+
+	items, err := hyperCache.List(t.Context())
+	require.NoError(t, err)
+	require.NotEmpty(t, items)
+
+	older := 0
+
+	for _, item := range items {
+		number, ok := item.Value.(int)
+		require.True(t, ok, "unexpected value %v under %q", item.Value, item.Key)
+
+		if number < oldestAllowed {
+			older++
+		}
+	}
+
+	allowed := 0
+	if algorithm == eviction.AlgorithmCAWOLFU {
+		allowed = len(items) / 10
+	}
+
+	if older > allowed {
+		t.Fatalf("the cache kept %d of %d keys that are older than key %d and evicted newer ones; at most %d may stay",
+			older, len(items), oldestAllowed, allowed)
 	}
 }
 
@@ -254,20 +296,43 @@ func TestEviction_BuildingACacheReservesNoMemory(t *testing.T) {
 	}
 
 	for name, setting := range settings {
+		allocated := allocatedBy(func() {
+			runtime.KeepAlive(newTestCache(t, setting.capacity, setting.option))
+		})
+
+		if allocated > budget {
+			t.Errorf("%s: building the cache allocated %d bytes, want at most %d", name, allocated, budget)
+		}
+	}
+}
+
+// measuredRuns is how often allocatedBy runs what it measures.
+const measuredRuns = 5
+
+// allocatedBy returns the bytes build allocates, as the least the process
+// allocated during one of several runs of it.
+//
+// The counter is the process's: the tests that run alongside add to it,
+// and one of them building something large within the few microseconds
+// of a run makes that run read tens of megabytes too high. What they add
+// differs from run to run and is never negative; what build allocates is
+// there every time. So the lowest reading is the closest to build alone.
+func allocatedBy(build func()) uint64 {
+	least := uint64(math.MaxUint64)
+
+	for range measuredRuns {
 		var before, after runtime.MemStats
 
 		runtime.ReadMemStats(&before)
 
-		hyperCache := newTestCache(t, setting.capacity, setting.option)
+		build()
 
 		runtime.ReadMemStats(&after)
 
-		if allocated := after.TotalAlloc - before.TotalAlloc; allocated > budget {
-			t.Errorf("%s: building the cache allocated %d bytes, want at most %d", name, allocated, budget)
-		}
-
-		runtime.KeepAlive(hyperCache)
+		least = min(least, after.TotalAlloc-before.TotalAlloc)
 	}
+
+	return least
 }
 
 // TestEviction_TrackerFollowsEveryChange walks one cache through every
@@ -405,9 +470,9 @@ func TestEviction_SetCapacity(t *testing.T) {
 		require.Equal(t, 100, hyperCache.Count(t.Context()))
 		requireTrackerMatchesStore(t, hyperCache)
 
-		// The keys already stored are ranked by their last access time,
-		// which is only as fine as the clock.
-		require.GreaterOrEqual(t, oldestStored(t, hyperCache), 400-orderSlack, "the keys accessed longest ago must go")
+		// The keys already stored are ranked by the time they were
+		// written, which is only as fine as the clock.
+		require.GreaterOrEqual(t, oldestStored(t, hyperCache), 400-orderSlack, "the keys written longest ago must go")
 
 		setNumbered(t, hyperCache, 500, 1000)
 
@@ -437,6 +502,98 @@ func TestEviction_SetCapacity(t *testing.T) {
 		hyperCache.SetCapacity(t.Context(), -1)
 
 		require.Equal(t, 100, hyperCache.Capacity())
+	})
+}
+
+// TestEviction_FirstCapacityRanksStoredKeysByTheirWrites gives a cache
+// its first capacity after some of its keys were read. The keys already
+// stored are handed to the algorithm in the order they were written: the
+// algorithms see writes, not reads, and a key that was read after every
+// write is still among the ones written longest ago.
+func TestEviction_FirstCapacityRanksStoredKeysByTheirWrites(t *testing.T) {
+	t.Parallel()
+
+	hyperCache := newTestCache(t, 0, inline(), oneShard())
+	ctx := t.Context()
+
+	setNumbered(t, hyperCache, 0, 200)
+
+	for i := range 100 {
+		_, ok := hyperCache.Get(ctx, numbered(i))
+		require.True(t, ok)
+	}
+
+	hyperCache.SetCapacity(ctx, 100)
+
+	require.Equal(t, 100, hyperCache.Count(ctx))
+	require.GreaterOrEqual(t, oldestStored(t, hyperCache), 100-orderSlack, "the keys written longest ago must go, read or not")
+	requireTrackerMatchesStore(t, hyperCache)
+}
+
+// TestEviction_CapacityGivenLaterReachesTheAlgorithm starts caches
+// without a capacity and gives them one. "arc" and "cawolfu" size what
+// they remember of evicted keys by the capacity; a cache that did not
+// pass its first capacity on would leave them without that memory, and
+// they would evict like an algorithm that has none.
+func TestEviction_CapacityGivenLaterReachesTheAlgorithm(t *testing.T) {
+	t.Parallel()
+
+	t.Run(eviction.AlgorithmARC, func(t *testing.T) {
+		t.Parallel()
+
+		hyperCache := newTestCache(t, 0, inline(), oneShard(), algorithm(eviction.AlgorithmARC))
+		ctx := t.Context()
+
+		hyperCache.SetCapacity(ctx, 2)
+
+		// "a" is written twice, "b" once: "c" takes the place of "b".
+		// When "b" is written again, ARC remembers having evicted it
+		// and keeps it in place of "a". Without that memory it would
+		// drop "c", the key written once.
+		for _, key := range []string{"a", "b", "a", "c", "b"} {
+			require.NoError(t, hyperCache.Set(ctx, key, key, 0))
+		}
+
+		require.Equal(t, []string{"b", "c"}, storedKeys(t, hyperCache), "ARC must have recognized the key it evicted")
+		requireTrackerMatchesStore(t, hyperCache)
+	})
+
+	t.Run(eviction.AlgorithmCAWOLFU, func(t *testing.T) {
+		t.Parallel()
+
+		const (
+			capacity  = 64
+			returning = "returning"
+			comebacks = 3
+		)
+
+		hyperCache := newTestCache(t, 0, inline(), oneShard(), algorithm(eviction.AlgorithmCAWOLFU))
+		ctx := t.Context()
+
+		hyperCache.SetCapacity(ctx, capacity)
+
+		written := 0
+
+		// The key is written again after each eviction and never while
+		// it is stored, so only a memory of evicted keys can tell it
+		// from the keys written once.
+		for range comebacks {
+			require.NoError(t, hyperCache.Set(ctx, returning, written, 0))
+
+			for stored := true; stored; _, stored = hyperCache.Get(ctx, returning) {
+				require.Less(t, written, 100*capacity, "the key was never evicted")
+				require.NoError(t, hyperCache.Set(ctx, numbered(written), written, 0))
+
+				written++
+			}
+		}
+
+		require.NoError(t, hyperCache.Set(ctx, returning, written, 0))
+		setNumbered(t, hyperCache, written, written+2*capacity)
+
+		_, stored := hyperCache.Get(ctx, returning)
+		require.True(t, stored, "a key that came back %d times must outlast %d keys written once", comebacks, 2*capacity)
+		requireTrackerMatchesStore(t, hyperCache)
 	})
 }
 
@@ -529,7 +686,7 @@ func TestEviction_RegisteredAlgorithmIsUsed(t *testing.T) {
 
 	registry := eviction.NewAlgorithmRegistry()
 	registry.Register("My-Clock", func(c int) (eviction.IAlgorithm, error) { return eviction.NewClockAlgorithm(c) })
-	registry.Register("arc", func(c int) (eviction.IAlgorithm, error) { return eviction.NewARCAlgorithm(c) })
+	registry.Register("My-ARC", func(c int) (eviction.IAlgorithm, error) { return eviction.NewARCAlgorithm(c) })
 
 	for name, mode := range map[string]Option[backend.InMemory]{
 		"interval": WithEvictionInterval[backend.InMemory](time.Hour),
@@ -555,13 +712,14 @@ func TestEviction_RegisteredAlgorithmIsUsed(t *testing.T) {
 			require.Equal(t, 3*capacity, hyperCache.Count(t.Context()))
 			requireTrackerMatchesStore(t, hyperCache)
 
-			// ARC is not among the default algorithms. Registered by hand
-			// it is driven like any other registered algorithm: whatever
-			// it decides, the cache stays within its capacity and the
-			// tracker holds exactly the stored keys.
+			// An algorithm that remembers keys it no longer holds, as
+			// ARC does, is driven like any other registered algorithm:
+			// whatever it decides, the cache stays within its capacity
+			// and the tracker holds exactly the stored keys. Under its
+			// own name, "arc", the cache runs ARC without this detour.
 			adaptive := newTestCache(t, capacity, mode,
 				WithEvictionAlgorithmRegistry[backend.InMemory](registry),
-				algorithm("ARC"),
+				algorithm("my-arc"),
 			)
 
 			for round := range 4 {
@@ -657,7 +815,7 @@ func TestEviction_InlineEvictionsAreCounted(t *testing.T) {
 func TestEviction_AlgorithmNames(t *testing.T) {
 	t.Parallel()
 
-	for _, name := range []string{"lru", "LRU", "Lfu", "CLOCK", "CAWOLFU", " lru "} {
+	for _, name := range []string{"lru", "LRU", "Lfu", "CLOCK", "CAWOLFU", "arc", "Arc", " lru "} {
 		hyperCache := newTestCache(t, 4, inline(), algorithm(name))
 
 		setNumbered(t, hyperCache, 0, 20)
@@ -665,7 +823,7 @@ func TestEviction_AlgorithmNames(t *testing.T) {
 		require.Equal(t, 4, hyperCache.Count(t.Context()), "algorithm %q", name)
 	}
 
-	for _, name := range []string{"arc", "FIFO", "RANDOM", "TTL", "LFUDA", "SLRU", "no-such-algorithm"} {
+	for _, name := range []string{"FIFO", "RANDOM", "TTL", "LFUDA", "SLRU", "no-such-algorithm"} {
 		config, err := NewConfig[backend.InMemory](constants.InMemoryBackend)
 		require.NoError(t, err)
 

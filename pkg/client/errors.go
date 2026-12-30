@@ -64,10 +64,20 @@ var (
 	// would resend a write as a read. Point the client at the address
 	// that serves the API.
 	ErrRedirect = ewrap.New("hypercache: endpoint answered with a redirect")
-	// ErrAllEndpointsFailed means no endpoint served the call. Every
-	// endpoint's own failure stays reachable through errors.Is and
-	// errors.As on the same error.
+	// ErrAllEndpointsFailed means no endpoint served the call, however
+	// often the retry setting had the client go over them. The failure of
+	// every endpoint the last time it was asked stays reachable through
+	// errors.Is and errors.As on the same error.
 	ErrAllEndpointsFailed = ewrap.New("hypercache: all endpoints failed")
+	// ErrPartialBatch means a batch command was served in part. The batch
+	// went out as several requests, at least one of which was answered
+	// and at least one of which failed. The command returns this error
+	// together with the results: the items of a request that failed carry
+	// its failure in their Err field, the others are as the cluster
+	// answered them. The failure of the request that carried the earliest
+	// of those items stays reachable through errors.Is and errors.As on
+	// the same error.
+	ErrPartialBatch = ewrap.New("hypercache: batch served in part")
 	// ErrNoEndpoints is returned by New when the seed list is empty.
 	ErrNoEndpoints = ewrap.New("hypercache: at least one endpoint required")
 	// ErrTokenAcquisition means the client could not obtain an access
@@ -94,6 +104,10 @@ var (
 	errBodyTooLarge  = ewrap.New("response body exceeds the limit for this route")
 	errNoAccessToken = ewrap.New("identity provider returned no usable access token")
 )
+
+// errBatchAnswer reports a batch answer that does not hold one result
+// for every item of the request.
+var errBatchAnswer = ewrap.New("the answer does not match the request")
 
 // Codes of the server's error envelope.
 const (
@@ -280,6 +294,19 @@ func (e *allEndpointsError) Unwrap() []error {
 	out = append(out, error(ErrAllEndpointsFailed))
 
 	return append(out, e.failures...)
+}
+
+// mayHaveLanded reports whether one of the endpoints failed in a way
+// that leaves open whether it acted on the request.
+func (e *allEndpointsError) mayHaveLanded() bool {
+	for _, failure := range e.failures {
+		retry, _ := classify(failure)
+		if retry == retryIfIdempotent {
+			return true
+		}
+	}
+
+	return false
 }
 
 // terminalError marks a failure no endpoint is to blame for and no

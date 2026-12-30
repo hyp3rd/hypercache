@@ -10,8 +10,12 @@ import (
 	"github.com/hyp3rd/hypercache/internal/sentinel"
 )
 
-// customName is the name the tests register their own algorithm under.
-const customName = "newest-first"
+const (
+	// customName is the name the tests register their own algorithm under.
+	customName = "newest-first"
+	// unknownName is a name no registry of the tests knows.
+	unknownName = "no-such-algorithm"
+)
 
 // newestFirst is a custom algorithm for the tests: it evicts the key
 // written last. It follows the IAlgorithm contract to the letter,
@@ -88,7 +92,7 @@ func TestRegistry_ResolvesNamesWithoutRegardToCase(t *testing.T) {
 
 	registry := NewAlgorithmRegistry()
 
-	for _, name := range []string{"lru", "LRU", " Lru ", "LFU", "Clock", "CAWOLFU"} {
+	for _, name := range []string{"lru", "LRU", " Lru ", "LFU", "Clock", "CAWOLFU", "arc", " ARC"} {
 		algorithm, err := registry.NewAlgorithm(name, 4)
 		if err != nil || algorithm == nil {
 			t.Errorf("NewAlgorithm(%q): got (%v, %v), want an algorithm", name, algorithm, err)
@@ -99,7 +103,7 @@ func TestRegistry_ResolvesNamesWithoutRegardToCase(t *testing.T) {
 		}
 	}
 
-	want := []string{AlgorithmCAWOLFU, AlgorithmClock, AlgorithmLFU, AlgorithmLRU}
+	want := []string{AlgorithmARC, AlgorithmCAWOLFU, AlgorithmClock, AlgorithmLFU, AlgorithmLRU}
 	if got := registry.Names(); !slices.Equal(got, want) {
 		t.Errorf("Names() = %v, want %v", got, want)
 	}
@@ -110,7 +114,7 @@ func TestRegistry_ReportsUnknownAndEmptyNames(t *testing.T) {
 
 	registry := NewAlgorithmRegistry()
 
-	_, err := registry.NewAlgorithm("arc", 4)
+	_, err := registry.NewAlgorithm(unknownName, 4)
 	if !errors.Is(err, sentinel.ErrAlgorithmNotFound) {
 		t.Errorf("unregistered name: got %v, want ErrAlgorithmNotFound", err)
 	}
@@ -125,13 +129,50 @@ func TestRegistry_ReportsUnknownAndEmptyNames(t *testing.T) {
 		t.Errorf("negative capacity: got %v, want ErrInvalidCapacity", err)
 	}
 
-	_, err = registry.NewTracker("arc", 4, 4)
+	_, err = registry.NewTracker(unknownName, 4, 4)
 	if !errors.Is(err, sentinel.ErrAlgorithmNotFound) {
 		t.Errorf("tracker for an unregistered name: got %v, want ErrAlgorithmNotFound", err)
 	}
 
-	if registry.Has("arc") {
+	if registry.Has(unknownName) {
 		t.Error("Has reports an algorithm that was never registered")
+	}
+}
+
+// TestRegistry_ARCIsSelectableByName builds ARC the two ways this
+// package selects an algorithm by name. As a tracker it must run in
+// every shard as a policy of its own: an algorithm that is only known as
+// an IAlgorithm runs as a single instance behind an adapter.
+func TestRegistry_ARCIsSelectableByName(t *testing.T) {
+	t.Parallel()
+
+	algorithm, err := NewEvictionAlgorithm(AlgorithmARC, 4)
+	if err != nil {
+		t.Fatalf("NewEvictionAlgorithm(%q): %v", AlgorithmARC, err)
+	}
+
+	if _, ok := algorithm.(*ARC); !ok {
+		t.Fatalf("NewEvictionAlgorithm(%q) returned %T, want *ARC", AlgorithmARC, algorithm)
+	}
+
+	tracker, err := NewTracker(AlgorithmARC, testShards, 64)
+	if err != nil {
+		t.Fatalf("NewTracker(%q): %v", AlgorithmARC, err)
+	}
+
+	if tracker.ShardCount() != testShards {
+		t.Fatalf("the tracker runs ARC in %d shards, want %d", tracker.ShardCount(), testShards)
+	}
+
+	clock := newTestClock()
+	keys := numberedKeys(200)
+
+	for _, key := range keys {
+		track(tracker, key, clock.tick())
+	}
+
+	if victims := evictAll(tracker, clock); !slices.Equal(victims, keys) {
+		t.Fatalf("keys written once must leave in the order they were written; got %v...", victims[:min(len(victims), 8)])
 	}
 }
 
@@ -345,21 +386,17 @@ func TestAlgorithms_BuildWithoutReservingMemory(t *testing.T) {
 	)
 
 	for _, name := range NewAlgorithmRegistry().Names() {
-		var before, after runtime.MemStats
+		allocated := allocatedBy(func() {
+			algorithm, err := NewEvictionAlgorithm(name, hugeCapacity)
+			if err != nil {
+				t.Fatalf("NewEvictionAlgorithm(%q): %v", name, err)
+			}
 
-		runtime.ReadMemStats(&before)
+			runtime.KeepAlive(algorithm)
+		})
 
-		algorithm, err := NewEvictionAlgorithm(name, hugeCapacity)
-		if err != nil {
-			t.Fatalf("NewEvictionAlgorithm(%q): %v", name, err)
-		}
-
-		runtime.ReadMemStats(&after)
-
-		if allocated := after.TotalAlloc - before.TotalAlloc; allocated > budget {
+		if allocated > budget {
 			t.Errorf("%s: building for capacity %d allocated %d bytes, want at most %d", name, hugeCapacity, allocated, budget)
 		}
-
-		runtime.KeepAlive(algorithm)
 	}
 }

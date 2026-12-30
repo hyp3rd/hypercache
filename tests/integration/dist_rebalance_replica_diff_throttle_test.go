@@ -8,7 +8,14 @@ import (
 	"github.com/hyp3rd/hypercache/pkg/backend"
 )
 
-// TestDistRebalanceReplicaDiffThrottle ensures the per-tick limit increments throttle metric.
+// TestDistRebalanceReplicaDiffThrottle checks the per-tick limit paces
+// the node that sends keys to a member that gained them, and reports
+// each time it cut a pass short.
+//
+// The member that gains keys is one the cluster already had: when C
+// leaves, A and B become owners of what C held with the other, and the
+// one that held a key sends it. A node that joins is not sent anything,
+// since it pulls its share itself, so a join does not exercise the limit.
 func TestDistRebalanceReplicaDiffThrottle(t *testing.T) {
 	t.Parallel()
 
@@ -16,44 +23,35 @@ func TestDistRebalanceReplicaDiffThrottle(t *testing.T) {
 
 	addrA := allocatePort(t)
 	addrB := allocatePort(t)
+	addrC := allocatePort(t)
 
-	// Low rebalance interval & strict replica diff limit of 1 per tick to force throttle.
-	base := []backend.DistMemoryOption{ //nolint:prealloc // literal options; final size depends on test branches
+	// A short rebalance interval and a limit of one key per tick, so that
+	// any pass with more than one key to send is cut short.
+	opts := []backend.DistMemoryOption{
 		backend.WithDistReplication(2),
 		backend.WithDistVirtualNodes(16),
 		backend.WithDistRebalanceInterval(80 * time.Millisecond),
 		backend.WithDistReplicaDiffMaxPerTick(1),
 	}
 
-	nodeA := mustDistNode(ctx, t, "A", addrA, []string{addrB}, base...)
+	nodeA := mustDistNode(ctx, t, "A", addrA, []string{addrB, addrC}, opts...)
+	nodeB := mustDistNode(ctx, t, "B", addrB, []string{addrA, addrC}, opts...)
 
-	nodeB := mustDistNode(ctx, t, "B", addrB, []string{addrA}, base...)
-	defer func() { _ = nodeA.Stop(ctx); _ = nodeB.Stop(ctx) }()
+	nodeC := mustDistNode(ctx, t, "C", addrC, []string{addrA, addrB}, opts...)
+	defer func() { _ = nodeA.Stop(ctx); _ = nodeB.Stop(ctx); _ = nodeC.Stop(ctx) }()
 
-	// Seed keys on BOTH A and B so the post-join replica-diff has
-	// candidates to push to C (without keys on B, the replica-diff
-	// throttle would never fire because only A would have work).
-	// DebugInject also fixes the prior shape's silently-swallowed
-	// Set error.
-	populateKeysOnAll(ctx, t, 25, nodeA, nodeB)
+	// Every node holds every key, so whichever of A and B is to send a
+	// key after C left has it.
+	populateKeysOnAll(ctx, t, 200, nodeA, nodeB, nodeC)
 
 	time.Sleep(250 * time.Millisecond)
 
-	// Add third node with replication=3 so it becomes new replica for many keys.
-	addrC := allocatePort(t)
+	nodeA.RemovePeer(addrC)
+	nodeB.RemovePeer(addrC)
 
-	nodeC := mustDistNode(ctx, t, "C", addrC, []string{addrA, addrB}, append(base, backend.WithDistReplication(3))...)
-	defer func() { _ = nodeC.Stop(ctx) }()
-
-	nodeA.AddPeer(addrC)
-	nodeB.AddPeer(addrC)
-
-	// Poll until the throttle metric increments rather than rely on a
-	// hard sleep — under -race + shuffled test order the rebalancer's
-	// 80ms-tick loop loses enough scheduling that 900ms of wall-clock
-	// occasionally produces zero ticks. The 5s ceiling gives the
-	// metric time to surface even on a contended runner; once it
-	// surfaces we exit immediately, so the happy path stays fast.
+	// Poll for the metric instead of sleeping a fixed time: under the
+	// race detector and a shuffled order the 80 ms loop can lose enough
+	// scheduling that a second of wall clock holds no tick.
 	var (
 		m, m2    backend.DistMetrics
 		deadline = time.Now().Add(5 * time.Second)
